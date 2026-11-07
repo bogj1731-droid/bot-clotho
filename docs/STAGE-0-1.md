@@ -1,6 +1,6 @@
-# 阶段0–1：阶段0前置事实记录
+# 阶段0–1：实施记录
 
-本文件只记录阶段0已完成的事实与未验证项。阶段1（事件账本、Store 迁移、送达记录、备份/恢复 CLI）**尚未实施**，下文不宣称任何阶段1功能已可用。
+本文件区分已实现服务与运行接线：阶段0已完成，阶段1的契约、SQLite底座、账本、持久送达和备份恢复服务已独立实现，**聊天仍未切换SQLite**。Store迁移、平台接头、恢复禁发门和统一接线继续实施，不宣称阶段1整体已完成。
 
 ## 1. 基线与环境
 
@@ -70,7 +70,7 @@
 ## 6. 阶段状态
 
 - 阶段0：备份、基线命令记录、SQLite 门槛已完成；PRE1 在用户授权后按锁文件安装依赖 `ws` 并重跑，`npm ci`、`npm test`（320/320）、`npm run check` 均退出 0，基线转绿
-- 阶段1：独立底座已实现，尚未接入聊天运行路径。已新增事件契约/keys、SQLite schema/连接与OneBot纯事件归一化；账本、采集与互动分离、Store迁移、送达记录、备份恢复CLI仍待后续批次
+- 阶段1：独立底座与ledger/ingress、delivery、backup服务已实现，尚未接入聊天运行路径。Store迁移、采集与互动分离的运行接头、恢复禁发门与统一发送接线仍待后续批次
 
 相关维护说明：[docs/MAINTENANCE.md](MAINTENANCE.md)、[docs/ARCHITECTURE.md](ARCHITECTURE.md)。阶段0原始日志与内部证据仅保存在本工作副本的 `.harness/preflight/`，不随源码发布；本页保留可公开的命令与结果摘要。
 
@@ -84,6 +84,23 @@
 
 本批三个DeepSeek Flash（max）任务同时执行，写入路径互不重叠。合计34项定向测试通过；未重复运行全量基线。主会话核对写入边界、抽检事务/队列测试证据及跨模块契约边界，未改写可用实现。原有 `Store` 仍使用JSON，旧 `onebot.js` 仍保留原筛选行为，不能把纯归一化函数的能力当成线上采集已扩大。本批未读取真实数据、启动服务或执行真实QQ发送。
 
-主库schema版本1含身份/link/route/locator/turn/delivery/offset/outbox/import骨架；年库含events/event_audit。尚无业务写入、迁移或恢复工具，勿手工用新库替换生产JSON。下一批建立ledger/delivery/backup服务，再统一接入既有流程。
+主库schema版本1含身份/link/route/locator/turn/delivery/offset/outbox/import骨架；年库含events/event_audit。底座批次不含业务接线；后续服务批次见下节。旧JSON尚未迁移，勿手工用新库替换生产JSON。
 
-Git：阶段0提交 `f2ccf00`；本批代码与本页随独立底座提交。仓库原无Git身份，自动化提交使用每条命令临时配置的 `Alice Maintenance Bot <alice-maintenance@localhost>`，未改用户或全局Git配置。
+Git：阶段0提交 `f2ccf00`，独立底座提交 `47bde28`。仓库原无Git身份，自动化提交使用每条命令临时配置的 `Alice Maintenance Bot <alice-maintenance@localhost>`，未改用户或全局Git配置。
+
+## 8. 独立服务批次（20261107-services）
+
+| 服务 | 已完成 | 定向测试 |
+| --- | --- | --- |
+| [LedgerRepository](../src/modules/ledger/repository.js) / [IngressService](../src/hub/ingress.js) | 幂等入账、跨年定位修复、路由授权查询、90天默认窗口与快照游标；采集授权在任何写入之前 | [ledger.test.js](../test/ledger.test.js)：8/8，exit 0 |
+| [DeliveryRepository](../src/storage/delivery.js) | 计划/单元/attempt、发送前sending、真实回执、仅取消pending、恢复sending为unknown、审计补写 | [persistent-delivery.test.js](../test/persistent-delivery.test.js)：5/5，exit 0 |
+| [备份恢复服务](../src/storage/backup.js) / [备份CLI](../scripts/backup.js) / [恢复CLI](../scripts/restore.js) | 同一写屏障内SQLite backup API快照主库/所有年库与授权资源，manifest/hash/完成标记；新目录恢复，sending转unknown、pending取消并写禁发标记 | [backup-restore.test.js](../test/backup-restore.test.js)：6/6，exit 0 |
+
+三个DeepSeek Flash（max）任务同时完成，19项定向测试通过；累计新模块定向测试53项。主会话核对路径边界、抽检发送恢复证据及服务依赖边界，没有重写已可用代码，也未重跑全量测试。最终统一接线后再运行原有全量检查。
+
+限制与后续：
+- 备份CLI必须明确传入`--offline`，由操作人确认应用停机；恢复CLI写入不存在的新目标根目录，不覆盖现有目录。进程内写屏障不是跨进程锁，不保证另一个运行进程仍写入时的一致性。
+- 恢复产物的`data/restore-state.json`目前仅写入，现有启动入口尚不消费；**当前阶段不可把恢复目录当成已完成禁发保护的运行实例启动**。后续接线后才承诺默认禁发。
+- 配置按秘密字段名脱敏，不承诺识别任意普通文本中人为嵌入的秘密；未迁移旧JSON，未实现阶段2删除/撤权水位。
+- locator按水位增量修复，不覆盖外部手工删除已过水位的旧locator；检测冲突会阻断继续登记，不能跳过冲突接入平台。
+- 尚未触及真实部署、运行数据、Windows/macOS、NapCat或真实QQ收发。下一批完成Store/遗留导入、平台事实接头与collection/恢复策略，再统一连接Engine/index/follow-up。

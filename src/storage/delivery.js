@@ -1,0 +1,830 @@
+/**
+ * 出站送达计划、单元与尝试的持久化，以及年库送达审计 outbox。
+ *
+ * 约定（PRD A4 / tasks.md T02）：
+ * - 外发正文只保存在 delivery_units.payload_json；turn 只引用 sourceEventIds，
+ *   审计只引用 unitId，不复制正文。
+ * - 所有写操作排入 SqliteStorage.withWriteBarrier，并在同步 transaction 内完成；
+ *   屏障内不发起任何平台/网络调用。
+ * - begin 在调用平台前写 sending + attempt；recordSent/recordFailure 只依据明确
+ *   回执推进状态；recover 只把 sending 标为 unknown，绝不触发重发。
+ */
+
+import { randomUUID } from "node:crypto";
+
+import { fail, ok } from "../core/contracts.js";
+
+const AUDIT_JOB_KIND = "delivery_audit";
+const AUDIT_STATUSES = new Set(["sent", "failed", "unknown"]);
+const AUDIT_KINDS = Object.freeze({
+  sent: "delivery_sent",
+  failed: "delivery_failed",
+  unknown: "delivery_unknown",
+});
+const DEFAULT_SEND_FAILED = "SEND_FAILED";
+
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function newId(prefix) {
+  return `${prefix}_${randomUUID()}`;
+}
+
+/**
+ * 稳定 JSON：对象键递归排序，便于比较重复 planId 的内容是否一致。
+ * 仍使用 JSON.stringify 的语义（丢弃 undefined、循环引用抛错）。
+ */
+function canonicalJson(value) {
+  return JSON.stringify(value, (key, item) => {
+    if (!isRecord(item)) return item;
+    return Object.fromEntries(
+      Object.keys(item)
+        .sort()
+        .map((name) => [name, item[name]]),
+    );
+  });
+}
+
+function utcYearOf(timestamp) {
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
+    throw new TypeError("审计时间必须是 UTC 毫秒的非负安全整数");
+  }
+  return new Date(timestamp).getUTCFullYear();
+}
+
+function normalizeCreatePlanInput(input) {
+  if (!isRecord(input)) {
+    return fail("INVALID_PLAN_INPUT", "createPlan 参数必须是普通对象");
+  }
+  const {
+    routeId,
+    turnId = null,
+    sourceEventIds = [],
+    units,
+    planId = null,
+  } = input;
+
+  if (!isNonEmptyString(routeId)) {
+    return fail("INVALID_ROUTE_ID", "routeId 必须是非空字符串");
+  }
+  if (turnId !== null && !isNonEmptyString(turnId)) {
+    return fail("INVALID_TURN_ID", "turnId 必须是 null 或非空字符串");
+  }
+  if (
+    !Array.isArray(sourceEventIds) ||
+    sourceEventIds.some((eventId) => !isNonEmptyString(eventId))
+  ) {
+    return fail(
+      "INVALID_SOURCE_EVENT_IDS",
+      "sourceEventIds 必须是非空字符串数组（只保存引用）",
+    );
+  }
+  if (!Array.isArray(units)) {
+    return fail("INVALID_UNITS", "units 必须是数组");
+  }
+
+  const normalizedUnits = [];
+  for (const [ordinal, unit] of units.entries()) {
+    if (!isRecord(unit)) {
+      return fail("INVALID_UNIT", `units[${ordinal}] 必须是普通对象`);
+    }
+    if (!isNonEmptyString(unit.kind)) {
+      return fail("INVALID_UNIT", `units[${ordinal}].kind 必须是非空字符串`);
+    }
+    if (!isRecord(unit.payload)) {
+      return fail("INVALID_UNIT_PAYLOAD", `units[${ordinal}].payload 必须是普通对象`);
+    }
+    if (typeof unit.payload.text !== "string") {
+      return fail(
+        "INVALID_UNIT_PAYLOAD",
+        `units[${ordinal}].payload.text 必须是字符串`,
+      );
+    }
+
+    let payloadJson;
+    try {
+      payloadJson = canonicalJson(unit.payload);
+    } catch {
+      return fail(
+        "INVALID_UNIT_PAYLOAD",
+        `units[${ordinal}].payload 必须可序列化为 JSON`,
+      );
+    }
+    if (typeof payloadJson !== "string") {
+      return fail("INVALID_UNIT_PAYLOAD", `units[${ordinal}].payload 不可序列化`);
+    }
+
+    normalizedUnits.push({ kind: unit.kind, payloadJson });
+  }
+
+  if (planId !== null && !isNonEmptyString(planId)) {
+    return fail("INVALID_PLAN_ID", "planId 必须是 null 或非空字符串");
+  }
+
+  return ok({
+    routeId,
+    turnId,
+    sourceEventIds: [...sourceEventIds],
+    units: normalizedUnits,
+    planId: planId ?? newId("plan"),
+  });
+}
+
+function parseAuditJob(job) {
+  let payload;
+  try {
+    payload = JSON.parse(job.payload_json);
+  } catch {
+    throw new Error(`outbox job ${job.id} 的 payload_json 无法解析`);
+  }
+  if (!isRecord(payload)) {
+    throw new Error(`outbox job ${job.id} 的 payload_json 不是对象`);
+  }
+  if (!isNonEmptyString(payload.unitId) || !isNonEmptyString(payload.routeId)) {
+    throw new Error(`outbox job ${job.id} 缺少 unitId/routeId 引用`);
+  }
+  if (!AUDIT_STATUSES.has(payload.status)) {
+    throw new Error(`outbox job ${job.id} 的审计状态非法`);
+  }
+  if (
+    payload.platformMessageId !== null &&
+    payload.platformMessageId !== undefined &&
+    !isNonEmptyString(payload.platformMessageId)
+  ) {
+    throw new Error(`outbox job ${job.id} 的 platformMessageId 非法`);
+  }
+  if (!Number.isSafeInteger(payload.at) || payload.at < 0) {
+    throw new Error(`outbox job ${job.id} 的审计时间非法`);
+  }
+  return {
+    unitId: payload.unitId,
+    routeId: payload.routeId,
+    status: payload.status,
+    platformMessageId: payload.platformMessageId ?? null,
+    at: payload.at,
+  };
+}
+
+export class DeliveryRepository {
+  #storage;
+
+  /**
+   * @param {import("./sqlite.js").SqliteStorage} storage
+   */
+  constructor(storage) {
+    if (
+      !storage ||
+      typeof storage.withWriteBarrier !== "function" ||
+      typeof storage.transaction !== "function" ||
+      typeof storage.year !== "function"
+    ) {
+      throw new TypeError("DeliveryRepository 需要已初始化能力完整的 SqliteStorage");
+    }
+    this.#storage = storage;
+  }
+
+  /**
+   * 创建送达计划与有序单元；重复 planId 只有在内容一致时返回同一 IDs。
+   *
+   * @param {{routeId: string, turnId?: string|null, sourceEventIds?: string[],
+   *   units: Array<{kind: string, payload: object}>, planId?: string|null}} input
+   * @returns {Promise<{ok: true, value: {planId: string, unitIds: string[]}}
+   *   | {ok: false, code: string, retryable: boolean, message: string}>}
+   */
+  async createPlan(input) {
+    const normalized = normalizeCreatePlanInput(input);
+    if (!normalized.ok) return normalized;
+    const { routeId, turnId, sourceEventIds, units, planId } =
+      normalized.value;
+
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const route = db
+          .prepare("SELECT id FROM routes WHERE id = ?")
+          .get(routeId);
+        if (!route) {
+          return fail(
+            "ROUTE_NOT_FOUND",
+            `route ${routeId} 未预注册，不能创建送达计划`,
+          );
+        }
+
+        const existing = db
+          .prepare(
+            "SELECT id, route_id, turn_id FROM delivery_plans WHERE id = ?",
+          )
+          .get(planId);
+        if (existing) {
+          return this.#reuseExistingPlan(db, existing, {
+            routeId,
+            turnId,
+            units,
+          });
+        }
+
+        let resolvedTurnId = turnId;
+        if (resolvedTurnId !== null) {
+          const turn = db
+            .prepare("SELECT id, route_id FROM turns WHERE id = ?")
+            .get(resolvedTurnId);
+          if (!turn) {
+            return fail("TURN_NOT_FOUND", `turn ${resolvedTurnId} 不存在`);
+          }
+          if (turn.route_id !== routeId) {
+            return fail(
+              "TURN_ROUTE_MISMATCH",
+              `turn ${resolvedTurnId} 不属于 route ${routeId}`,
+            );
+          }
+        } else {
+          // schema 要求 plan 必须关联 turn；新建 turn 只保存来源引用，不复制正文。
+          resolvedTurnId = newId("turn");
+          const now = Date.now();
+          db.prepare(
+            `INSERT INTO turns (
+               id, route_id, source_ids_json, input_version, access_version,
+               state, created_at, updated_at
+             ) VALUES (?, ?, ?, 0, 0, 'planned', ?, ?)`,
+          ).run(
+            resolvedTurnId,
+            routeId,
+            JSON.stringify(sourceEventIds),
+            now,
+            now,
+          );
+        }
+
+        const now = Date.now();
+        db.prepare(
+          `INSERT INTO delivery_plans (
+             id, turn_id, candidate_id, route_id, input_version,
+             access_version, debug_session_id, status, created_at
+           ) VALUES (?, ?, NULL, ?, 0, 0, NULL, 'pending', ?)`,
+        ).run(planId, resolvedTurnId, routeId, now);
+
+        const insertUnit = db.prepare(
+          `INSERT INTO delivery_units (
+             id, plan_id, ordinal, kind, payload_json, status,
+             platform_message_id, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?)`,
+        );
+        const unitIds = [];
+        units.forEach((unit, ordinal) => {
+          const unitId = newId("unit");
+          insertUnit.run(
+            unitId,
+            planId,
+            ordinal,
+            unit.kind,
+            unit.payloadJson,
+            now,
+          );
+          unitIds.push(unitId);
+        });
+
+        return ok({ planId, unitIds });
+      }),
+    );
+  }
+
+  /**
+   * @param {string} unitId
+   * @returns {Promise<{ok: true, value: {
+   *   unitId: string, planId: string, routeId: string, status: string,
+   *   kind: string, payload: object, platformMessageId: string|null
+   * } | null} | {ok: false, code: string, retryable: boolean, message: string}>}
+   */
+  async getUnit(unitId) {
+    if (!isNonEmptyString(unitId)) {
+      return fail("INVALID_UNIT_ID", "unitId 必须是非空字符串");
+    }
+    const row = this.#main()
+      .prepare(
+        `SELECT u.id, u.plan_id, p.route_id, u.status, u.kind,
+                u.payload_json, u.platform_message_id
+           FROM delivery_units u
+           JOIN delivery_plans p ON p.id = u.plan_id
+          WHERE u.id = ?`,
+      )
+      .get(unitId);
+    if (!row) return ok(null);
+
+    let payload;
+    try {
+      payload = JSON.parse(row.payload_json);
+    } catch {
+      throw new Error(`delivery unit ${unitId} 的 payload_json 无法解析`);
+    }
+    if (!isRecord(payload)) {
+      throw new Error(`delivery unit ${unitId} 的 payload_json 不是对象`);
+    }
+
+    return ok({
+      unitId: row.id,
+      planId: row.plan_id,
+      routeId: row.route_id,
+      status: row.status,
+      kind: row.kind,
+      payload,
+      platformMessageId: row.platform_message_id,
+    });
+  }
+
+  /**
+   * 只有 pending 单元可进入 sending；同事务追加 attempt（最多一次）。
+   *
+   * @param {string} unitId
+   * @returns {Promise<{ok: true, value: {unitId: string, attemptId: string,
+   *   attemptNo: number}} | {ok: false, code: string, retryable: boolean,
+   *   message: string}>}
+   */
+  async begin(unitId) {
+    if (!isNonEmptyString(unitId)) {
+      return fail("INVALID_UNIT_ID", "unitId 必须是非空字符串");
+    }
+
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const unit = this.#selectUnit(db, unitId);
+        if (!unit) {
+          return fail("UNIT_NOT_FOUND", `delivery unit ${unitId} 不存在`);
+        }
+        if (unit.status !== "pending") {
+          return fail(
+            "UNIT_NOT_PENDING",
+            `delivery unit ${unitId} 当前状态为 ${unit.status}，不能开始发送`,
+          );
+        }
+        const attempts = db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM delivery_attempts WHERE unit_id = ?",
+          )
+          .get(unitId);
+        if (Number(attempts.count) > 0) {
+          return fail(
+            "UNIT_ALREADY_ATTEMPTED",
+            `delivery unit ${unitId} 已有 attempt，最多只允许一次发送尝试`,
+          );
+        }
+
+        const now = Date.now();
+        const attemptId = newId("attempt");
+        const attemptNo = 1;
+        db.prepare(
+          `INSERT INTO delivery_attempts (
+             id, unit_id, attempt_no, started_at, finished_at, status,
+             error_code
+           ) VALUES (?, ?, ?, ?, NULL, 'started', NULL)`,
+        ).run(attemptId, unitId, attemptNo, now);
+        db.prepare(
+          "UPDATE delivery_units SET status = 'sending', updated_at = ? WHERE id = ?",
+        ).run(now, unitId);
+
+        return ok({ unitId, attemptId, attemptNo });
+      }),
+    );
+  }
+
+  /**
+   * 明确成功回执：sending/unknown -> sent；sent 幂等且不覆盖不同回执。
+   * 平台成功但无 messageId 时允许 null；不自动触发发送。
+   *
+   * @param {string} unitId
+   * @param {{platformMessageId?: string|null}} [options]
+   * @returns {Promise<{ok: true, value: {unitId: string, status: string,
+   *   platformMessageId: string|null}} | {ok: false, code: string,
+   *   retryable: boolean, message: string}>}
+   */
+  async recordSent(unitId, options = {}) {
+    if (!isNonEmptyString(unitId)) {
+      return fail("INVALID_UNIT_ID", "unitId 必须是非空字符串");
+    }
+    if (!isRecord(options)) {
+      return fail("INVALID_OPTIONS", "options 必须是普通对象");
+    }
+    const platformMessageId = options.platformMessageId ?? null;
+    if (platformMessageId !== null && !isNonEmptyString(platformMessageId)) {
+      return fail(
+        "INVALID_PLATFORM_MESSAGE_ID",
+        "platformMessageId 必须是 null 或非空字符串",
+      );
+    }
+
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const unit = this.#selectUnit(db, unitId);
+        if (!unit) {
+          return fail("UNIT_NOT_FOUND", `delivery unit ${unitId} 不存在`);
+        }
+
+        if (unit.status === "sent") {
+          const existingId = unit.platform_message_id;
+          if (
+            platformMessageId !== null &&
+            existingId !== null &&
+            platformMessageId !== existingId
+          ) {
+            return fail(
+              "RECEIPT_CONFLICT",
+              `delivery unit ${unitId} 已记录平台回执 ${existingId}，不能改写成 ${platformMessageId}`,
+            );
+          }
+          if (platformMessageId !== null && existingId === null) {
+            db.prepare(
+              "UPDATE delivery_units SET platform_message_id = ?, updated_at = ? WHERE id = ?",
+            ).run(platformMessageId, Date.now(), unitId);
+            return ok({
+              unitId,
+              status: "sent",
+              platformMessageId,
+            });
+          }
+          return ok({
+            unitId,
+            status: "sent",
+            platformMessageId: existingId,
+          });
+        }
+
+        if (unit.status !== "sending" && unit.status !== "unknown") {
+          return fail(
+            "UNIT_NOT_SENDING",
+            `delivery unit ${unitId} 当前状态为 ${unit.status}，没有可确认的发送尝试`,
+          );
+        }
+
+        const now = Date.now();
+        const attemptNo = this.#latestAttemptNo(db, unitId);
+        const resolvedMessageId =
+          platformMessageId ?? unit.platform_message_id;
+        db.prepare(
+          `UPDATE delivery_units
+              SET status = 'sent', platform_message_id = ?, updated_at = ?
+            WHERE id = ?`,
+        ).run(resolvedMessageId, now, unitId);
+        // 晚到的成功回执把未完成/unknown attempt 收敛为 sent，但仍保留 attempt 行。
+        db.prepare(
+          `UPDATE delivery_attempts
+              SET status = 'sent', finished_at = COALESCE(finished_at, ?),
+                  error_code = NULL
+            WHERE unit_id = ? AND (finished_at IS NULL OR status = 'unknown')`,
+        ).run(now, unitId);
+        this.#enqueueAudit(db, {
+          unitId,
+          routeId: unit.route_id,
+          status: "sent",
+          attemptNo,
+          platformMessageId: resolvedMessageId,
+          at: now,
+        });
+
+        return ok({
+          unitId,
+          status: "sent",
+          platformMessageId: resolvedMessageId,
+        });
+      }),
+    );
+  }
+
+  /**
+   * 明确失败回执：确认未执行 -> failed；无法确认 -> unknown。
+   * 保留 attempt 事实，不自动重发，不覆盖已 sent 事实。
+   *
+   * @param {string} unitId
+   * @param {{code?: string, confirmedNotExecuted?: boolean}} [options]
+   * @returns {Promise<{ok: true, value: {unitId: string, status: string}}
+   *   | {ok: false, code: string, retryable: boolean, message: string}>}
+   */
+  async recordFailure(unitId, options = {}) {
+    if (!isNonEmptyString(unitId)) {
+      return fail("INVALID_UNIT_ID", "unitId 必须是非空字符串");
+    }
+    if (!isRecord(options)) {
+      return fail("INVALID_OPTIONS", "options 必须是普通对象");
+    }
+    const {
+      code = DEFAULT_SEND_FAILED,
+      confirmedNotExecuted = false,
+    } = options;
+    if (!isNonEmptyString(code)) {
+      return fail("INVALID_ERROR_CODE", "code 必须是非空字符串");
+    }
+    if (typeof confirmedNotExecuted !== "boolean") {
+      return fail("INVALID_CONFIRMATION", "confirmedNotExecuted 必须是布尔值");
+    }
+    const target = confirmedNotExecuted ? "failed" : "unknown";
+
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const unit = this.#selectUnit(db, unitId);
+        if (!unit) {
+          return fail("UNIT_NOT_FOUND", `delivery unit ${unitId} 不存在`);
+        }
+        if (unit.status === "sent") {
+          return fail(
+            "SENT_UNIT_CONFLICT",
+            `delivery unit ${unitId} 已 sent，不能记录失败回执`,
+          );
+        }
+        if (unit.status === "cancelled") {
+          return fail(
+            "UNIT_NOT_SENDING",
+            `delivery unit ${unitId} 已取消，没有发送尝试`,
+          );
+        }
+        if (unit.status === "pending") {
+          return fail(
+            "UNIT_NOT_STARTED",
+            `delivery unit ${unitId} 尚未 begin，不能记录失败回执`,
+          );
+        }
+        if (unit.status === "failed") {
+          if (target === "failed") return ok({ unitId, status: "failed" });
+          return fail(
+            "RECEIPT_CONFLICT",
+            `delivery unit ${unitId} 已确认失败，不能用不确定回执改回 unknown`,
+          );
+        }
+        if (unit.status === "unknown" && target === "unknown") {
+          return ok({ unitId, status: "unknown" });
+        }
+
+        // sending -> failed/unknown，或 unknown 晚到“证明未执行” -> failed；
+        // 两者都只记录事实，不自动创建新 attempt。
+        const now = Date.now();
+        const attemptNo = this.#latestAttemptNo(db, unitId);
+        db.prepare(
+          "UPDATE delivery_units SET status = ?, updated_at = ? WHERE id = ?",
+        ).run(target, now, unitId);
+        db.prepare(
+          `UPDATE delivery_attempts
+              SET status = ?, finished_at = COALESCE(finished_at, ?),
+                  error_code = ?
+            WHERE unit_id = ? AND (finished_at IS NULL OR status = 'unknown')`,
+        ).run(target, now, code, unitId);
+        this.#enqueueAudit(db, {
+          unitId,
+          routeId: unit.route_id,
+          status: target,
+          attemptNo,
+          platformMessageId: unit.platform_message_id,
+          at: now,
+        });
+
+        return ok({ unitId, status: target });
+      }),
+    );
+  }
+
+  /**
+   * 只取消尚未开始的单元；sending 保持到真实回执。
+   *
+   * @param {string} planId
+   * @returns {Promise<{ok: true, value: {cancelled: number}}
+   *   | {ok: false, code: string, retryable: boolean, message: string}>}
+   */
+  async cancelPending(planId) {
+    if (!isNonEmptyString(planId)) {
+      return fail("INVALID_PLAN_ID", "planId 必须是非空字符串");
+    }
+
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const plan = db
+          .prepare("SELECT id FROM delivery_plans WHERE id = ?")
+          .get(planId);
+        if (!plan) {
+          return fail("PLAN_NOT_FOUND", `delivery plan ${planId} 不存在`);
+        }
+        const result = db
+          .prepare(
+            `UPDATE delivery_units
+                SET status = 'cancelled', updated_at = ?
+              WHERE plan_id = ? AND status = 'pending'`,
+          )
+          .run(Date.now(), planId);
+        return ok({ cancelled: Number(result.changes) });
+      }),
+    );
+  }
+
+  /**
+   * 启动恢复：sending 与未完成 attempt 全部标为 unknown；幂等且不调用发送。
+   *
+   * @returns {Promise<{ok: true, value: {unknown: number}}>}
+   */
+  async recover() {
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const now = Date.now();
+        const sending = db
+          .prepare(
+            `SELECT u.id, u.platform_message_id, p.route_id
+               FROM delivery_units u
+               JOIN delivery_plans p ON p.id = u.plan_id
+              WHERE u.status = 'sending'
+              ORDER BY u.plan_id, u.ordinal`,
+          )
+          .all();
+        const markUnit = db.prepare(
+          `UPDATE delivery_units
+              SET status = 'unknown', updated_at = ?
+            WHERE id = ? AND status = 'sending'`,
+        );
+
+        let unknown = 0;
+        for (const unit of sending) {
+          const result = markUnit.run(now, unit.id);
+          if (Number(result.changes) !== 1) continue;
+          unknown += 1;
+          this.#enqueueAudit(db, {
+            unitId: unit.id,
+            routeId: unit.route_id,
+            status: "unknown",
+            attemptNo: this.#latestAttemptNo(db, unit.id),
+            platformMessageId: unit.platform_message_id,
+            at: now,
+          });
+        }
+
+        // 不论对应单元是否已进入终态，未完成的 attempt 都不能再被后续流程当作成功。
+        db.prepare(
+          `UPDATE delivery_attempts
+              SET status = 'unknown',
+                  finished_at = COALESCE(finished_at, ?),
+                  error_code = COALESCE(error_code, 'RECOVERED_UNKNOWN')
+            WHERE finished_at IS NULL`,
+        ).run(now);
+
+        return ok({ unknown });
+      }),
+    );
+  }
+
+  /**
+   * 消费送达审计 outbox：先落年库 event_audit，再标记 job 完成。
+   * 审计 payload 只含 unitId/routeId/platformMessageId/status/时间，不复制正文。
+   *
+   * @returns {Promise<{ok: true, value: {flushed: number}}>}
+   */
+  async flushAudit() {
+    return this.#storage.withWriteBarrier(() => {
+      const jobs = this.#main()
+        .prepare(
+          `SELECT id, source_key, payload_json
+             FROM outbox_jobs
+            WHERE kind = ? AND state = 'pending'
+            ORDER BY rowid`,
+        )
+        .all(AUDIT_JOB_KIND);
+
+      let flushed = 0;
+      for (const job of jobs) {
+        const audit = parseAuditJob(job);
+        const yearDb = this.#storage.year(utcYearOf(audit.at));
+
+        // 年库先提交；若随后主库标记失败，恢复后重试会因 operation_key 唯一而幂等。
+        this.#storage.transaction((db) => {
+          db.prepare(
+            `INSERT INTO event_audit (
+               id, event_id, kind, operation_key, payload_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(operation_key) DO NOTHING`,
+          ).run(
+            newId("audit"),
+            audit.unitId,
+            AUDIT_KINDS[audit.status],
+            job.source_key,
+            JSON.stringify({
+              unitId: audit.unitId,
+              routeId: audit.routeId,
+              platformMessageId: audit.platformMessageId,
+              status: audit.status,
+              at: audit.at,
+            }),
+            audit.at,
+          );
+        }, yearDb);
+
+        this.#storage.transaction((db) => {
+          db.prepare(
+            `UPDATE outbox_jobs
+                SET state = 'done', attempts = attempts + 1, next_at = NULL
+              WHERE id = ? AND state = 'pending'`,
+          ).run(job.id);
+        });
+        flushed += 1;
+      }
+
+      return ok({ flushed });
+    });
+  }
+
+  #main() {
+    const main = this.#storage.main;
+    if (!main) throw new Error("SqliteStorage.init() 尚未完成");
+    return main;
+  }
+
+  #selectUnit(db, unitId) {
+    return db
+      .prepare(
+        `SELECT u.id, u.plan_id, u.status, u.kind, u.payload_json,
+                u.platform_message_id, p.route_id
+           FROM delivery_units u
+           JOIN delivery_plans p ON p.id = u.plan_id
+          WHERE u.id = ?`,
+      )
+      .get(unitId);
+  }
+
+  #latestAttemptNo(db, unitId) {
+    const row = db
+      .prepare(
+        "SELECT MAX(attempt_no) AS attemptNo FROM delivery_attempts WHERE unit_id = ?",
+      )
+      .get(unitId);
+    return Number(row?.attemptNo ?? 0);
+  }
+
+  #enqueueAudit(db, { unitId, routeId, status, attemptNo, platformMessageId, at }) {
+    // operation_key 由 unit + 状态 + attempt 确定；同一事实重复补写不会重复。
+    const operationKey = JSON.stringify([
+      "delivery_audit",
+      unitId,
+      status,
+      attemptNo,
+    ]);
+    db.prepare(
+      `INSERT INTO outbox_jobs (
+         id, kind, source_key, payload_json, state, attempts, next_at
+       ) VALUES (?, ?, ?, ?, 'pending', 0, NULL)
+       ON CONFLICT(kind, source_key) DO NOTHING`,
+    ).run(
+      newId("outbox"),
+      AUDIT_JOB_KIND,
+      operationKey,
+      JSON.stringify({
+        unitId,
+        routeId,
+        platformMessageId,
+        status,
+        at,
+      }),
+    );
+  }
+
+  #reuseExistingPlan(db, existing, { routeId, turnId, units }) {
+    if (existing.route_id !== routeId) {
+      return fail(
+        "PLAN_CONFLICT",
+        `planId ${existing.id} 已属于其他 route，不能复用到 ${routeId}`,
+      );
+    }
+    if (turnId !== null && existing.turn_id !== turnId) {
+      return fail(
+        "PLAN_CONFLICT",
+        `planId ${existing.id} 已关联其他 turn，不能改绑到 ${turnId}`,
+      );
+    }
+
+    const existingUnits = db
+      .prepare(
+        `SELECT id, ordinal, kind, payload_json
+           FROM delivery_units
+          WHERE plan_id = ?
+          ORDER BY ordinal`,
+      )
+      .all(existing.id);
+    if (existingUnits.length !== units.length) {
+      return fail(
+        "PLAN_CONFLICT",
+        `planId ${existing.id} 已存在且单元数量不同，不能静默覆盖`,
+      );
+    }
+    for (let index = 0; index < units.length; index += 1) {
+      const row = existingUnits[index];
+      if (
+        row.ordinal !== index ||
+        row.kind !== units[index].kind ||
+        row.payload_json !== units[index].payloadJson
+      ) {
+        return fail(
+          "PLAN_CONFLICT",
+          `planId ${existing.id} 已存在且单元内容不同，不能静默覆盖`,
+        );
+      }
+    }
+
+    return ok({
+      planId: existing.id,
+      unitIds: existingUnits.map((row) => row.id),
+    });
+  }
+}
