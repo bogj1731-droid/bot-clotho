@@ -70,6 +70,20 @@
 ## 6. 阶段状态
 
 - 阶段0：备份、基线命令记录、SQLite 门槛已完成；PRE1 在用户授权后按锁文件安装依赖 `ws` 并重跑，`npm ci`、`npm test`（320/320）、`npm run check` 均退出 0，基线转绿
-- 阶段1：未开始。事件契约/keys/schema、账本、采集与互动分离、Store 迁移、送达记录、备份恢复 CLI 均不存在
+- 阶段1：独立底座已实现，尚未接入聊天运行路径。已新增事件契约/keys、SQLite schema/连接与OneBot纯事件归一化；账本、采集与互动分离、Store迁移、送达记录、备份恢复CLI仍待后续批次
 
-相关维护说明：[docs/MAINTENANCE.md](MAINTENANCE.md)、[docs/ARCHITECTURE.md](ARCHITECTURE.md)。本次阶段0的证据摘要见 [.harness/preflight/result.md](../.harness/preflight/result.md)。
+相关维护说明：[docs/MAINTENANCE.md](MAINTENANCE.md)、[docs/ARCHITECTURE.md](ARCHITECTURE.md)。阶段0原始日志与内部证据仅保存在本工作副本的 `.harness/preflight/`，不随源码发布；本页保留可公开的命令与结果摘要。
+
+## 7. 阶段1底座批次（20261107-foundation）
+
+| 模块 | 落点 | 已完成 | 定向测试 |
+| --- | --- | --- | --- |
+| 事件契约与稳定键 | [contracts.js](../src/core/contracts.js)、[keys.js](../src/core/keys.js) | Route/Event、统一Result、route/identity/dedupe键；强去重不受时间修正影响，弱键需epoch+sequence | [core-contracts.test.js](../test/core-contracts.test.js)：14/14，exit 0 |
+| SQLite底座 | [sqlite.js](../src/storage/sqlite.js)、[001-initial.js](../src/storage/migrations/001-initial.js) | 主库/UTC年库、幂等迁移、WAL、事务回滚、共享写屏障；目录0700/库0600 | [sqlite-storage.test.js](../test/sqlite-storage.test.js)：8/8，exit 0 |
+| OneBot归一化 | [onebot-normalize.js](../src/adapters/onebot-normalize.js) | 消息/撤回安全归一化；过滤协议echo/心跳；无网络或存储副作用 | [onebot-normalize.test.js](../test/onebot-normalize.test.js)：12/12，exit 0 |
+
+本批三个DeepSeek Flash（max）任务同时执行，写入路径互不重叠。合计34项定向测试通过；未重复运行全量基线。主会话核对写入边界、抽检事务/队列测试证据及跨模块契约边界，未改写可用实现。原有 `Store` 仍使用JSON，旧 `onebot.js` 仍保留原筛选行为，不能把纯归一化函数的能力当成线上采集已扩大。本批未读取真实数据、启动服务或执行真实QQ发送。
+
+主库schema版本1含身份/link/route/locator/turn/delivery/offset/outbox/import骨架；年库含events/event_audit。尚无业务写入、迁移或恢复工具，勿手工用新库替换生产JSON。下一批建立ledger/delivery/backup服务，再统一接入既有流程。
+
+Git：阶段0提交 `f2ccf00`；本批代码与本页随独立底座提交。仓库原无Git身份，自动化提交使用每条命令临时配置的 `Alice Maintenance Bot <alice-maintenance@localhost>`，未改用户或全局Git配置。
