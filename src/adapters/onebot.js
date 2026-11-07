@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import {
   AdapterError,
@@ -12,6 +13,7 @@ import {
   policyReason,
   redactSecrets,
 } from "./shared.js";
+import { normalizeOneBotEvent } from "./onebot-normalize.js";
 
 const RECONNECT_DELAYS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const RATE_LIMIT_BLOCK_MS = 60_000;
@@ -62,6 +64,9 @@ export class OneBotAdapter {
     this._actionBlocked = false;
     this._blockedReason = null;
     this._blockedUntil = null;
+    this._namespace = "default";
+    this._epoch = randomUUID();
+    this._sequence = 0;
   }
 
   async start(onMessage) {
@@ -520,7 +525,13 @@ export class OneBotAdapter {
       return;
     }
 
-    if (payload.post_type !== "message" || !["private", "group"].includes(payload.message_type)) {
+    if (payload.post_type !== "message" && payload.post_type !== "notice") {
+      return;
+    }
+    if (
+      payload.post_type === "message" &&
+      !["private", "group"].includes(payload.message_type)
+    ) {
       return;
     }
     this._handleEvent(payload).catch((error) => {
@@ -532,52 +543,104 @@ export class OneBotAdapter {
 
   async _handleEvent(payload) {
     this._selfId = String(payload.self_id ?? this._selfId ?? "");
+    // Restriction gates stay transport-level: no fact is emitted while a
+    // side-effect ban is active, matching the existing action-block behavior.
     if (this._refreshRestrictionState()) return;
-    const userId = String(payload.user_id ?? payload.sender?.user_id ?? "");
-    if (!userId || (this._selfId && userId === this._selfId)) return;
+
+    const sequence = this._sequence + 1;
+    const fact = normalizeOneBotEvent(payload, {
+      namespace: this._namespace,
+      epoch: this._epoch,
+      sequence,
+      receivedAt: Date.now(),
+    });
+    if (!fact) return;
+    this._sequence = sequence;
+    this._lastEventAt = new Date().toISOString();
+
+    const policy = normalizePolicy(this._currentPolicy());
+    const interactionEligible = this._isInteractionEligible(fact, payload, policy);
+    const event =
+      fact.kind === "recall"
+        ? this._recallLegacyEvent(fact)
+        : this._messageLegacyEvent(fact, payload);
+    event.fact = fact;
+    event.interactionEligible = interactionEligible;
+    if (!interactionEligible) {
+      logSafely(
+        this.logger,
+        "debug",
+        `OneBot inbound fact delivered without interaction: ${fact.kind}`,
+      );
+    }
+    await this._onMessage(event);
+  }
+
+  /**
+   * Preserve the historical callback fields event consumers already use while
+   * the normalized fact is the durable representation.
+   */
+  _messageLegacyEvent(fact, payload) {
+    const parsed = parseOneBotMessage(payload.message);
+    const rawMessage = String(payload.raw_message ?? "");
+    const groupId =
+      fact.route.conversationType === "group" ? fact.route.conversationId : undefined;
+    return {
+      id: fact.platformEventId ?? String(payload.message_id ?? ""),
+      channel: "onebot",
+      userId: fact.senderId ?? "",
+      scope: fact.route.conversationType,
+      conversationId: fact.route.conversationId,
+      ...(groupId ? { groupId } : {}),
+      text: parsed.text || (Array.isArray(payload.message) ? "" : rawMessage),
+      attachments: parsed.attachments,
+      links: Array.isArray(parsed.links) ? parsed.links : [],
+      timestamp: new Date(fact.occurredAt).toISOString(),
+    };
+  }
+
+  _recallLegacyEvent(fact) {
+    const groupId =
+      fact.route.conversationType === "group" ? fact.route.conversationId : undefined;
+    return {
+      id: fact.platformEventId ?? "",
+      channel: "onebot",
+      userId: fact.senderId ?? "",
+      scope: fact.route.conversationType,
+      conversationId: fact.route.conversationId,
+      ...(groupId ? { groupId } : {}),
+      text: "",
+      attachments: [],
+      links: [],
+      timestamp: new Date(fact.occurredAt).toISOString(),
+    };
+  }
+
+  _isInteractionEligible(fact, payload, policy) {
+    if (fact.kind !== "message") return false;
+    if (fact.direction !== "in" || fact.metadata?.selfMessage === true) return false;
     if (
       payload.sender?.is_bot === true ||
       payload.sender?.bot === true ||
       payload.sender?.role === "bot"
     ) {
-      return;
+      return false;
     }
-    if (this._lastConfig.botUserIds.includes(userId)) return;
-
-    const parsed = parseOneBotMessage(payload.message);
-    const rawMessage = String(payload.raw_message ?? "");
-    const mentionedSelf =
-      parsed.mentionId === this._selfId ||
-      Boolean(this._selfId && rawMessage.includes(`[CQ:at,qq=${this._selfId}]`));
-    const scope = payload.message_type;
-    if (scope === "group" && !mentionedSelf) return;
-
-    const groupId = scope === "group" ? String(payload.group_id ?? "") : undefined;
-    if (scope === "group" && !groupId) return;
-    const event = {
-      id: String(payload.message_id ?? ""),
-      channel: "onebot",
-      userId,
-      scope,
-      conversationId: scope === "group" ? groupId : userId,
-      ...(groupId ? { groupId } : {}),
-      text: parsed.text || (Array.isArray(payload.message) ? "" : rawMessage),
-      attachments: parsed.attachments,
-      links: Array.isArray(parsed.links) ? parsed.links : [],
-      timestamp: Number.isFinite(Number(payload.time))
-        ? new Date(Number(payload.time) * 1_000).toISOString()
-        : new Date().toISOString(),
-    };
-    if (!event.id) return;
-
-    this._lastEventAt = new Date().toISOString();
-    const policy = normalizePolicy(this._currentPolicy());
-    const reason = policyReason(event, policy);
-    if (reason) {
-      logSafely(this.logger, "debug", `OneBot inbound skipped: ${reason}`);
-      return;
+    const botUserIds = this._lastConfig?.botUserIds ?? [];
+    if (fact.senderId && botUserIds.includes(fact.senderId)) return false;
+    if (fact.route.conversationType === "group" && fact.metadata?.mentionedSelf !== true) {
+      return false;
     }
-    await this._onMessage(event);
+    const reason = policyReason(
+      {
+        userId: fact.senderId ?? "",
+        scope: fact.route.conversationType,
+        groupId:
+          fact.route.conversationType === "group" ? fact.route.conversationId : undefined,
+      },
+      policy,
+    );
+    return !reason;
   }
 
   async _refreshOnlineStatus() {

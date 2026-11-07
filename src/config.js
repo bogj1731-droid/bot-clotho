@@ -196,6 +196,18 @@ export const defaultConfig = deepFreeze({
 const SECRET_KEYS = new Set(["secret", "apikey", "token"]);
 const CONFIG_FILE = path.join("data", "config.json");
 const saveQueues = new Map();
+const COLLECTION_ROUTE_FIELDS = Object.freeze([
+  "platform",
+  "namespace",
+  "botAccountId",
+  "conversationType",
+  "conversationId",
+]);
+const COLLECTION_CONVERSATION_TYPES = new Set([
+  "private",
+  "group",
+  "qzone_thread",
+]);
 
 function clone(value) {
   return structuredClone(value);
@@ -233,6 +245,53 @@ function assertStringArray(value, label) {
   if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
     throw new TypeError(`${label} 必须是字符串数组`);
   }
+}
+
+function assertCollectionRoute(route, index) {
+  const label = `collection.routes[${index}]`;
+  if (!isPlainObject(route)) {
+    throw new TypeError(`${label} 必须是对象`);
+  }
+  for (const key of Object.keys(route)) {
+    if (!COLLECTION_ROUTE_FIELDS.includes(key)) {
+      throw new TypeError(`${label} 不支持字段 ${key}`);
+    }
+  }
+  for (const field of COLLECTION_ROUTE_FIELDS) {
+    if (!(field in route)) {
+      throw new TypeError(`${label}.${field} 缺失`);
+    }
+    const value = route[field];
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new TypeError(`${label}.${field} 必须是非空字符串`);
+    }
+    if (value.includes("*")) {
+      throw new TypeError(`${label}.${field} 不允许通配符`);
+    }
+  }
+  if (!COLLECTION_CONVERSATION_TYPES.has(route.conversationType)) {
+    throw new TypeError(
+      `${label}.conversationType 必须是 private、group 或 qzone_thread`,
+    );
+  }
+}
+
+function validateCollection(collection) {
+  if (!isPlainObject(collection)) {
+    throw new TypeError("collection 必须是对象");
+  }
+  for (const key of Object.keys(collection)) {
+    if (key !== "enabled" && key !== "routes") {
+      throw new TypeError(`collection 不支持字段 ${key}`);
+    }
+  }
+  if (typeof collection.enabled !== "boolean") {
+    throw new TypeError("collection.enabled 必须是布尔值");
+  }
+  if (!Array.isArray(collection.routes)) {
+    throw new TypeError("collection.routes 必须是数组");
+  }
+  collection.routes.forEach(assertCollectionRoute);
 }
 
 function validateConfig(config) {
@@ -361,6 +420,7 @@ function validateConfig(config) {
   if (!Number.isInteger(policy.maxActionsPerHour) || policy.maxActionsPerHour < 0) {
     throw new TypeError("policy.maxActionsPerHour 必须是非负整数");
   }
+  if (config.collection !== undefined) validateCollection(config.collection);
   if (!isPlainObject(config.qzone)) throw new TypeError("qzone 必须是对象");
   for (const key of ["enabled", "autoPublish", "headless"]) {
     if (typeof config.qzone[key] !== "boolean") {

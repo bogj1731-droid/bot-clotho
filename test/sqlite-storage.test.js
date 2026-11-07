@@ -10,7 +10,7 @@ const testDir = path.dirname(fileURLToPath(import.meta.url));
 // 合成数据库只写本任务目录，避免触碰真实 data/ 与仓库外路径。
 const taskDir = path.resolve(
   testDir,
-  "../.harness/runs/20261107-foundation/T02",
+  "../.harness/runs/20261107-compat/T01",
 );
 await mkdir(taskDir, { recursive: true });
 
@@ -102,6 +102,32 @@ const MAIN_TABLES = Object.freeze({
     "status",
     "error_code",
   ],
+  store_history: [
+    "id",
+    "conversation_key",
+    "role",
+    "kind",
+    "source_event_id",
+    "unit_id",
+    "route_id",
+    "content",
+    "at",
+    "created_at",
+  ],
+  store_conversation_scopes: ["key", "created_at"],
+  store_memory_scopes: ["key", "created_at"],
+  store_memories: [
+    "key",
+    "id",
+    "text",
+    "type",
+    "importance",
+    "source",
+    "created_at",
+    "updated_at",
+    "last_accessed_at",
+  ],
+  store_meta: ["key", "value", "updated_at"],
 });
 
 const YEAR_TABLES = Object.freeze({
@@ -231,10 +257,12 @@ function assertMainSchema(db) {
     .all();
   assert.deepEqual(
     migrations.map((row) => row.version),
-    [1],
+    [1, 2],
   );
-  assert.ok(Number.isInteger(migrations[0].applied_at));
-  assert.ok(migrations[0].applied_at > 0);
+  for (const migration of migrations) {
+    assert.ok(Number.isInteger(migration.applied_at));
+    assert.ok(migration.applied_at > 0);
+  }
 
   assertIndex(db, "platform_links", ["platform", "namespace", "external_id"], {
     unique: true,
@@ -261,6 +289,10 @@ function assertMainSchema(db) {
   assertIndex(db, "import_records", ["source_file", "record_key"], {
     unique: true,
   });
+  assertIndex(db, "store_history", ["source_event_id"], { unique: true });
+  assertIndex(db, "store_history", ["unit_id"], { unique: true });
+  assertIndex(db, "store_history", ["conversation_key", "id"]);
+  assertIndex(db, "store_memories", ["key", "id"], { unique: true });
 
   const mainTables = tableNames(db);
   for (const table of Object.keys(MAIN_TABLES)) {
@@ -291,10 +323,12 @@ function assertYearSchema(db) {
     .all();
   assert.deepEqual(
     migrations.map((row) => row.version),
-    [1],
+    [1, 2],
   );
-  assert.ok(Number.isInteger(migrations[0].applied_at));
-  assert.ok(migrations[0].applied_at > 0);
+  for (const migration of migrations) {
+    assert.ok(Number.isInteger(migration.applied_at));
+    assert.ok(migration.applied_at > 0);
+  }
 
   const seq = db
     .prepare(`PRAGMA table_info(${quoteLiteral("events")})`)
@@ -353,7 +387,7 @@ test("重复打开迁移幂等且数据保留", async (t) => {
 
   const reopened = await ctx.open();
   assertMainSchema(reopened.main);
-  assert.equal(countRows(reopened.main, "schema_migrations"), 1);
+  assert.equal(countRows(reopened.main, "schema_migrations"), 2);
   assert.equal(countRows(reopened.main, "identities"), 1);
   assert.equal(
     reopened.main.prepare("SELECT id FROM identities").get().id,
@@ -462,7 +496,7 @@ test("年库懒开、已有年库发现与schema幂等", async (t) => {
   assert.equal(
     reopened.year(2026).prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()
       .count,
-    1,
+    2,
   );
   assert.equal(
     reopened.year(2026).prepare("SELECT COUNT(*) AS count FROM events").get().count,

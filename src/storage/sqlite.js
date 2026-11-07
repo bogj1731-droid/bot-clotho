@@ -9,6 +9,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { mainSql, yearSql } from "./migrations/001-initial.js";
+import { mainSql as storeMainSql, yearSql as storeYearSql } from "./migrations/002-store.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -20,6 +21,7 @@ const YEAR_FILE_PATTERN = /^(\d{4})\.sqlite$/;
 // 后续Store兼容新增迁移时在此追加；每个条目必须同时提供主库与年库SQL。
 const MIGRATIONS = Object.freeze([
   Object.freeze({ version: 1, mainSql, yearSql }),
+  Object.freeze({ version: 2, mainSql: storeMainSql, yearSql: storeYearSql }),
 ]);
 
 function ensurePrivateDirectory(directory) {

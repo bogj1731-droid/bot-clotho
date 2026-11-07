@@ -104,3 +104,15 @@ Git：阶段0提交 `f2ccf00`，独立底座提交 `47bde28`。仓库原无Git�
 - 配置按秘密字段名脱敏，不承诺识别任意普通文本中人为嵌入的秘密；未迁移旧JSON，未实现阶段2删除/撤权水位。
 - locator按水位增量修复，不覆盖外部手工删除已过水位的旧locator；检测冲突会阻断继续登记，不能跳过冲突接入平台。
 - 尚未触及真实部署、运行数据、Windows/macOS、NapCat或真实QQ收发。下一批完成Store/遗留导入、平台事实接头与collection/恢复策略，再统一连接Engine/index/follow-up。
+
+## 9. 兼容层完成：统一接线前禁止启动
+
+本节是施工状态，不代表阶段1验收通过。
+
+- 平台接头已返回安全`fact`与`interactionEligible`，未@群、暂停、self/bot、撤回通知不会再一概在适配器中丢弃。29项适配器测试通过，另12项既有归一化测试通过。
+- 可选`collection`精确路由校验、采集/互动分离、恢复启动门已实现，26项定向测试通过；未配置collection时不扩大原采集范围。
+- Store/旧JSON迁移已完成：SQLite成为历史/记忆主写，新user只关联既有事件，新assistant只关联已sent单元；旧JSON自动只读迁移一次，离线CLI支持幂等导入。11项Store测试与8项SQLite测试通过，另5项既有Store样本通过。辅助JSON未整迁。
+- Engine/index/分段发送/follow-up的统一接线尚未完成；旧Engine调用缺sourceEventIds/unitId的用例预期失败，未执行本阶段末全量检查。Store.backup()现在返回完整备份目录，不再返回单个JSON路径，调用方还需适配。
+- **此时不能启动应用**：原index尚未消费`interactionEligible`，适配器的新事实回调可能让未@/self/bot进入旧互动链。恢复门也尚未接入真实外发路径。必须完成最终接线后再启动，不能把当前代码当成可部署版本。
+- 风险控制/权限/限流触发时，既有传输入站早退仍保留，不承诺受此限制时事实完整采集。仅安全fact可持久化，旧回调attachments中的签名URL不能原样入账。
+

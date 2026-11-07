@@ -322,6 +322,7 @@ test("QQ reads pause policy on every inbound and reply", async () => {
   let socket;
   let config = qqConfig();
   let calls = 0;
+  const received = [];
   const requests = [];
   const adapter = new QQAdapter({
     getConfig: () => config,
@@ -339,8 +340,9 @@ test("QQ reads pause policy on every inbound and reply", async () => {
       return socket;
     },
   });
-  await adapter.start(async () => {
+  await adapter.start(async (event) => {
     calls += 1;
+    received.push(event);
   });
   socket.open();
   socket.receive({ op: 10, d: { heartbeat_interval: 30_000 } });
@@ -358,6 +360,7 @@ test("QQ reads pause policy on every inbound and reply", async () => {
   });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls, 1);
+  assert.equal(received[0].interactionEligible, true);
 
   config = qqConfig({ policy: { paused: true } });
   socket.receive({
@@ -372,7 +375,10 @@ test("QQ reads pause policy on every inbound and reply", async () => {
     },
   });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
+  assert.equal(received[1].interactionEligible, false);
+  assert.equal(received[1].fact.kind, "message");
+  assert.equal(received[1].fact.platformEventId, "msg-paused");
   await assert.rejects(
     () =>
       adapter.send(
@@ -635,9 +641,9 @@ test("OneBot reports transport connection separately from QQ online health", asy
   await adapter.stop();
 });
 
-test("OneBot ignores group chatter without self mention and messages from bots", async () => {
+test("OneBot delivers facts for unmentioned chatter and bot messages without interaction", async () => {
   let socket;
-  let calls = 0;
+  const received = [];
   const adapter = new OneBotAdapter({
     getConfig: () => oneBotConfig({ onebot: { botUserIds: ["7777"] } }),
     logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -646,8 +652,8 @@ test("OneBot ignores group chatter without self mention and messages from bots",
       return socket;
     },
   });
-  await adapter.start(async () => {
-    calls += 1;
+  await adapter.start(async (event) => {
+    received.push(event);
   });
   socket.open();
 
@@ -685,7 +691,16 @@ test("OneBot ignores group chatter without self mention and messages from bots",
     ],
   });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(calls, 0);
+  assert.equal(received.length, 3);
+  assert.equal(received[0].interactionEligible, false);
+  assert.equal(received[0].fact.kind, "message");
+  assert.equal(received[0].fact.metadata.mentionedSelf, false);
+  assert.equal(received[0].fact.senderId, "1234");
+  assert.equal(received[1].interactionEligible, false);
+  assert.equal(received[1].fact.senderId, "7777");
+  assert.equal(received[2].interactionEligible, false);
+  assert.equal(received[2].fact.direction, "out");
+  assert.equal("payload" in received[0], false);
   await adapter.stop();
 });
 
@@ -776,6 +791,7 @@ test("OneBot reads current policy for inbound, reply, and like actions", async (
   let socket;
   let config = oneBotConfig({ policy: { autoActions: false } });
   let inbound = 0;
+  const received = [];
   const adapter = new OneBotAdapter({
     getConfig: () => config,
     logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -785,8 +801,9 @@ test("OneBot reads current policy for inbound, reply, and like actions", async (
       return socket;
     },
   });
-  await adapter.start(async () => {
+  await adapter.start(async (event) => {
     inbound += 1;
+    received.push(event);
   });
   socket.emit("open");
   const statusRequest = socket.sent.find((item) => item.action === "get_status");
@@ -819,7 +836,11 @@ test("OneBot reads current policy for inbound, reply, and like actions", async (
     message: [{ type: "text", data: { text: "paused" } }],
   });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(inbound, 1);
+  assert.equal(inbound, 2);
+  assert.equal(received[0].interactionEligible, true);
+  assert.equal(received[1].interactionEligible, false);
+  assert.equal(received[1].fact.kind, "message");
+  assert.equal(received[1].fact.platformEventId, "2");
   await assert.rejects(
     () =>
       adapter.send(

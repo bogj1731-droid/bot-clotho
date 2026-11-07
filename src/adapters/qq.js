@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import {
   AdapterError,
@@ -10,6 +11,7 @@ import {
   policyReason,
   redactSecrets,
 } from "./shared.js";
+import { normalizeQqEvent } from "./qq-normalize.js";
 
 const GATEWAY_GROUP_AND_C2C = 1 << 25;
 const RECONNECT_DELAYS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
@@ -58,6 +60,9 @@ export class QQAdapter {
     this._lastSeq = null;
     this._heartbeatsOutstanding = 0;
     this._msgSequences = new Map();
+    this._namespace = "default";
+    this._epoch = randomUUID();
+    this._sequence = 0;
   }
 
   async start(onMessage) {
@@ -379,15 +384,30 @@ export class QQAdapter {
     }
 
     if (payload.t !== "C2C_MESSAGE_CREATE" && payload.t !== "GROUP_AT_MESSAGE_CREATE") return;
-    const event = this._normalizeEvent(payload.t, d);
+    const sequence = this._sequence + 1;
+    const fact = normalizeQqEvent(payload.t, d, {
+      botAccountId: this._lastConfig?.appId ?? "",
+      namespace: this._namespace,
+      epoch: this._epoch,
+      sequence,
+      receivedAt: Date.now(),
+    });
+    if (!fact) return;
+    this._sequence = sequence;
     this._lastEventAt = new Date().toISOString();
-    if (!event) return;
 
+    const event = this._legacyEvent(fact, d);
     const policy = normalizePolicy(this._currentPolicy());
     const reason = policyReason(event, policy);
-    if (reason) {
-      logSafely(this.logger, "debug", `QQ inbound skipped: ${reason}`);
-      return;
+    event.fact = fact;
+    event.interactionEligible =
+      !reason && fact.metadata?.botAuthor !== true && fact.direction === "in";
+    if (!event.interactionEligible) {
+      logSafely(
+        this.logger,
+        "debug",
+        `QQ inbound fact delivered without interaction: ${reason ?? "sender-not-eligible"}`,
+      );
     }
 
     try {
@@ -425,36 +445,24 @@ export class QQAdapter {
     );
   }
 
-  _normalizeEvent(type, data) {
-    if (!data || typeof data !== "object") return null;
-    if (type === "C2C_MESSAGE_CREATE") {
-      const userId = String(data.author?.user_openid ?? "");
-      if (!userId || !data.id) return null;
-      return {
-        id: String(data.id),
-        channel: "qq",
-        userId,
-        scope: "private",
-        conversationId: userId,
-        text: String(data.content ?? ""),
-        attachments: oneBotAttachments(data.attachments),
-        timestamp: data.timestamp ?? new Date().toISOString(),
-      };
-    }
-
-    const userId = String(data.author?.member_openid ?? data.author?.id ?? "");
-    const groupId = String(data.group_openid ?? "");
-    if (!userId || !groupId || !data.id || data.author?.bot === true) return null;
+  /**
+   * Preserve the historical callback fields event consumers already use while
+   * the normalized fact is the durable representation. The old attachments
+   * field may keep signed urls in-process for vision, but the fact never does.
+   */
+  _legacyEvent(fact, data) {
+    const scope = fact.route.conversationType;
+    const groupId = scope === "group" ? fact.route.conversationId : undefined;
     return {
-      id: String(data.id),
+      id: fact.platformEventId,
       channel: "qq",
-      userId,
-      scope: "group",
-      conversationId: groupId,
-      groupId,
-      text: String(data.content ?? ""),
-      attachments: oneBotAttachments(data.attachments),
-      timestamp: data.timestamp ?? new Date().toISOString(),
+      userId: fact.senderId ?? "",
+      scope,
+      conversationId: fact.route.conversationId,
+      ...(groupId ? { groupId } : {}),
+      text: fact.text,
+      attachments: oneBotAttachments(data?.attachments),
+      timestamp: data?.timestamp ?? new Date(fact.occurredAt).toISOString(),
     };
   }
 

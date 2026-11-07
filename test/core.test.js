@@ -16,6 +16,8 @@ import {
   conversationStateKey,
 } from "../src/conversation-state.js";
 import { Store } from "../src/store.js";
+import { DeliveryRepository } from "../src/storage/delivery.js";
+import { routeKey } from "../src/core/keys.js";
 import { Engine } from "../src/engine.js";
 
 async function temporaryDirectory(t) {
@@ -116,6 +118,77 @@ async function setupStore(t) {
   const root = await temporaryDirectory(t);
   const store = await new Store(root).init();
   return { root, store };
+}
+
+let storeFixtureSequence = 0;
+
+function storeFixtureRoute(key) {
+  return {
+    platform: "onebot",
+    namespace: "core-test",
+    botAccountId: "fixture-bot",
+    conversationType: "private",
+    conversationId: key,
+  };
+}
+
+async function registerStoreFixtureEvent(store, route, text, direction = "in") {
+  storeFixtureSequence += 1;
+  const now = Date.now();
+  const result = await store.ledger.register({
+    route,
+    platformEventId: `core-fixture-${storeFixtureSequence}`,
+    kind: "message",
+    direction,
+    senderId: "fixture-user",
+    text,
+    segments: [],
+    occurredAt: now,
+    receivedAt: now,
+    originalTimestamp: null,
+    replyToKey: null,
+    epoch: "core-fixture",
+    sequence: storeFixtureSequence,
+    metadata: {},
+  });
+  assert.equal(result.ok, true, result.message);
+  return result.value.eventId;
+}
+
+// Store 只接受真实入站事件/已 sent 单元作为历史引用；测试用合成账本与投递单元提供来源。
+async function appendStoreFixture(store, key, messages) {
+  const route = storeFixtureRoute(key);
+  await registerStoreFixtureEvent(store, route, "fixture-route-probe");
+  const delivery = new DeliveryRepository(store.storage);
+  const prepared = [];
+  for (const message of messages) {
+    if (message.role === "user") {
+      const eventId = await registerStoreFixtureEvent(
+        store,
+        route,
+        message.content ?? "",
+      );
+      prepared.push({ ...message, sourceEventIds: [eventId] });
+      continue;
+    }
+    const created = await delivery.createPlan({
+      routeId: routeKey(route),
+      units: [{ kind: "text", payload: { text: message.content ?? "" } }],
+    });
+    assert.equal(created.ok, true, created.message);
+    const unitId = created.value.unitIds[0];
+    assert.equal((await delivery.begin(unitId)).ok, true);
+    assert.equal(
+      (
+        await delivery.recordSent(unitId, {
+          platformMessageId: `core-fixture-out-${storeFixtureSequence += 1}`,
+        })
+      ).ok,
+      true,
+    );
+    prepared.push({ ...message, unitId });
+  }
+  await store.append(key, prepared);
 }
 
 test("config deep merge, validation, secret preservation, and public scrubbing", async (t) => {
@@ -648,9 +721,9 @@ test("damaged config is reported and never overwritten", async (t) => {
 test("store persists bounded conversations and isolated memories", async (t) => {
   const { root, store } = await setupStore(t);
   await Promise.all([
-    store.append("private-a", [{ role: "user", content: "A1" }]),
-    store.append("private-a", [{ role: "assistant", content: "A2" }]),
-    store.append("group-g", [{ role: "user", content: "G1" }]),
+    appendStoreFixture(store, "private-a", [{ role: "user", content: "A1" }]),
+    appendStoreFixture(store, "private-a", [{ role: "assistant", content: "A2" }]),
+    appendStoreFixture(store, "group-g", [{ role: "user", content: "G1" }]),
   ]);
   assert.deepEqual(
     (await store.history("private-a")).map((item) => item.content),
@@ -701,7 +774,8 @@ test("store migrates v1 memories to v2 with a backup", async (t) => {
   assert.equal(memories[0].lastAccessedAt, memories[0].createdAt);
 
   const saved = JSON.parse(await readFile(file, "utf8"));
-  assert.equal(saved.version, 2);
+  // 只读归档：SQLite 成为唯一主写后不再回写旧 JSON。
+  assert.equal(saved.version, 1);
   const backups = await readdir(path.join(root, "data", "backups"));
   assert.ok(backups.some((name) => name.startsWith("store-v1-")));
   assert.equal((await store.history("owner"))[0].content, "旧消息");
@@ -766,11 +840,11 @@ test("store searches memories and history inside the current scope only", async 
 
   const conversationKey = JSON.stringify(["onebot", "private", "10001", "10001"]);
   const otherConversationKey = JSON.stringify(["onebot", "private", "10002", "10002"]);
-  await store.append(conversationKey, [
+  await appendStoreFixture(store, conversationKey, [
     { role: "user", content: "我家猫叫咪咪" },
     { role: "assistant", content: "记住了" },
   ]);
-  await store.append(otherConversationKey, [
+  await appendStoreFixture(store, otherConversationKey, [
     { role: "user", content: "我家猫叫花花" },
   ]);
   const history = await store.searchHistory(conversationKey, "猫 咪咪");

@@ -1,7 +1,12 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { rankMatches } from "./search.js";
+import { LedgerRepository } from "./modules/ledger/repository.js";
+import { SqliteStorage } from "./storage/sqlite.js";
+import { StoreRepository } from "./storage/store-repository.js";
+import { createBackup } from "./storage/backup.js";
+import { fingerprintSnapshot, importLegacyFile } from "./storage/legacy-import.js";
 
 const MAX_HISTORY = 80;
 const DEFAULT_MAX_MEMORIES = 50;
@@ -171,32 +176,118 @@ function pruneList(list, maxMemories) {
   return list.filter((memory) => !remove.has(memory.id));
 }
 
-async function atomicWriteJson(file, data) {
-  await mkdir(path.dirname(file), { recursive: true });
-  const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  const temp = `${file}.${suffix}.tmp`;
-  await writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-    flag: "wx",
-  });
+function parseStoreData(raw, file) {
   try {
-    await rename(temp, file);
+    return JSON.parse(raw);
   } catch (error) {
-    await rm(temp, { force: true });
+    if (error instanceof SyntaxError) {
+      throw new Error(`数据文件损坏，已停止载入：${file}`);
+    }
     throw error;
   }
 }
 
+function normalizeEventIds(value, label = "sourceEventIds") {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new TypeError(`${label} 必须是数组`);
+  const ids = [];
+  for (const id of value) {
+    if (typeof id !== "string" || !id.trim()) {
+      throw new TypeError(`${label} 只能包含非空字符串`);
+    }
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+function normalizeUnitId(value, label = "unitId") {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new TypeError(`${label} 必须是非空字符串`);
+  }
+  return value;
+}
+
+function normalizeAppendMessages(messages, options) {
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("append options 必须是对象");
+  }
+  const topEventIds = normalizeEventIds(options.sourceEventIds);
+  const topUnitId = normalizeUnitId(options.unitId);
+  messages.forEach(validateMessage);
+  for (const message of messages) {
+    if (!["user", "assistant"].includes(message.role)) {
+      throw new TypeError(
+        "append 只接受 user/assistant 消息；system/tool 不能关联账本事实",
+      );
+    }
+  }
+  const userCount = messages.filter((message) => message.role === "user").length;
+  const assistantCount = messages.filter(
+    (message) => message.role === "assistant",
+  ).length;
+
+  return messages.map((message) => {
+    if (message.role === "user") {
+      const hasOwn = Object.prototype.hasOwnProperty.call(
+        message,
+        "sourceEventIds",
+      );
+      if (hasOwn && topEventIds.length) {
+        throw new TypeError(
+          "sourceEventIds 不能同时在 append 参数和 user 消息上指定",
+        );
+      }
+      if (!hasOwn && userCount > 1) {
+        throw new TypeError("多条 user 消息必须逐条提供 sourceEventIds");
+      }
+      const ids = hasOwn
+        ? normalizeEventIds(message.sourceEventIds)
+        : topEventIds;
+      if (!ids.length) {
+        throw new TypeError("append 的 user 消息必须引用至少一个真实入站事件");
+      }
+      if (Object.prototype.hasOwnProperty.call(message, "unitId")) {
+        throw new TypeError("user 消息不能引用投递单元");
+      }
+      return { role: "user", sourceEventIds: [...ids], unitId: null };
+    }
+
+    const hasOwn = Object.prototype.hasOwnProperty.call(message, "unitId");
+    if (hasOwn && topUnitId) {
+      throw new TypeError(
+        "unitId 不能同时在 append 参数和 assistant 消息上指定",
+      );
+    }
+    if (!hasOwn && assistantCount > 1) {
+      throw new TypeError("多条 assistant 消息必须逐条提供 unitId");
+    }
+    const unitId = hasOwn ? normalizeUnitId(message.unitId) : topUnitId;
+    if (!unitId) {
+      throw new TypeError("append 的 assistant 消息必须引用真实已发送单元");
+    }
+    if (Object.prototype.hasOwnProperty.call(message, "sourceEventIds")) {
+      throw new TypeError("assistant 消息不能引用入站事件");
+    }
+    return { role: "assistant", sourceEventIds: [], unitId };
+  });
+}
+
 export class Store {
-  constructor(root) {
+  constructor(root, { storage = null, ledger = null } = {}) {
     if (typeof root !== "string" || !root.trim()) {
       throw new TypeError("root 必须是非空路径");
     }
     this.root = path.resolve(root);
     this.file = path.join(this.root, STORE_FILE);
     this.backupDir = path.join(this.root, "data", "backups");
+    this.storage = storage ?? new SqliteStorage(this.root);
+    this.ledger = ledger ?? new LedgerRepository(this.storage);
+    this._ownsStorage = storage === null;
+    this.repository = new StoreRepository(this.storage);
     this.data = emptyData();
+    this._initialized = false;
+    this._closed = false;
     this._queue = Promise.resolve();
   }
 
@@ -211,57 +302,91 @@ export class Store {
 
   async init() {
     return this._locked(async () => {
-      try {
-        const raw = await readFile(this.file, "utf8");
-        const parsed = JSON.parse(raw);
-        const migrated = parsed?.version === 1;
-        this.data = validateData(parsed);
-        if (migrated) {
-          await this._backupDataUnlocked(parsed, "store-v1");
-          await atomicWriteJson(this.file, this.data);
-        }
-      } catch (error) {
-        if (error?.code === "ENOENT") {
-          this.data = emptyData();
-          await atomicWriteJson(this.file, this.data);
-          return this;
-        }
-        if (error instanceof SyntaxError) {
-          throw new Error(`数据文件损坏，已停止载入：${this.file}`);
-        }
-        throw error;
+      if (this._initialized) return this;
+      await this.storage.init();
+      if (this.ledger && typeof this.ledger.init === "function") {
+        await this.ledger.init();
       }
+      await this._importLegacyJsonUnlocked();
+      this._initialized = true;
       return this;
     });
   }
 
-  async history(key) {
-    return this._locked(async () => clone(this.data.conversations[normalizeKey(key)] ?? []));
+  // 旧 JSON 只迁移一次：SQLite 成为唯一主写，store.json 保持原样作为只读归档。
+  async _importLegacyJsonUnlocked() {
+    const sourceFile = path
+      .relative(this.root, this.file)
+      .split(path.sep)
+      .join("/");
+    if (await this.repository.hasImportSource(sourceFile)) return;
+
+    let raw;
+    try {
+      raw = await readFile(this.file, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
+    const parsed = parseStoreData(raw, this.file);
+    const valid = validateData(parsed);
+    const fingerprint = fingerprintSnapshot(valid);
+    const prefix = parsed?.version === 1 ? "store-v1" : "store-legacy";
+    await this._archiveRawUnlocked(raw, prefix);
+    const result = await importLegacyFile({
+      root: this.root,
+      file: this.file,
+      repository: this.repository,
+      validateData,
+      batchId: `auto-${Date.now().toString(36)}-${fingerprint.slice(0, 12)}`,
+    });
+    if (result.status === "imported") this.data = valid;
   }
 
-  async append(key, messages) {
+  async _archiveRawUnlocked(raw, prefix) {
+    await mkdir(this.backupDir, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replaceAll(":", "-");
+    const file = path.join(
+      this.backupDir,
+      `${prefix}-${stamp}-${Math.random().toString(36).slice(2, 8)}.json`,
+    );
+    await writeFile(file, raw.endsWith("\n") ? raw : `${raw}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
+    return file;
+  }
+
+  async close() {
+    return this._locked(async () => {
+      if (this._closed) return;
+      if (this._ownsStorage && typeof this.storage.close === "function") {
+        await this.storage.close();
+      }
+      this._closed = true;
+    });
+  }
+
+  async history(key) {
+    return this._locked(() =>
+      this.repository.history(normalizeKey(key), { limit: MAX_HISTORY }),
+    );
+  }
+
+  async append(key, messages, options = {}) {
     return this._locked(async () => {
       const normalized = normalizeKey(key);
       if (!Array.isArray(messages)) throw new TypeError("messages 必须是数组");
-      messages.forEach(validateMessage);
-      const next = clone(this.data);
-      const current = next.conversations[normalized] ?? [];
-      next.conversations[normalized] = [...current, ...clone(messages)].slice(
-        -MAX_HISTORY,
-      );
-      await atomicWriteJson(this.file, next);
-      this.data = next;
+      const prepared = normalizeAppendMessages(messages, options);
+      await this.repository.append(normalized, prepared, {
+        maxHistory: MAX_HISTORY,
+      });
     });
   }
 
   async resetHistory(key) {
-    return this._locked(async () => {
-      const normalized = normalizeKey(key);
-      const next = clone(this.data);
-      next.conversations[normalized] = [];
-      await atomicWriteJson(this.file, next);
-      this.data = next;
-    });
+    return this._locked(() => this.repository.resetHistory(normalizeKey(key)));
   }
 
   async memories(key, { limit = null, touch = false, touchIntervalMs = TOUCH_INTERVAL_MS } = {}) {
@@ -270,63 +395,46 @@ export class Store {
       if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
         throw new TypeError("记忆 limit 必须是正整数");
       }
-      let sorted = [...(this.data.memories[normalized] ?? [])].sort(compareMemories);
-      if (limit !== null) sorted = sorted.slice(0, limit);
-      if (!touch) return clone(sorted);
-
-      const now = Date.now();
-      const ids = new Set(sorted.map((memory) => memory.id));
-      const next = clone(this.data);
-      let changed = false;
-      for (const memory of next.memories[normalized] ?? []) {
-        if (!ids.has(memory.id)) continue;
-        if (now - timeValue(memory.lastAccessedAt) < touchIntervalMs) continue;
-        memory.lastAccessedAt = new Date(now).toISOString();
-        changed = true;
-      }
-      if (changed) {
-        await atomicWriteJson(this.file, next);
-        this.data = next;
-        const byId = new Map(
-          (next.memories[normalized] ?? []).map((memory) => [memory.id, memory]),
-        );
-        sorted = sorted.map((memory) => byId.get(memory.id) ?? memory);
-      }
-      return clone(sorted);
+      return this.repository.memories(normalized, {
+        limit,
+        touch,
+        touchIntervalMs,
+      });
     });
   }
 
   async searchMemories(key, query, { limit = 10 } = {}) {
     return this._locked(async () => {
       const normalized = normalizeKey(key);
-      const matches = rankMatches(this.data.memories[normalized] ?? [], query, {
+      const list = await this.repository.memories(normalized);
+      return rankMatches(list, query, {
         limit,
         textOf: (memory) => memory.text,
         compare: compareMemories,
       });
-      return clone(matches);
     });
   }
 
   async searchHistory(key, query, { limit = 10 } = {}) {
     return this._locked(async () => {
       const normalized = normalizeKey(key);
-      const messages = (this.data.conversations[normalized] ?? []).filter(
+      const messages = (await this.repository.history(normalized, {
+        limit: MAX_HISTORY,
+      })).filter(
         (message) =>
           ["user", "assistant"].includes(message.role) &&
           typeof message.content === "string" &&
           message.content.trim(),
       );
-      const matches = rankMatches(messages, query, {
+      return rankMatches(messages, query, {
         limit,
         textOf: (message) => message.content,
       });
-      return clone(matches);
     });
   }
 
   async memoryScopes() {
-    return this._locked(async () => clone(Object.keys(this.data.memories)));
+    return this._locked(() => this.repository.memoryScopes());
   }
 
   async remember(
@@ -354,35 +462,9 @@ export class Store {
         throw new TypeError("maxMemories 必须是正整数");
       }
       const timestamp = isoTime(now, new Date().toISOString());
-      const content = text.trim().slice(0, 2000);
-      const normalizedText = normalizeMemoryText(content);
-      const next = clone(this.data);
-      const current = next.memories[normalized] ?? [];
-      const existingIndex = current.findIndex(
-        (memory) => normalizeMemoryText(memory.text) === normalizedText,
-      );
-
-      if (existingIndex >= 0) {
-        const existing = current[existingIndex];
-        const updated = {
-          ...existing,
-          type: importance >= existing.importance ? type : existing.type,
-          importance: Math.max(existing.importance, importance),
-          source: source === "auto" ? existing.source : source,
-          updatedAt: timestamp,
-          lastAccessedAt: timestamp,
-        };
-        next.memories[normalized] = current.map((memory, index) =>
-          index === existingIndex ? updated : memory,
-        );
-        await atomicWriteJson(this.file, next);
-        this.data = next;
-        return clone(updated);
-      }
-
       const memory = {
         id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-        text: content,
+        text: text.trim().slice(0, 2000),
         type,
         importance,
         source,
@@ -390,10 +472,7 @@ export class Store {
         updatedAt: timestamp,
         lastAccessedAt: timestamp,
       };
-      next.memories[normalized] = pruneList([...current, memory], maxMemories);
-      await atomicWriteJson(this.file, next);
-      this.data = next;
-      return clone(memory);
+      return this.repository.remember(normalized, memory, { maxMemories });
     });
   }
 
@@ -403,36 +482,22 @@ export class Store {
       if (typeof id !== "string" || !id) {
         throw new TypeError("记忆 id 必须是非空字符串");
       }
-      const current = this.data.memories[normalized] ?? [];
-      const next = current.filter((memory) => memory.id !== id);
-      if (next.length === current.length) return false;
-      const updated = clone(this.data);
-      updated.memories[normalized] = next;
-      await atomicWriteJson(this.file, updated);
-      this.data = updated;
-      return true;
+      return this.repository.forget(normalized, id);
     });
   }
 
   async clearMemories(key) {
-    return this._locked(async () => {
-      const normalized = normalizeKey(key);
-      const current = this.data.memories[normalized] ?? [];
-      if (!current.length) return 0;
-      const next = clone(this.data);
-      next.memories[normalized] = [];
-      await atomicWriteJson(this.file, next);
-      this.data = next;
-      return current.length;
-    });
+    return this._locked(() =>
+      this.repository.clearMemories(normalizeKey(key)),
+    );
   }
 
   async exportData() {
-    return this._locked(async () => clone(this.data));
+    return this._locked(() => this.repository.exportData());
   }
 
   async _backupDataUnlocked(data, prefix = "store") {
-    await mkdir(this.backupDir, { recursive: true });
+    await mkdir(this.backupDir, { recursive: true, mode: 0o700 });
     const stamp = new Date().toISOString().replaceAll(":", "-");
     const file = path.join(
       this.backupDir,
@@ -447,26 +512,40 @@ export class Store {
   }
 
   async _backupUnlocked() {
-    return this._backupDataUnlocked(this.data);
+    return this._backupDataUnlocked(await this.repository.exportData());
   }
 
   async importData(data) {
     const valid = validateData(data);
     return this._locked(async () => {
       const backupPath = await this._backupUnlocked();
-      const previous = clone(this.data);
-      try {
-        await atomicWriteJson(this.file, valid);
-        this.data = clone(valid);
-      } catch (error) {
-        this.data = previous;
-        throw error;
-      }
+      await this.repository.replaceSnapshot(valid);
+      this.data = clone(valid);
       return { backupPath };
     });
   }
 
   async backup() {
-    return this._locked(() => this._backupUnlocked());
+    return this._locked(async () => {
+      const stamp = new Date().toISOString().replaceAll(":", "-");
+      const destination = path.join(
+        this.root,
+        "backups",
+        `store-${stamp}-${Math.random().toString(36).slice(2, 8)}`,
+      );
+      await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
+      const result = await createBackup(this.storage, {
+        destination,
+        root: this.root,
+      });
+      if (!result?.ok) {
+        throw new Error(
+          `完整备份失败（${result?.code ?? "UNKNOWN"}）：${result?.message ?? "未知错误"}`,
+        );
+      }
+      return result.value.backupDir;
+    });
   }
 }
+
+export { validateData };
