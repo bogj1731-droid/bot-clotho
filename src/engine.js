@@ -5,6 +5,11 @@ import {
   normalizeConversationReview,
 } from "./conversation-state.js";
 import { buildStyleFlags } from "./conversation-style.js";
+import {
+  conversationKeyFor,
+  eventSourceIds,
+  routeForEvent,
+} from "./core/conversation.js";
 import { extractQzonePostLinks } from "./qzone-links.js";
 import { rankMatches } from "./search.js";
 import { CONVERSATION_REVIEW_CONTRACT, STYLE_CONTRACT } from "./style.js";
@@ -441,9 +446,20 @@ export class Engine {
     this._lastActionAt = new Map();
   }
 
+  _requestKey(event) {
+    const route = routeForEvent(event);
+    return safeKey([
+      route?.platform ?? "",
+      route?.namespace ?? "",
+      route?.botAccountId ?? "",
+      event.channel,
+      event.id,
+    ]);
+  }
+
   async handle(rawEvent, options = {}) {
     const event = validateEvent(rawEvent);
-    const requestKey = safeKey([event.channel, event.id]);
+    const requestKey = this._requestKey(event);
     if (this._dedupe.has(requestKey)) {
       return {
         ...structuredClone(this._dedupe.get(requestKey)),
@@ -499,12 +515,7 @@ export class Engine {
   }
 
   _conversationKey(event) {
-    return safeKey([
-      event.channel,
-      event.scope,
-      event.conversationId,
-      event.scope === "group" ? event.groupId : event.userId,
-    ]);
+    return conversationKeyFor(event);
   }
 
   _memoryKey(event, config) {
@@ -736,27 +747,17 @@ export class Engine {
         const historyText =
           event.text.trim() ||
           (stickerLabel ? `[表情包] ${stickerLabel}` : "[表情包]");
-        const turn = options.deferCommit
-          ? {
-              conversationKey,
-              userText: historyText,
-              assistantText: null,
-              memoryKey: null,
-              history,
-              config,
-              event,
-              explicitRemembered: false,
-            }
-          : null;
-        if (!options.deferCommit) {
-          const savedMessages = [{ role: "user", content: historyText }];
-          try {
-            await this.store.append(conversationKey, savedMessages);
-            await this._recordUnderstanding(event, savedMessages);
-          } catch (error) {
-            this._logWarning("保存终止聊天消息失败", error);
-          }
-        }
+        const turn = this._turnFor({
+          conversationKey,
+          stateKey: conversationStateKey(event),
+          userText: historyText,
+          assistantText: null,
+          memoryKey: null,
+          history,
+          config,
+          event,
+          explicitRemembered: false,
+        });
         if (signal?.aborted) throw cancelledError();
         let images = [];
         if (
@@ -786,7 +787,7 @@ export class Engine {
             stickerOnly: true,
             chatEnded: true,
             terminatedAt: verdict.terminatedAt ?? null,
-            ...(turn ? { turn } : {}),
+            turn,
           };
         }
         return {
@@ -796,7 +797,7 @@ export class Engine {
           suppressed: true,
           chatEnded: true,
           terminatedAt: verdict.terminatedAt ?? null,
-          ...(turn ? { turn } : {}),
+          turn,
         };
       }
       return this._runAI(event, config, history, options);
@@ -1055,7 +1056,6 @@ export class Engine {
 
   async _runAI(event, config, historyOverride, options = {}) {
     const signal = options.signal ?? null;
-    const deferCommit = options.deferCommit === true;
     if (signal?.aborted) throw cancelledError();
     const conversationKey = this._conversationKey(event);
     const stateKey = conversationStateKey(event);
@@ -1084,7 +1084,9 @@ export class Engine {
       Number.isInteger(configuredHistoryLimit) && configuredHistoryLimit >= 0
         ? configuredHistoryLimit
         : DEFAULT_AI_HISTORY_MESSAGES;
-    const contextHistory = historyLimit === 0 ? history : history.slice(-historyLimit);
+    const contextHistory = (historyLimit === 0 ? history : history.slice(-historyLimit)).map(
+      (message) => ({ role: message.role, content: message.content }),
+    );
     const memoryEnabled = config.memory?.enabled !== false;
     const memoryText = memories.length
       ? memories
@@ -1426,71 +1428,6 @@ export class Engine {
           stickerSent &&
           !modelText &&
           actionResults.every((item) => item.startsWith("已加入本次回复：表情包"));
-        if (deferCommit) {
-          return {
-            text,
-            faces,
-            images: replyImages,
-            stickerOnly,
-            ...pacing,
-            styleFlags,
-            ...(actionSideEffect ? { actionExecuted: true } : {}),
-            ...(reviewed.silent ? { suppressed: true, silent: true } : {}),
-            turn: this._turnFor({
-              conversationKey,
-              stateKey,
-              userText: event.text,
-              assistantText: reviewed.silent ? null : text,
-              memoryKey,
-              history,
-              config,
-              event,
-              explicitRemembered: rememberedThisTurn,
-              stateReview,
-              styleFlags,
-              pacing,
-              actionExecuted: actionSideEffect,
-            }),
-          };
-        }
-        let savedMessages = null;
-        try {
-          if (reviewed.silent) {
-            savedMessages = [{ role: "user", content: event.text }];
-            await this.store.append(conversationKey, savedMessages);
-          } else {
-            savedMessages = [
-              { role: "user", content: event.text },
-              { role: "assistant", content: text },
-            ];
-            await this._saveTurn(conversationKey, event.text, text);
-          }
-          await this._recordUnderstanding(event, savedMessages);
-        } catch (error) {
-          if (!execution.attempted) throw error;
-        }
-        if (!reviewed.silent) {
-          this._scheduleMemory({
-            event,
-            memoryKey,
-            history,
-            config,
-            explicitRemembered: rememberedThisTurn,
-          });
-        }
-        if (stateReview || styleFlags) {
-          try {
-            await this.conversationState.updateTurn({
-              conversationKey: stateKey,
-              event,
-              config,
-              review: stateReview,
-              styleFlags,
-            });
-          } catch {
-            this._logWarning("保存会话短期状态失败");
-          }
-        }
         return {
           text,
           faces,
@@ -1500,6 +1437,21 @@ export class Engine {
           styleFlags,
           ...(actionSideEffect ? { actionExecuted: true } : {}),
           ...(reviewed.silent ? { suppressed: true, silent: true } : {}),
+          turn: this._turnFor({
+            conversationKey,
+            stateKey,
+            userText: event.text,
+            assistantText: reviewed.silent ? null : text,
+            memoryKey,
+            history,
+            config,
+            event,
+            explicitRemembered: rememberedThisTurn,
+            stateReview,
+            styleFlags,
+            pacing,
+            actionExecuted: actionSideEffect,
+          }),
         };
       }
 
@@ -1724,63 +1676,6 @@ export class Engine {
       Boolean(event.qzoneCommentResult) ||
       faces.length > 0 ||
       replyImages.length > 0;
-    if (deferCommit) {
-      return {
-        text,
-        faces,
-        images: replyImages,
-        stickerOnly,
-        ...pacing,
-        styleFlags,
-        ...(actionSideEffect ? { actionExecuted: true } : {}),
-        turn: this._turnFor({
-          conversationKey,
-          stateKey,
-          userText: event.text,
-          assistantText: text,
-          memoryKey,
-          history,
-          config,
-          event,
-          explicitRemembered: rememberedThisTurn,
-          stateReview: null,
-          styleFlags,
-          pacing,
-          actionExecuted: actionSideEffect,
-        }),
-      };
-    }
-    let savedMessages = null;
-    try {
-      savedMessages = [
-        { role: "user", content: event.text },
-        { role: "assistant", content: text },
-      ];
-      await this._saveTurn(conversationKey, event.text, text);
-      await this._recordUnderstanding(event, savedMessages);
-    } catch (error) {
-      if (!execution.attempted) throw error;
-    }
-    this._scheduleMemory({
-      event,
-      memoryKey,
-      history,
-      config,
-      explicitRemembered: rememberedThisTurn,
-    });
-    if (this.conversationState) {
-      try {
-        await this.conversationState.updateTurn({
-          conversationKey: stateKey,
-          event,
-          config,
-          review: null,
-          styleFlags,
-        });
-      } catch {
-        this._logWarning("保存会话短期状态失败");
-      }
-    }
     return {
       text,
       faces,
@@ -1789,6 +1684,21 @@ export class Engine {
       ...pacing,
       styleFlags,
       ...(actionSideEffect ? { actionExecuted: true } : {}),
+      turn: this._turnFor({
+        conversationKey,
+        stateKey,
+        userText: event.text,
+        assistantText: text,
+        memoryKey,
+        history,
+        config,
+        event,
+        explicitRemembered: rememberedThisTurn,
+        stateReview: null,
+        styleFlags,
+        pacing,
+        actionExecuted: actionSideEffect,
+      }),
     };
   }
 
@@ -1892,12 +1802,13 @@ export class Engine {
       explicitRemembered,
       stateReview,
       styleFlags,
+      sourceEventIds: eventSourceIds(event),
       ...(pacing ?? {}),
       ...(actionExecuted ? { actionExecuted: true } : {}),
     };
   }
 
-  async commitTurn(reply) {
+  async commitTurn(reply, { assistantUnitId = null } = {}) {
     const turn = reply?.turn;
     if (
       !turn ||
@@ -1907,26 +1818,36 @@ export class Engine {
     ) {
       return false;
     }
-    let savedMessages;
-    if (turn.assistantText === null || turn.assistantText === undefined) {
-      savedMessages = [
-        { role: "user", content: turn.userText },
-      ];
-      await this.store.append(turn.conversationKey, savedMessages);
-    } else {
-      savedMessages = [
-        { role: "user", content: turn.userText },
-        { role: "assistant", content: turn.assistantText },
-      ];
-      await this._saveTurn(
-        turn.conversationKey,
-        turn.userText,
-        turn.assistantText,
+    const hasAssistant =
+      typeof turn.assistantText === "string" && turn.assistantText.trim() !== "";
+    if (hasAssistant && typeof assistantUnitId !== "string") {
+      throw new TypeError("提交 assistant 历史需要已发送的投递单元");
+    }
+    const messages = [];
+    const sourceEventIds = eventSourceIds(turn.event);
+    if (sourceEventIds.length) {
+      messages.push({
+        role: "user",
+        content: turn.userText,
+        sourceEventIds,
+      });
+    }
+    if (hasAssistant) {
+      messages.push({
+        role: "assistant",
+        content: turn.assistantText,
+        unitId: assistantUnitId,
+      });
+    }
+    if (messages.length) {
+      await this.store.append(turn.conversationKey, messages);
+      await this._recordUnderstanding(
+        turn.event,
+        messages.map((message) => ({ role: message.role, content: message.content })),
       );
     }
-    await this._recordUnderstanding(turn.event, savedMessages);
     turn.committed = true;
-    const cached = this._dedupe.get(safeKey([turn.event?.channel, turn.event?.id]));
+    const cached = this._dedupe.get(this._requestKey(turn.event));
     if (cached?.turn) cached.turn.committed = true;
     if ((turn.stateReview || turn.styleFlags) && this.conversationState) {
       try {
@@ -1941,7 +1862,7 @@ export class Engine {
         this._logWarning("保存会话短期状态失败");
       }
     }
-    if (turn.assistantText !== null && turn.assistantText !== undefined) {
+    if (hasAssistant) {
       this._scheduleMemory({
         event: turn.event,
         memoryKey: turn.memoryKey,
@@ -1956,7 +1877,7 @@ export class Engine {
 
   async commitDeliveredTurn(
     reply,
-    { assistantText = null, userTexts = [], final = false } = {},
+    { assistantText = null, assistantUnitId = null, userTexts = [], final = false } = {},
   ) {
     const turn = reply?.turn;
     if (!turn || turn.finalized) return false;
@@ -1964,23 +1885,62 @@ export class Engine {
       typeof assistantText === "string" && assistantText.trim()
         ? assistantText
         : null;
+    if (assistant && typeof assistantUnitId !== "string") {
+      throw new TypeError("提交 assistant 历史需要已发送的投递单元");
+    }
     const supplements = Array.isArray(userTexts)
       ? userTexts
-          .filter((text) => typeof text === "string" && text.trim())
-          .map((text) => text.trim())
+          .map((item) => {
+            if (typeof item === "string") {
+              return { text: item.trim(), sourceEventIds: [] };
+            }
+            if (!item || typeof item !== "object") return null;
+            const sourceEventIds = Array.isArray(item.sourceEventIds)
+              ? item.sourceEventIds.filter(
+                  (id) => typeof id === "string" && id,
+                )
+              : [];
+            return {
+              text: typeof item.text === "string" ? item.text.trim() : "",
+              sourceEventIds,
+            };
+          })
+          .filter((item) => item && item.text && item.sourceEventIds.length)
       : [];
     return this._serialize(turn.conversationKey, async () => {
       if (turn.finalized) return false;
       const messages = [];
       const firstCommit = !turn.committed;
-      if (firstCommit) messages.push({ role: "user", content: turn.userText });
-      for (const text of supplements) {
-        messages.push({ role: "user", content: text });
+      if (firstCommit) {
+        const turnSourceIds = eventSourceIds(turn.event);
+        if (turnSourceIds.length) {
+          messages.push({
+            role: "user",
+            content: turn.userText,
+            sourceEventIds: turnSourceIds,
+          });
+        }
       }
-      if (assistant) messages.push({ role: "assistant", content: assistant });
+      for (const supplement of supplements) {
+        messages.push({
+          role: "user",
+          content: supplement.text,
+          sourceEventIds: supplement.sourceEventIds,
+        });
+      }
+      if (assistant) {
+        messages.push({
+          role: "assistant",
+          content: assistant,
+          unitId: assistantUnitId,
+        });
+      }
       if (messages.length) {
         await this.store.append(turn.conversationKey, messages);
-        await this._recordUnderstanding(turn.event, messages);
+        await this._recordUnderstanding(
+          turn.event,
+          messages.map((message) => ({ role: message.role, content: message.content })),
+        );
       }
       if (firstCommit) turn.committed = true;
       if (assistant) {
@@ -1990,9 +1950,7 @@ export class Engine {
         turn.deliveredUserSupplementCount =
           (turn.deliveredUserSupplementCount ?? 0) + supplements.length;
       }
-      const cached = this._dedupe.get(
-        safeKey([turn.event?.channel, turn.event?.id]),
-      );
+      const cached = this._dedupe.get(this._requestKey(turn.event));
       if (cached?.turn) {
         cached.turn.committed = turn.committed;
         cached.turn.deliveredAssistantCount = turn.deliveredAssistantCount;
@@ -2041,13 +1999,6 @@ export class Engine {
     } catch {
       this._logWarning("记录用户画像素材失败");
     }
-  }
-
-  async _saveTurn(key, userText, assistantText) {
-    await this.store.append(key, [
-      { role: "user", content: userText },
-      { role: "assistant", content: assistantText },
-    ]);
   }
 
   async _recall({ event, memoryKey, conversationKey, config, args }) {

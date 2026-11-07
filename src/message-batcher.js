@@ -1,3 +1,5 @@
+import { routeForEvent } from "./core/conversation.js";
+
 const DEFAULT_SILENT_MS = 2_000;
 const MAX_SEEN_EVENTS = 2_000;
 const MAX_SEMANTIC_EXTRA_MS = 1_000;
@@ -152,6 +154,17 @@ export function mergeEvents(events) {
   const attachments = events.flatMap((event) =>
     Array.isArray(event?.attachments) ? event.attachments : [],
   );
+  const mergedSourceIds = [];
+  for (const event of events) {
+    const sourceIds = Array.isArray(event?.sourceEventIds)
+      ? event.sourceEventIds
+      : [];
+    for (const sourceId of sourceIds) {
+      if (typeof sourceId === "string" && sourceId && !mergedSourceIds.includes(sourceId)) {
+        mergedSourceIds.push(sourceId);
+      }
+    }
+  }
   const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const mergedId =
     typeof last?.id === "string" && last.id.trim()
@@ -164,6 +177,7 @@ export function mergeEvents(events) {
     attachments,
     timestamp: last?.timestamp ?? new Date().toISOString(),
     mergedCount: events.length,
+    ...(mergedSourceIds.length ? { sourceEventIds: mergedSourceIds } : {}),
   };
 }
 
@@ -192,6 +206,17 @@ export function sleepWithSignal(ms, signal, {
 }
 
 function conversationKey(event) {
+  const route = routeForEvent(event);
+  if (route) {
+    return JSON.stringify([
+      route.platform,
+      route.namespace,
+      route.botAccountId,
+      route.conversationType,
+      route.conversationId,
+      event.userId,
+    ]);
+  }
   return JSON.stringify([
     event.channel,
     event.scope,
@@ -395,9 +420,19 @@ export class MessageBatcher {
 
   _seenKey(event) {
     const id = typeof event?.id === "string" ? event.id.trim() : "";
-    if (id) return `${event.channel}:${id}`;
+    const route = routeForEvent(event);
+    const routePrefix = route
+      ? JSON.stringify([
+          route.platform,
+          route.namespace,
+          route.botAccountId,
+          route.conversationType,
+          route.conversationId,
+        ])
+      : event.channel;
+    if (id) return `${routePrefix}:${id}`;
     this._counter += 1;
-    return `${event.channel}:${event.scope}:${event.conversationId}:${event.userId}:${this.now()}:${this._counter}`;
+    return `${routePrefix}:${event.channel}:${event.scope}:${event.conversationId}:${event.userId}:${this.now()}:${this._counter}`;
   }
 
   _rememberSeen(key) {

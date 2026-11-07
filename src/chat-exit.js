@@ -4,6 +4,12 @@ import path from "node:path";
 import { chat as defaultChat } from "./ai.js";
 import { chatExitDefaults, followUpDefaults } from "./config.js";
 import { extractJson } from "./memory.js";
+import {
+  conversationKeyFor,
+  presenceKeyFor,
+  routeForEvent,
+  routeFromConversationKey,
+} from "./core/conversation.js";
 
 const STATE_VERSION = 2;
 const STATE_FILE = path.join("data", "chat-state.json");
@@ -100,6 +106,9 @@ function normalizeEntry(key, raw) {
     typeof raw.conversationKey === "string" && raw.conversationKey
       ? raw.conversationKey
       : JSON.stringify([channel, "private", conversationId, userId]);
+  const route = isPlainObject(raw.route)
+    ? raw.route
+    : routeFromConversationKey(conversationKey);
   const followupReason =
     typeof raw.followupReason === "string"
       ? raw.followupReason.trim().slice(0, 200)
@@ -115,6 +124,7 @@ function normalizeEntry(key, raw) {
     scope: "private",
     userId,
     conversationId,
+    route,
     followUpAt,
     followUpMinutes,
     followUpStatus,
@@ -180,7 +190,7 @@ export function chatExitKey(event) {
   ) {
     return null;
   }
-  return JSON.stringify([event.channel, event.scope, event.conversationId]);
+  return presenceKeyFor(event);
 }
 
 export class ChatExitState {
@@ -318,14 +328,12 @@ export class ChatExitState {
           ? "needs_time"
           : requestedStatus;
       const next = structuredClone(this.data);
+      const conversationKey = conversationKeyFor(event);
       next.conversations[key] = {
         terminatedAt: at,
-        conversationKey: JSON.stringify([
-          event.channel,
-          "private",
-          event.conversationId,
-          event.userId,
-        ]),
+        conversationKey,
+        route:
+          routeForEvent(event) ?? routeFromConversationKey(conversationKey),
         channel: event.channel,
         scope: "private",
         userId: String(event.userId),

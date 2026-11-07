@@ -44,7 +44,7 @@ Alice 自己启动的 HTTP 服务只监听 `127.0.0.1`，默认不开放到局�
 
 ## 运行要求
 
-- Node.js 22 或更高版本。
+- Node.js 22.23.2 或更高版本（实测版本）。
 - Windows 或 macOS。
 - 使用个人号路线时，需要自行安装并登录 NapCatQQ；源码发布包不包含 NapCat 或其登录数据。QQ 空间发布要求 NapCat `>= 4.18.18`。
 - 需要 AI 回复时，在设置中填写兼容 OpenAI Chat Completions 的 Base URL、API Key 和模型名。当前默认模型是 `deepseek-flash`。
@@ -53,7 +53,7 @@ Alice 自己启动的 HTTP 服务只监听 `127.0.0.1`，默认不开放到局�
 
 ### 1. 准备环境
 
-- Node.js 22 或更高版本。
+- Node.js 22.23.2 或更高版本（实测版本）。
 - Windows 或 macOS。
 - 使用个人 QQ 时，需要自行安装并登录 NapCatQQ；源码发布包不包含 NapCat 或其登录数据。QQ 空间发布要求 NapCat `>= 4.18.18`。
 - 下载源码：从 [最新 Release](https://github.com/qsdrghu2007/alice-qqbot/releases/latest) 下载 source zip，或执行：
@@ -70,7 +70,7 @@ node -v
 npm -v
 ```
 
-两条命令都能输出版本号即可。Node.js 版本必须不低于 22。
+两条命令都能输出版本号即可。Node.js 版本必须不低于 22.23.2。
 
 ### 2. 安装依赖
 
@@ -524,7 +524,10 @@ Alice 不读取 QQ 登录 Cookie，不接管验证码，也不提供规避风控
 
 ```text
 data/config.json                 配置（含密钥）
-data/store.json                  聊天历史与长期记忆（version 2）
+data/main.sqlite                 运行主库：路由、账本定位、Store 投影、投递计划/单元
+data/events/YYYY.sqlite          按 UTC 年份切分的入站事件与审计记录
+data/store.json                  v2 旧聊天历史/记忆；仅在首次启动时只读导入，不再写入
+data/restore-state.json          恢复产物标记；存在且 outboundDisabled=true 时默认禁发
 data/conversation-state.json     SHA-256 身份画像、ACL 上下文、短期事项/情绪/共同梗与全局拟人情绪
 data/user-understanding.json     私聊每日理解材料、安全性格枚举、7 日汇总与失败重试状态
 data/conversation-state.json.corrupt-* 损坏会话状态的隔离文件
@@ -544,7 +547,9 @@ data/stickers/usage.json         按会话统计的发送记录
 data/stickers/files/             表情图片文件
 ```
 
-控制台的“导出”和“备份”只覆盖聊天历史与长期记忆，不包含用户理解、短期会话状态、表情库、AI Key、QQ 密钥或 OneBot 令牌；成功导入这份导出后，会重置全部短期会话状态和用户理解。需要完整备份时，直接复制整个项目目录（包含 `data/` 和 `napcat/`）。
+聊天历史与长期记忆以 SQLite 为主写来源；控制台“导出/导入”仍是历史与记忆的快照，成功导入后会重置全部短期会话状态和用户理解。控制台“备份”返回 `data/backups/` 下的完整备份目录，包含主库、年库和授权资源，不包含 NapCat 登录目录；命令行备份/恢复见 `docs/MAINTENANCE.md`。恢复产物默认禁发，必须确认 `data/restore-state.json` 与配置后才能解除。需要完整备份时，也可以直接复制整个项目目录（包含 `data/` 和 `napcat/`）。
+
+状态目录默认是项目根；设置环境变量 `ALICE_STATE_ROOT` 可以把 `data/` 与 SQLite 状态放到另一个目录（代码、`public/` 和 `node_modules/` 仍来自项目根）。这用于验证恢复产物，避免写回原运行数据。
 
 Windows 示例：
 

@@ -45,11 +45,18 @@ function fail(message) {
   process.exitCode = 1;
 }
 
-const major = Number(process.versions.node.split(".")[0]);
-if (!Number.isInteger(major) || major < 22) {
-  fail(`需要 Node.js >= 22，当前为 ${process.version}`);
+const minimumNode = [22, 23, 2];
+const current = process.versions.node.split(".").map(Number);
+const supported =
+  Number.isInteger(current[0]) &&
+  (current[0] > minimumNode[0] ||
+    (current[0] === minimumNode[0] &&
+      (current[1] > minimumNode[1] ||
+        (current[1] === minimumNode[1] && current[2] >= minimumNode[2]))));
+if (!supported) {
+  fail(`需要 Node.js >= ${minimumNode.join(".")}，当前为 ${process.version}`);
 } else {
-  console.log(`Node.js ${process.version} 可用`);
+  console.log(`Node.js ${process.version} 可用（要求 >= ${minimumNode.join(".")}）`);
 }
 
 let packageJson;

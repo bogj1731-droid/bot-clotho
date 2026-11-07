@@ -3,6 +3,7 @@ import { followUpDefaults } from "./config.js";
 import { conversationStateKey } from "./conversation-state.js";
 import { extractJson } from "./memory.js";
 import { STYLE_CONTRACT } from "./style.js";
+import { routeFromConversationKey } from "./core/conversation.js";
 
 const TICK_MS = 60_000;
 const QUIET_JITTER_MINUTES = 15;
@@ -430,6 +431,7 @@ export class FollowUpScheduler {
     chat = defaultChat,
     deliver,
     isReady = () => true,
+    requireRoute = false,
     logger = console,
     now = () => new Date(),
     setIntervalImpl = globalThis.setInterval,
@@ -465,6 +467,7 @@ export class FollowUpScheduler {
     this.chat = chat;
     this.deliver = deliver;
     this.isReady = isReady;
+    this.requireRoute = requireRoute;
     this.logger = logger;
     this.now = now;
     this.setIntervalImpl = setIntervalImpl;
@@ -985,20 +988,38 @@ export class FollowUpScheduler {
       return { key: entry.key, status: "cancelled", reason: "state_changed" };
     }
 
+    const route = entry.route ?? routeFromConversationKey(entry.conversationKey);
+    if (!route && this.requireRoute) {
+      await this.state.markFollowUpSkipped(
+        entry.key,
+        "missing_route",
+        claimed.terminatedAt,
+      );
+      return { key: entry.key, status: "skipped", reason: "missing_route" };
+    }
     const event = {
       id: `followup-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
-      channel: "onebot",
+      channel: route?.platform ?? "onebot",
       scope: "private",
       userId: entry.userId,
       conversationId: entry.conversationId,
       text: "",
       timestamp: now.toISOString(),
+      ...(route ? { fact: { route } } : {}),
     };
     let outcome;
     try {
       outcome = await this.deliver(event, { text, faces: [], images: [] });
     } catch (error) {
       return this._retryOrSkip(claimed, now, settings, "send_failed", error);
+    }
+    if (outcome?.status === "unknown") {
+      await this.state.markFollowUpSkipped(
+        entry.key,
+        "send_unknown",
+        claimed.terminatedAt,
+      );
+      return { key: entry.key, status: "skipped", reason: "send_unknown" };
     }
     if (outcome?.status !== "sent") {
       return this._retryOrSkip(
@@ -1009,12 +1030,16 @@ export class FollowUpScheduler {
       );
     }
 
-    try {
-      await this.store.append(entry.conversationKey, [
-        { role: "assistant", content: text },
-      ]);
-    } catch (error) {
-      this._warn("保存主动回访消息失败", error);
+    if (typeof outcome.unitId === "string" && outcome.unitId) {
+      try {
+        await this.store.append(entry.conversationKey, [
+          { role: "assistant", content: text, unitId: outcome.unitId },
+        ]);
+      } catch (error) {
+        this._warn("保存主动回访消息失败", error);
+      }
+    } else {
+      this._warn("主动回访缺少投递单元，跳过历史写入");
     }
     await this.state.markFollowUpSent(
       entry.key,

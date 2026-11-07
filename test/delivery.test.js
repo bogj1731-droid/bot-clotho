@@ -6,6 +6,7 @@ import {
   calculateReplyDelay,
   calculateSegmentGap,
   canSegmentReply,
+  classifySendFailure,
   conversationDeliveryKey,
   deliverPlannedReply,
   planReplySegments,
@@ -236,7 +237,7 @@ test("the same conversation keeps strict send order", async () => {
   assert.deepEqual(sent, ["first", "second"]);
 });
 
-test("planned delivery commits only successful segments and preserves partial failure", async () => {
+test("planned delivery treats an unmarked failed segment as unknown and keeps delivered segments", async () => {
   const sent = [];
   const committed = [];
   const queue = new ConversationDeliveryQueue({ sleep: async () => {} });
@@ -258,11 +259,148 @@ test("planned delivery commits only successful segments and preserves partial fa
       committed.push({ text: segment.text, final: flags.last });
     },
   });
-  assert.equal(outcome.status, "partial");
+  assert.equal(outcome.status, "unknown");
+  assert.equal(outcome.failureKind, "unknown");
   assert.equal(outcome.failedAtSegment, 1);
   assert.deepEqual(outcome.sentSegments.map((segment) => segment.text), ["第一段。"]);
   assert.deepEqual(sent, ["第一段。", "第二段。"]);
   assert.deepEqual(committed, [{ text: "第一段。", final: false }]);
+});
+
+test("send failure classification never treats an unmarked error as not executed", () => {
+  assert.equal(classifySendFailure(new Error("plain transport error")), false);
+  assert.equal(
+    classifySendFailure(Object.assign(new Error("done"), { dispatched: true, category: "" })),
+    false,
+  );
+  assert.equal(
+    classifySendFailure(Object.assign(new Error("timeout"), { category: "network" })),
+    false,
+  );
+  assert.equal(
+    classifySendFailure(Object.assign(new Error("bad gateway"), { category: "api", status: 502 })),
+    false,
+  );
+  assert.equal(classifySendFailure(undefined), false);
+  assert.equal(
+    classifySendFailure(Object.assign(new Error("blocked"), { category: "policy" })),
+    true,
+  );
+  assert.equal(
+    classifySendFailure(Object.assign(new Error("bad request"), { category: "api", status: 400 })),
+    true,
+  );
+  assert.equal(
+    classifySendFailure(Object.assign(new Error("preflight"), { confirmedNotExecuted: true })),
+    true,
+  );
+});
+
+test("planned delivery cancels remaining pending units on incomplete exits only", async () => {
+  const createJournal = () => {
+    const calls = { createPlan: [], begin: [], recordSent: [], cancelPending: [] };
+    let plans = 0;
+    return {
+      calls,
+      async createPlan(input) {
+        calls.createPlan.push(input);
+        plans += 1;
+        const planId = `plan-${plans}`;
+        return {
+          ok: true,
+          value: {
+            planId,
+            unitIds: input.units.map((_unit, index) => `${planId}-u${index}`),
+          },
+        };
+      },
+      async begin(unitId) {
+        calls.begin.push(unitId);
+        return { ok: true, value: {} };
+      },
+      async recordFailure() {
+        return { ok: true, value: {} };
+      },
+      async recordSent(unitId) {
+        calls.recordSent.push(unitId);
+        return { ok: true, value: {} };
+      },
+      async cancelPending(planId) {
+        calls.cancelPending.push(planId);
+        return { ok: true, value: { cancelled: 1 } };
+      },
+    };
+  };
+  const segments = [
+    { index: 0, total: 3, text: "第一段。" },
+    { index: 1, total: 3, text: "第二段。" },
+    { index: 2, total: 3, text: "第三段。" },
+  ];
+  const common = {
+    event: { channel: "onebot", conversationId: "cancel" },
+    reply: { text: "第一段。第二段。第三段。" },
+    segments,
+    routeId: "qq:private:cancel",
+    sourceEventIds: ["evt-cancel"],
+  };
+  const queue = new ConversationDeliveryQueue({ sleep: async () => {} });
+
+  const complete = createJournal();
+  const sentOutcome = await deliverPlannedReply({
+    ...common,
+    queue,
+    key: "onebot:private:complete",
+    journal: complete,
+    send: async () => {},
+  });
+  assert.equal(sentOutcome.status, "sent");
+  assert.deepEqual(complete.calls.cancelPending, []);
+
+  const failed = createJournal();
+  const unknownOutcome = await deliverPlannedReply({
+    ...common,
+    queue,
+    key: "onebot:private:failed",
+    journal: failed,
+    send: async (_event, reply) => {
+      if (reply.deliverySegment.index === 1) throw new Error("second failed");
+    },
+  });
+  assert.equal(unknownOutcome.status, "unknown");
+  assert.deepEqual(failed.calls.cancelPending, ["plan-1"]);
+
+  const aborted = createJournal();
+  const abortError = Object.assign(new Error("cancelled"), { code: "CANCELLED" });
+  await assert.rejects(
+    deliverPlannedReply({
+      ...common,
+      queue,
+      key: "onebot:private:abort",
+      journal: aborted,
+      send: async () => {},
+      pauseBetween: async (index) => {
+        if (index === 1) throw abortError;
+      },
+    }),
+    abortError,
+  );
+  assert.deepEqual(aborted.calls.cancelPending, ["plan-1"]);
+
+  const cancelFails = createJournal();
+  cancelFails.cancelPending = async () => {
+    throw new Error("cancel write failed");
+  };
+  const stillUnknown = await deliverPlannedReply({
+    ...common,
+    queue,
+    key: "onebot:private:cancel-failed",
+    journal: cancelFails,
+    send: async (_event, reply) => {
+      if (reply.deliverySegment.index === 1) throw new Error("second failed");
+    },
+  });
+  assert.equal(stillUnknown.status, "unknown");
+  assert.equal(stillUnknown.failureKind, "unknown");
 });
 
 test("queue delay and previous work are cancelled before the send boundary", async () => {

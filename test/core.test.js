@@ -191,6 +191,66 @@ async function appendStoreFixture(store, key, messages) {
   await store.append(key, prepared);
 }
 
+async function fixtureUserSource(store, text) {
+  const route = storeFixtureRoute("fixture-history");
+  return [await registerStoreFixtureEvent(store, route, text ?? "")];
+}
+
+async function fixtureSentUnit(store, text) {
+  const route = storeFixtureRoute("fixture-history");
+  await registerStoreFixtureEvent(store, route, text || "fixture-route-probe");
+  const delivery = new DeliveryRepository(store.storage);
+  const created = await delivery.createPlan({
+    routeId: routeKey(route),
+    units: [{ kind: "text", payload: { text: text ?? "" } }],
+  });
+  assert.equal(created.ok, true, created.message);
+  const unitId = created.value.unitIds[0];
+  assert.equal((await delivery.begin(unitId)).ok, true);
+  assert.equal(
+    (
+      await delivery.recordSent(unitId, {
+        platformMessageId: `core-fixture-out-${storeFixtureSequence += 1}`,
+      })
+    ).ok,
+    true,
+  );
+  return unitId;
+}
+
+async function attachUserSource(store, ev) {
+  ev.sourceEventIds = await fixtureUserSource(store, ev.text);
+  return ev;
+}
+
+async function commitEngineReply(
+  engine,
+  reply,
+  store,
+  { assistantText = null, userTexts = [], final = true } = {},
+) {
+  const assistantUnitId = assistantText
+    ? await fixtureSentUnit(store, assistantText)
+    : null;
+  const prepared = [];
+  for (const item of userTexts) {
+    if (typeof item === "string") {
+      prepared.push({
+        text: item,
+        sourceEventIds: await fixtureUserSource(store, item),
+      });
+    } else {
+      prepared.push(item);
+    }
+  }
+  return engine.commitDeliveredTurn(reply, {
+    assistantText,
+    ...(assistantUnitId ? { assistantUnitId } : {}),
+    userTexts: prepared,
+    final,
+  });
+}
+
 test("config deep merge, validation, secret preservation, and public scrubbing", async (t) => {
   const root = await temporaryDirectory(t);
   assert.deepEqual(defaultConfig.autonomy, {
@@ -903,7 +963,8 @@ test("local commands manage only short history and scoped memories", async (t) =
   result = await engine.handle(event({ id: "memories", text: "/memories" }));
   assert.match(result.text, /喜欢热茶/);
 
-  await store.append(
+  await appendStoreFixture(
+    store,
     JSON.stringify(["local", "private", "local-owner", "owner"]),
     [{ role: "user", content: "短期内容" }],
   );
@@ -980,7 +1041,9 @@ test("local privacy commands report partial success when profile clearing throws
     "owner",
   ]);
   const memoryKey = JSON.stringify(["private-memory", "local", "owner"]);
-  await store.append(conversationKey, [{ role: "user", content: "待清空历史" }]);
+  await appendStoreFixture(store, conversationKey, [
+    { role: "user", content: "待清空历史" },
+  ]);
   await store.remember(memoryKey, "待清空记忆");
   const engine = new Engine({
     getConfig: async () => configured(),
@@ -1136,12 +1199,18 @@ test("deferred commit writes history only after the reply is committed", async (
     conversationId: "10001",
     text: "第一条\n第二条",
   });
+  await attachUserSource(store, input);
 
   const reply = await engine.handle(input, { deferCommit: true });
   assert.ok(reply.turn);
   assert.deepEqual(await store.history(conversationKey), []);
 
-  assert.equal(await engine.commitTurn(reply), true);
+  assert.equal(
+    await engine.commitTurn(reply, {
+      assistantUnitId: await fixtureSentUnit(store, "合并后的回复"),
+    }),
+    true,
+  );
   assert.equal(await engine.commitTurn(reply), false);
   const duplicate = await engine.handle(input, { deferCommit: true });
   assert.equal(duplicate.duplicate, true);
@@ -1155,7 +1224,7 @@ test("deferred commit writes history only after the reply is committed", async (
 test("user-understanding context stays after static system and before history", async (t) => {
   const { store } = await setupStore(t);
   const conversationKey = JSON.stringify(["onebot", "private", "10001", "10001"]);
-  await store.append(conversationKey, [
+  await appendStoreFixture(store, conversationKey, [
     { role: "user", content: "很早的一条消息" },
     { role: "assistant", content: "较早的回复" },
   ]);
@@ -1189,7 +1258,8 @@ test("user-understanding context stays after static system and before history", 
     },
   });
 
-  await engine.handle(
+  const understandingInput = await attachUserSource(
+    store,
     event({
       id: "understanding-private",
       channel: "onebot",
@@ -1198,6 +1268,12 @@ test("user-understanding context stays after static system and before history", 
       text: "今天有点累",
     }),
   );
+  const understandingReply = await engine.handle(understandingInput, {
+    deferCommit: true,
+  });
+  await commitEngineReply(engine, understandingReply, store, {
+    assistantText: "画像后的回复",
+  });
   assert.equal(sentMessages[0].role, "system");
   assert.match(sentMessages[0].content, /不要据此迎合、附和或模仿/);
   assert.deepEqual(sentMessages[1], {
@@ -1293,24 +1369,30 @@ test("understanding records each successfully committed history segment once", a
     },
   });
   const reply = await engine.handle(
-    event({
-      id: "understanding-segments",
-      channel: "onebot",
-      userId: "10001",
-      conversationId: "10001",
-      text: "原始消息",
-    }),
+    await attachUserSource(
+      store,
+      event({
+        id: "understanding-segments",
+        channel: "onebot",
+        userId: "10001",
+        conversationId: "10001",
+        text: "原始消息",
+      }),
+    ),
     { deferCommit: true },
   );
   assert.deepEqual(recorded, []);
 
-  await engine.commitDeliveredTurn(reply, { assistantText: "第一段。" });
-  await engine.commitDeliveredTurn(reply, {
+  await commitEngineReply(engine, reply, store, {
+    assistantText: "第一段。",
+    final: false,
+  });
+  await commitEngineReply(engine, reply, store, {
     assistantText: "第二段。",
     userTexts: ["中途补充"],
     final: true,
   });
-  await engine.commitDeliveredTurn(reply, { final: true });
+  await commitEngineReply(engine, reply, store, { final: true });
   assert.deepEqual(recorded, [
     [
       { role: "user", content: "原始消息" },
@@ -1361,11 +1443,15 @@ test("partial delivery commits only sent segments in order and finalizes state o
     conversationId: "10001",
     text: "原始合并消息",
   });
+  await attachUserSource(store, input);
   const reply = await engine.handle(input, { deferCommit: true });
   assert.deepEqual(await store.history(conversationKey), []);
 
   assert.equal(
-    await engine.commitDeliveredTurn(reply, { assistantText: "第一段。" }),
+    await commitEngineReply(engine, reply, store, {
+      assistantText: "第一段。",
+      final: false,
+    }),
     true,
   );
   assert.deepEqual(
@@ -1375,9 +1461,10 @@ test("partial delivery commits only sent segments in order and finalizes state o
   assert.equal(memoryCalls, 0);
 
   assert.equal(
-    await engine.commitDeliveredTurn(reply, {
+    await commitEngineReply(engine, reply, store, {
       assistantText: "第二段。",
       userTexts: ["生成期间补充的消息"],
+      final: false,
     }),
     true,
   );
@@ -1388,7 +1475,7 @@ test("partial delivery commits only sent segments in order and finalizes state o
   assert.equal(memoryCalls, 0);
 
   assert.equal(
-    await engine.commitDeliveredTurn(reply, {
+    await commitEngineReply(engine, reply, store, {
       userTexts: ["未参与本轮生成的补充"],
       final: true,
     }),
@@ -1422,13 +1509,16 @@ test("partial delivery with no successful segment writes only the original user 
     services: { chat: async () => aiReply("没有真正发出去") },
   });
   const reply = await engine.handle(
-    event({
-      id: "partial-user-only",
-      channel: "onebot",
-      userId: "10003",
-      conversationId: "10003",
-      text: "首段发送失败",
-    }),
+    await attachUserSource(
+      store,
+      event({
+        id: "partial-user-only",
+        channel: "onebot",
+        userId: "10003",
+        conversationId: "10003",
+        text: "首段发送失败",
+      }),
+    ),
     { deferCommit: true },
   );
   assert.equal(
@@ -1439,9 +1529,13 @@ test("partial delivery with no successful segment writes only the original user 
     }),
     true,
   );
-  assert.deepEqual(await store.history(conversationKey), [
-    { role: "user", content: "首段发送失败" },
-  ]);
+  assert.deepEqual(
+    (await store.history(conversationKey)).map(({ role, content }) => ({
+      role,
+      content,
+    })),
+    [{ role: "user", content: "首段发送失败" }],
+  );
 });
 
 test("aborted deferred generation never writes history", async (t) => {
@@ -1506,13 +1600,16 @@ test("aborted deferred generation never writes history", async (t) => {
 
 test("review updates state only in commitTurn and keeps dynamic state at the final user message", async (t) => {
   const { store } = await setupStore(t);
-  const input = event({
-    id: "review-commit",
-    channel: "onebot",
-    userId: "10001",
-    conversationId: "10001",
-    text: "晚安",
-  });
+  const input = await attachUserSource(
+    store,
+    event({
+      id: "review-commit",
+      channel: "onebot",
+      userId: "10001",
+      conversationId: "10001",
+      text: "晚安",
+    }),
+  );
   const conversationKey = JSON.stringify(["onebot", "private", "10001", "10001"]);
   let mainPrompt;
   let reviewArgs;
@@ -1613,7 +1710,7 @@ test("review receives only current text, draft, and aggregate style flags", asyn
     text: "今天继续说这个",
   });
   const conversationKey = JSON.stringify(["onebot", "private", "10008", "10008"]);
-  await store.append(conversationKey, [
+  await appendStoreFixture(store, conversationKey, [
     { role: "user", content: "历史用户秘密Z" },
     { role: "assistant", content: "重复卡点回答甲？" },
     { role: "assistant", content: "重复卡点回答乙？" },
@@ -2857,15 +2954,22 @@ test("engine queues automatic memory extraction after a successful reply", async
       },
     },
   });
-  await engine.handle(
-    event({
-      id: "auto-memory",
-      channel: "onebot",
-      userId: "10001",
-      conversationId: "10001",
-      text: "我喜欢热茶",
-    }),
+  const memoryReply = await engine.handle(
+    await attachUserSource(
+      store,
+      event({
+        id: "auto-memory",
+        channel: "onebot",
+        userId: "10001",
+        conversationId: "10001",
+        text: "我喜欢热茶",
+      }),
+    ),
+    { deferCommit: true },
   );
+  await commitEngineReply(engine, memoryReply, store, {
+    assistantText: "好呀",
+  });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].memoryKey, JSON.stringify(["private-memory", "onebot", "10001"]));
   assert.ok(calls[0].history.every((message) => message.content !== "我喜欢热茶"));
@@ -3131,7 +3235,7 @@ test("recall searches full memory first and skips history on a hit", async (t) =
   const memoryKey = JSON.stringify(["private-memory", "onebot", "10001"]);
   const conversationKey = JSON.stringify(["onebot", "private", "10001", "10001"]);
   await store.remember(memoryKey, "用户养的猫叫咪咪", { importance: 8 });
-  await store.append(conversationKey, [
+  await appendStoreFixture(store, conversationKey, [
     { role: "user", content: "我家猫叫咪咪" },
   ]);
   let round = 0;
@@ -3181,7 +3285,7 @@ test("recall searches full memory first and skips history on a hit", async (t) =
 test("recall falls back to local history before OneBot history", async (t) => {
   const { store } = await setupStore(t);
   const conversationKey = JSON.stringify(["onebot", "private", "10001", "10001"]);
-  await store.append(conversationKey, [
+  await appendStoreFixture(store, conversationKey, [
     { role: "user", content: "我家猫叫咪咪" },
   ]);
   let round = 0;
@@ -3613,7 +3717,7 @@ test("ai.historyMessages controls direct context and 0 injects all retained hist
     role: index % 2 === 0 ? "user" : "assistant",
     content: `消息-${index}`,
   }));
-  await store.append(conversationKey, messages);
+  await appendStoreFixture(store, conversationKey, messages);
 
   let captured = [];
   const twoEngine = new Engine({
@@ -3640,7 +3744,7 @@ test("ai.historyMessages controls direct context and 0 injects all retained hist
   assert.match(captured.at(-1), /【当前时间】/);
 
   await store.resetHistory(conversationKey);
-  await store.append(conversationKey, messages);
+  await appendStoreFixture(store, conversationKey, messages);
   const allEngine = new Engine({
     getConfig: async () => configured({ ai: { historyMessages: 0 } }),
     store,

@@ -32,6 +32,19 @@ import { QzonePublisher } from "./qzone.js";
 import { createWebServer, listenLocal } from "./server.js";
 import { StickerLibrary } from "./stickers.js";
 import { Store } from "./store.js";
+import {
+  eventSourceIds,
+  routeIdForEvent,
+} from "./core/conversation.js";
+import { IngressService } from "./hub/ingress.js";
+import { LocalChatService } from "./hub/local-chat.js";
+import {
+  canCollectEvent,
+  canInteractEvent,
+  loadRuntimeGate,
+} from "./hub/runtime-policy.js";
+import { DeliveryRepository } from "./storage/delivery.js";
+import { SqliteStorage } from "./storage/sqlite.js";
 import { TypingIndicator } from "./typing.js";
 import { UserUnderstanding } from "./user-understanding.js";
 import { WebSearchClient } from "./web-search.js";
@@ -89,6 +102,7 @@ export function createReplyFlow({
   logger = console,
   sleep = sleepWithSignal,
   random = Math.random,
+  journal = null,
 }) {
   if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
   if (!engine || typeof engine.handle !== "function") {
@@ -162,6 +176,9 @@ export function createReplyFlow({
       segments: planned,
       delayMs,
       signal,
+      journal,
+      routeId: journal ? routeIdForEvent(event) : null,
+      sourceEventIds: journal ? eventSourceIds(event) : null,
       send: (target, segmentReply) => adapter.send(target, segmentReply),
       isAllowed: () => {
         const current = getConfig();
@@ -224,15 +241,27 @@ export function createReplyFlow({
       const supplementTexts = () =>
         supplementsCommitted
           ? []
-          : (getSupplements?.() ?? []).map(eventHistoryText);
+          : (getSupplements?.() ?? []).map((supplement) => {
+              const text = eventHistoryText(supplement);
+              const sourceEventIds = (supplement?.sourceEventIds ?? []).filter(
+                (id) => typeof id === "string" && id,
+              );
+              // 生产路径保留每个补充事件的账本引用；旧测试夹具没有引用时
+              // 仍以字符串形式传递，避免伪造来源。
+              return sourceEventIds.length
+                ? { text, sourceEventIds }
+                : text;
+            });
       const commitDelivered = async ({
         assistantText = null,
+        assistantUnitId = null,
         userTexts = [],
         final = false,
       } = {}) => {
         if (typeof engine.commitDeliveredTurn === "function") {
           await engine.commitDeliveredTurn(reply, {
             assistantText,
+            ...(assistantUnitId ? { assistantUnitId } : {}),
             userTexts,
             final,
           });
@@ -243,14 +272,14 @@ export function createReplyFlow({
           userTexts.length === 0 &&
           assistantText === (reply?.turn?.assistantText ?? null)
         ) {
-          return engine.commitTurn(reply);
+          return engine.commitTurn(reply, { assistantUnitId });
         }
         throw new Error("Engine 未提供分段历史提交接口");
       };
-      const commitFirst = async (assistantText, final) => {
+      const commitFirst = async (assistantText, final, assistantUnitId = null) => {
         const userTexts = supplementTexts();
         supplementsCommitted = true;
-        await commitDelivered({ assistantText, userTexts, final });
+        await commitDelivered({ assistantText, assistantUnitId, userTexts, final });
         if (userTexts.length) markSupplementsCommitted?.();
       };
       if (reply?.duplicate || reply?.suppressed) {
@@ -285,13 +314,14 @@ export function createReplyFlow({
             }
           : undefined,
         afterSegmentSent: deferCommit
-          ? async (segment, { first, last }) => {
+          ? async (segment, { first, last, unitId }) => {
               if (first && !firstSegmentCommitted) {
                 firstSegmentCommitted = true;
-                await commitFirst(segment.text, last);
+                await commitFirst(segment.text, last, unitId ?? null);
               } else {
                 await commitDelivered({
                   assistantText: segment.text,
+                  assistantUnitId: unitId ?? null,
                   userTexts: [],
                   final: last,
                 });
@@ -302,7 +332,7 @@ export function createReplyFlow({
       if (
         deferCommit &&
         !firstSegmentCommitted &&
-        ["failed", "partial", "suppressed"].includes(outcome?.status)
+        ["failed", "partial", "suppressed", "unknown"].includes(outcome?.status)
       ) {
         if (signal?.aborted) throw new BatchCancelledError();
         if (outcome?.status === "suppressed") onBeforeSend?.();
@@ -314,7 +344,7 @@ export function createReplyFlow({
       } else if (
         deferCommit &&
         firstSegmentCommitted &&
-        ["failed", "partial", "suppressed"].includes(outcome?.status)
+        ["failed", "partial", "suppressed", "unknown"].includes(outcome?.status)
       ) {
         try {
           await commitDelivered({
@@ -350,33 +380,51 @@ export function createReplyFlow({
 
 async function main() {
   const logger = console;
-  const controller = createConfigController(await loadConfig(ROOT));
-  const getConfig = controller.getConfig;
+  const stateRoot = process.env.ALICE_STATE_ROOT
+    ? path.resolve(process.env.ALICE_STATE_ROOT)
+    : ROOT;
+  const gate = await loadRuntimeGate(stateRoot);
+  const controller = createConfigController(await loadConfig(stateRoot));
+  const baseGetConfig = controller.getConfig;
+  const getConfig = () => gate.effectiveConfig(baseGetConfig());
   const delivery = new ConversationDeliveryQueue();
-  const store = new Store(ROOT);
+  const storage = new SqliteStorage(stateRoot);
+  const store = new Store(stateRoot, { storage });
   await store.init();
-  const conversationState = new ConversationState({ root: ROOT, logger });
+  const journal = new DeliveryRepository(storage);
+  const recovery = await journal.recover();
+  await journal.flushAudit();
+  gate.setReady(true);
+  const ingress = new IngressService({
+    ledger: store.ledger,
+    canCollect: (event) => {
+      const route = event?.route ?? event?.fact?.route;
+      if (route?.platform === "local") return true;
+      return canCollectEvent(getConfig(), event);
+    },
+  });
+  const conversationState = new ConversationState({ root: stateRoot, logger });
   await conversationState.init();
   const webSearch = new WebSearchClient({ getConfig, logger });
-  const chatExit = new ChatExitManager({ root: ROOT, logger });
+  const chatExit = new ChatExitManager({ root: stateRoot, logger });
   await chatExit.init();
-  const activity = new ChatActivityTracker({ root: ROOT, logger });
+  const activity = new ChatActivityTracker({ root: stateRoot, logger });
   await activity.init();
-  const stickers = new StickerLibrary({ root: ROOT, getConfig, logger });
+  const stickers = new StickerLibrary({ root: stateRoot, getConfig, logger });
   await stickers.init();
 
   const qq = new QQAdapter({ getConfig, logger });
   const onebot = new OneBotAdapter({ getConfig, logger });
   const typing = new TypingIndicator({ getConfig, adapter: onebot, logger });
   const qzoneComments = new QzoneCommentsManager({
-    root: ROOT,
+    root: stateRoot,
     getConfig,
     onebot,
     logger,
   });
   await qzoneComments.init();
   const qzone = new QzonePublisher({
-    root: ROOT,
+    root: stateRoot,
     getConfig,
     logger,
     onebot,
@@ -384,7 +432,7 @@ async function main() {
   });
   const memory = new MemoryManager({ getConfig, store, logger });
   const userUnderstanding = new UserUnderstanding({
-    root: ROOT,
+    root: stateRoot,
     getConfig,
     chat: aiChat,
     logger,
@@ -401,6 +449,7 @@ async function main() {
     deliver: (event, reply) =>
       replyFlow.deliverReply(onebot, event, reply, { segmentation: false }),
     isReady: () => onebot.status().ready === true,
+    requireRoute: true,
     onTick: async () => {
       await Promise.allSettled([autonomy?.tick(), idleExit?.tick()]);
     },
@@ -445,6 +494,15 @@ async function main() {
     delivery,
     typing,
     activity,
+    journal,
+    logger,
+  });
+  const chatService = new LocalChatService({
+    engine,
+    journal,
+    ingress,
+    ledger: store.ledger,
+    getConfig,
     logger,
   });
 
@@ -458,30 +516,83 @@ async function main() {
     }
   }
 
+  async function markProcessed(eventId, state) {
+    if (!eventId) return;
+    try {
+      await store.ledger.markProcessed(eventId, state);
+    } catch (error) {
+      safeLog(logger, "warn", "ledger process state update failed", error);
+    }
+  }
+
   const batcher = new MessageBatcher({
     handler: async ({
       event,
+      events,
       context,
       signal,
       onBeforeSend,
       getSupplements,
       markSupplementsCommitted,
     }) => {
-      return replyFlow.processEvent(context.adapter, event, {
+      const outcome = await replyFlow.processEvent(context.adapter, event, {
         signal,
         deferCommit: true,
         onBeforeSend,
         getSupplements,
         markSupplementsCommitted,
       });
+      const state = ["suppressed", "duplicate"].includes(outcome?.status)
+        ? "suppressed"
+        : "handled";
+      for (const merged of Array.isArray(events) ? events : [event]) {
+        for (const eventId of merged?.sourceEventIds ?? []) {
+          await markProcessed(eventId, state);
+        }
+      }
+      return outcome;
     },
     silentMs: getConfig().inputDelayMs,
     logger,
   });
 
   async function receive(adapter, event) {
+    let ledgerEventId = null;
+    if (event?.fact) {
+      let accepted;
+      try {
+        accepted = await ingress.accept(event.fact);
+      } catch (error) {
+        safeLog(logger, "warn", "ledger ingress failed", error);
+        return { status: "failed" };
+      }
+      if (!accepted?.ok) {
+        safeLog(logger, "warn", "ledger ingress rejected", accepted?.message);
+        return { status: "failed" };
+      }
+      if (accepted.value.status === "not_collected") {
+        return { status: "suppressed" };
+      }
+      if (accepted.value.status === "duplicate") {
+        return { status: "duplicate" };
+      }
+      ledgerEventId = accepted.value.eventId;
+      event = {
+        ...event,
+        ledgerEventId,
+        sourceEventIds: [ledgerEventId],
+      };
+      if (
+        event.interactionEligible === false ||
+        !canInteractEvent(getConfig(), event)
+      ) {
+        await markProcessed(ledgerEventId, "suppressed");
+        return { status: "suppressed" };
+      }
+    }
     const current = getConfig();
     if (current.policy?.paused || !replyFlow.conversationAllowed(event, current.policy)) {
+      await markProcessed(ledgerEventId, "suppressed");
       return { status: "suppressed" };
     }
 
@@ -493,6 +604,8 @@ async function main() {
         } catch (error) {
           safeLog(logger, "warn", "chat activity update failed", error);
         }
+      } else if (result.status === "duplicate" || result.status === "cancelled") {
+        await markProcessed(ledgerEventId, "suppressed");
       }
       return result;
     }
@@ -512,6 +625,12 @@ async function main() {
         onStatus: (status, extra) => rememberEvent(key, { status, ...extra }),
       });
       rememberEvent(key, outcome);
+      await markProcessed(
+        ledgerEventId,
+        ["suppressed", "duplicate"].includes(outcome?.status)
+          ? "suppressed"
+          : "handled",
+      );
       return outcome;
     })();
     inflightEvents.set(key, operation);
@@ -552,7 +671,7 @@ async function main() {
     };
   }
 
-  autonomy = new Autonomy({ root: ROOT, getConfig, qzone, logger });
+  autonomy = new Autonomy({ root: stateRoot, getConfig, qzone, logger });
   await autonomy.init();
 
   async function persistConfig(root, patch) {
@@ -575,10 +694,12 @@ async function main() {
   } else {
     server = createWebServer({
       root: ROOT,
+      stateRoot,
       getConfig,
       saveConfig: persistConfig,
       store,
       engine,
+      chatService,
       adapters: { qq, onebot },
       qzone,
       qzoneComments,
@@ -626,6 +747,7 @@ async function main() {
     if (closing) return;
     closing = true;
     console.log(`收到 ${signal}，正在停止…`);
+    gate.setReady(false);
     batcher.stop();
     typing.stopAll();
     await userUnderstanding.stop();
@@ -648,11 +770,14 @@ async function main() {
       onebot.stop(),
       qzone.stop(),
     ]);
+    await Promise.allSettled([...inflightEvents.values()]);
     await Promise.allSettled([
       engine.flushMemory({ timeoutMs: 2000 }),
       conversationState.flush(),
       userUnderstanding.flush(),
     ]);
+    await store.close();
+    await storage.close();
   }
 
   for (const signal of ["SIGINT", "SIGTERM"]) {

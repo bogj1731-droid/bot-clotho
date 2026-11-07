@@ -16,6 +16,8 @@ import {
   parseFollowUpDecision,
 } from "../src/follow-up.js";
 import { Store } from "../src/store.js";
+import { DeliveryRepository } from "../src/storage/delivery.js";
+import { routeKey } from "../src/core/keys.js";
 
 const noopLogger = { debug() {}, info() {}, warn() {}, error() {} };
 
@@ -25,6 +27,63 @@ async function setup(t) {
   const state = await new ChatExitState({ root, logger: noopLogger }).init();
   const store = await new Store(root).init();
   return { root, state, store };
+}
+
+const fixtureRoute = {
+  platform: "onebot",
+  namespace: "follow-up-test",
+  botAccountId: "fixture-bot",
+  conversationType: "private",
+  conversationId: "follow-up-history",
+};
+let fixtureSequence = 0;
+
+async function registerFixtureEvent(store, text) {
+  fixtureSequence += 1;
+  const now = Date.now();
+  const result = await store.ledger.register({
+    route: fixtureRoute,
+    platformEventId: `follow-up-fixture-${fixtureSequence}`,
+    kind: "message",
+    direction: "in",
+    senderId: "fixture-user",
+    text: text ?? "",
+    segments: [],
+    occurredAt: now,
+    receivedAt: now,
+    originalTimestamp: null,
+    replyToKey: null,
+    epoch: "follow-up-fixture",
+    sequence: fixtureSequence,
+    metadata: {},
+  });
+  assert.equal(result.ok, true, result.message);
+  return result.value.eventId;
+}
+
+async function appendUserFixture(store, key, text) {
+  const eventId = await registerFixtureEvent(store, text);
+  await store.append(key, [{ role: "user", sourceEventIds: [eventId] }]);
+}
+
+async function sentUnitFixture(store, text) {
+  const delivery = new DeliveryRepository(store.storage);
+  const created = await delivery.createPlan({
+    routeId: routeKey(fixtureRoute),
+    units: [{ kind: "text", payload: { text } }],
+  });
+  assert.equal(created.ok, true, created.message);
+  const unitId = created.value.unitIds[0];
+  assert.equal((await delivery.begin(unitId)).ok, true);
+  assert.equal(
+    (
+      await delivery.recordSent(unitId, {
+        platformMessageId: `follow-up-out-${fixtureSequence += 1}`,
+      })
+    ).ok,
+    true,
+  );
+  return unitId;
 }
 
 function configured(overrides = {}) {
@@ -86,7 +145,7 @@ async function scheduledEntry({ state, store, at, dueAt, channel = "onebot" }) {
     followupShouldFollowUp: true,
   });
   const key = JSON.stringify([channel, "private", "10001", "10001"]);
-  await store.append(key, [{ role: "user", content: "晚安" }]);
+  await appendUserFixture(store, key, "晚安");
   return target;
 }
 
@@ -291,7 +350,7 @@ test("startup resolution resumes pending needs_time entries from stored history"
   const { state, store } = await setup(t);
   const target = event();
   const key = JSON.stringify(["onebot", "private", "10001", "10001"]);
-  await store.append(key, [{ role: "user", content: "晚安" }]);
+  await appendUserFixture(store, key, "晚安");
   await state.markTerminated(target, {
     at: "2026-10-19T12:00:00.000Z",
     followUpStatus: "needs_time",
@@ -465,7 +524,10 @@ test("follow-up scheduler generates, delivers once, and writes assistant history
     },
     deliver: async (deliveryEvent, reply) => {
       delivered.push({ event: deliveryEvent, reply });
-      return { status: "sent" };
+      return {
+        status: "sent",
+        unitId: await sentUnitFixture(store, reply.text),
+      };
     },
   });
 
@@ -553,12 +615,16 @@ test("follow-up checks and generation stay inside each private conversation", as
       followupShouldFollowUp: true,
     });
   }
-  await store.append(JSON.stringify(["onebot", "private", "session-a", "session-a"]), [
-    { role: "user", content: "A 专属未完成话题" },
-  ]);
-  await store.append(JSON.stringify(["onebot", "private", "session-b", "session-b"]), [
-    { role: "user", content: "B 专属未完成话题" },
-  ]);
+  await appendUserFixture(
+    store,
+    JSON.stringify(["onebot", "private", "session-a", "session-a"]),
+    "A 专属未完成话题",
+  );
+  await appendUserFixture(
+    store,
+    JSON.stringify(["onebot", "private", "session-b", "session-b"]),
+    "B 专属未完成话题",
+  );
   const delivered = [];
   const scheduler = new FollowUpScheduler({
     getConfig: async () => configured(),
@@ -603,14 +669,15 @@ test("follow-up reads only the target conversation's structured short state", as
       followupReason: "接续各自未完成事项",
       followupShouldFollowUp: true,
     });
-    await store.append(
+    await appendUserFixture(
+      store,
       JSON.stringify([
         "onebot",
         "private",
         target.conversationId,
         target.userId,
       ]),
-      [{ role: "user", content: `${target.conversationId} 历史` }],
+      `${target.conversationId} 历史`,
     );
   }
 

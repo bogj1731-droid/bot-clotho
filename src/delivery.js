@@ -1,4 +1,5 @@
 import { replyDelayDefaults } from "./config.js";
+import { deliveryKeyFor, eventSourceIds, routeIdForEvent } from "./core/conversation.js";
 
 function deliveryCancelledError(message = "消息已被更新的输入取消") {
   const error = new Error(message);
@@ -207,7 +208,50 @@ export function calculateSegmentGap(
 }
 
 export function conversationDeliveryKey(event) {
-  return JSON.stringify([event.channel, event.scope, event.conversationId]);
+  return deliveryKeyFor(event);
+}
+
+/**
+ * 发送失败是否已确认未执行。
+ * 网络/协议/超时等无法确认的结果一律按 unknown 处理，绝不自动补发。
+ */
+const NOT_EXECUTED_CATEGORIES = new Set([
+  "validation",
+  "policy",
+  "unsupported",
+  "auth",
+  "permission",
+  "rate-limit",
+  "state",
+  "control",
+]);
+
+export function classifySendFailure(error) {
+  if (error?.confirmedNotExecuted === true) return true;
+  if (error?.dispatched === true) return false;
+  const category = String(error?.category ?? "");
+  // 调用 send 后抛出的普通错误无法证明请求未执行，必须按 unknown 处理。
+  if (!category) return false;
+  if (NOT_EXECUTED_CATEGORIES.has(category)) return true;
+  if (category === "api") {
+    const status = Number(error?.status);
+    return Number.isFinite(status) && status >= 400 && status < 500;
+  }
+  return false;
+}
+
+export function receiptMessageId(receipt) {
+  if (receipt === null || receipt === undefined) return null;
+  if (typeof receipt === "string") return receipt || null;
+  if (typeof receipt === "number" && Number.isFinite(receipt)) return String(receipt);
+  if (typeof receipt !== "object") return null;
+  for (const key of ["message_id", "msg_id", "id"]) {
+    const value = receipt[key];
+    if (typeof value === "string" && value) return value;
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  if (receipt.data !== undefined) return receiptMessageId(receipt.data);
+  return null;
 }
 
 export class ConversationDeliveryQueue {
@@ -270,6 +314,9 @@ export async function deliverPlannedReply({
   beforeFirstSend = null,
   afterSegmentSent = null,
   onStatus = null,
+  journal = null,
+  routeId = null,
+  sourceEventIds = null,
 }) {
   if (!queue || typeof queue.enqueue !== "function") {
     throw new TypeError("queue 必须提供 enqueue");
@@ -285,51 +332,174 @@ export async function deliverPlannedReply({
       // Status callbacks must not affect delivery.
     }
   };
+  const planRouteId = routeId ?? routeIdForEvent(event);
+  const planSourceIds = Array.isArray(sourceEventIds)
+    ? sourceEventIds
+    : eventSourceIds(event);
   return queue.enqueue(key, {
     delayMs,
     signal,
     run: async () => {
       let firstSendStarted = false;
+      let plan = null;
+      let lastStartedIndex = -1;
+      let completed = false;
       const sentSegments = [];
-      for (const segment of segments) {
-        if (segment.index > 0 && pauseBetween) {
-          await pauseBetween(segment.index, reply);
-        }
-        if (!isAllowed()) {
-          notify("suppressed", { sentSegments });
-          return {
-            status: sentSegments.length ? "partial" : "suppressed",
-            sentSegments,
-            suppressedAtSegment: segment.index,
-          };
-        }
-        if (!firstSendStarted) {
-          await beforeFirstSend?.();
-          firstSendStarted = true;
-          notify("sending");
-        }
+      const units = [];
+      const cancelPendingUnits = async () => {
+        if (!journal || !plan || lastStartedIndex >= segments.length - 1) return;
         try {
-          await send(event, segmentReply(reply, segment));
-        } catch (error) {
-          notify("failed", {
-            failedAtSegment: segment.index,
-            sentSegments,
-          });
-          return {
-            status: sentSegments.length ? "partial" : "failed",
-            sentSegments,
-            failedAtSegment: segment.index,
-            error,
-          };
+          await journal.cancelPending(plan.planId);
+        } catch {
+          // 未开始单元取消失败不改变本次投递结果，重启恢复也不会自动重发。
         }
-        sentSegments.push(segment);
-        await afterSegmentSent?.(segment, {
-          first: segment.index === 0,
-          last: segment.index === segments.length - 1,
+      };
+      const ensurePlan = async () => {
+        if (!journal || plan) return;
+        if (!planRouteId) {
+          throw new TypeError("持久投递需要事件 route");
+        }
+        const created = await journal.createPlan({
+          routeId: planRouteId,
+          sourceEventIds: planSourceIds,
+          units: segments.map((segment) => ({
+            kind: "text",
+            payload: { text: String(segment.text ?? "") },
+          })),
         });
+        if (!created || created.ok !== true) {
+          throw new Error("投递计划创建失败");
+        }
+        plan = created.value;
+      };
+      try {
+        for (const segment of segments) {
+          if (segment.index > 0 && pauseBetween) {
+            await pauseBetween(segment.index, reply);
+          }
+          if (!isAllowed()) {
+            notify("suppressed", { sentSegments });
+            return {
+              status: sentSegments.length ? "partial" : "suppressed",
+              sentSegments,
+              suppressedAtSegment: segment.index,
+              ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
+            };
+          }
+          if (!firstSendStarted) {
+            await beforeFirstSend?.();
+            firstSendStarted = true;
+            notify("sending");
+          }
+          let unitId = null;
+          if (journal) {
+            try {
+              await ensurePlan();
+              unitId = plan.unitIds[segment.index];
+              const begun = await journal.begin(unitId);
+              if (!begun || begun.ok !== true) {
+                throw new Error("投递单元无法进入发送状态");
+              }
+              lastStartedIndex = segment.index;
+            } catch (error) {
+              notify("failed", { failedAtSegment: segment.index, sentSegments, error });
+              return {
+                status: sentSegments.length ? "partial" : "failed",
+                failedAtSegment: segment.index,
+                sentSegments,
+                error,
+                ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
+              };
+            }
+          }
+          let receipt = null;
+          try {
+            receipt = await send(event, segmentReply(reply, segment));
+          } catch (error) {
+            const confirmedNotExecuted = classifySendFailure(error);
+            if (journal && unitId) {
+              try {
+                await journal.recordFailure(unitId, {
+                  code: String(error?.code ?? "SEND_FAILED"),
+                  confirmedNotExecuted,
+                  message: String(error?.message ?? error).slice(0, 300),
+                });
+              } catch (recordError) {
+                notify("failed", {
+                  failedAtSegment: segment.index,
+                  sentSegments,
+                  error: recordError,
+                });
+              }
+            }
+            notify("failed", {
+              failedAtSegment: segment.index,
+              sentSegments,
+              error,
+            });
+            return {
+              status: confirmedNotExecuted
+                ? sentSegments.length
+                  ? "partial"
+                  : "failed"
+                : "unknown",
+              failedAtSegment: segment.index,
+              sentSegments,
+              error,
+              failureKind: confirmedNotExecuted ? "failed" : "unknown",
+              ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
+            };
+          }
+          const platformMessageId = receiptMessageId(receipt);
+          if (journal && unitId) {
+            try {
+              const recorded = await journal.recordSent(unitId, {
+                platformMessageId,
+              });
+              if (!recorded || recorded.ok !== true) {
+                throw new Error("投递回执保存失败");
+              }
+            } catch (error) {
+              notify("failed", {
+                failedAtSegment: segment.index,
+                sentSegments,
+                error,
+              });
+              return {
+                status: "unknown",
+                failedAtSegment: segment.index,
+                sentSegments,
+                error,
+                failureKind: "unknown",
+                ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
+              };
+            }
+            units.push({ unitId, platformMessageId });
+          }
+          sentSegments.push(segment);
+          await afterSegmentSent?.(segment, {
+            first: segment.index === 0,
+            last: segment.index === segments.length - 1,
+            ...(unitId ? { unitId, planId: plan?.planId ?? null } : {}),
+          });
+        }
+        completed = true;
+        notify("sent", { sentSegments });
+        return {
+          status: "sent",
+          sentSegments,
+          ...(plan
+            ? {
+                planId: plan.planId,
+                unitIds: plan.unitIds,
+                units,
+                unitId: units[0]?.unitId ?? null,
+              }
+            : {}),
+        };
+      } finally {
+        if (!completed) await cancelPendingUnits();
       }
-      notify("sent", { sentSegments });
-      return { status: "sent", sentSegments };
     },
   });
 }

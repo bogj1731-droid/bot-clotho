@@ -30,7 +30,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
     └─> Autonomy（定时纯文本生成）
 ```
 
-`src/index.js` 是唯一进程入口：加载配置，初始化 Store、ConversationState、UserUnderstanding、ChatExitManager 和 StickerLibrary，构造适配器、MemoryManager、Engine、FollowUpScheduler、ConversationDeliveryQueue、TypingIndicator、QzonePublisher、Autonomy，启动本地 HTTP 服务，最后启动适配器、自主调度器、回访调度器和用户理解调度器。退出时先停止消息源与调度器，再 flush 记忆、ConversationState 和 UserUnderstanding。
+`src/index.js` 是唯一进程入口：状态根默认项目根，可用 `ALICE_STATE_ROOT` 指向独立目录；先加载恢复门（初始禁发），初始化 SQLite/Store/账本、执行 `delivery.recover()` 与审计补写，成功后才放行外发。随后初始化 ConversationState、UserUnderstanding、ChatExitManager、StickerLibrary，构造适配器、MemoryManager、Engine、FollowUpScheduler、ConversationDeliveryQueue、LocalChatService、TypingIndicator、QzonePublisher、Autonomy，启动本地 HTTP 服务，最后启动适配器、自主调度器、回访调度器和用户理解调度器。入站先登记安全事实，再判断互动资格；退出时先拉下外发门、停止消息源与调度器、完成在途事实，再关闭 storage。
 
 使用 `--no-web` 或 `ALICE_DISABLE_WEB=1` 时跳过 HTTP 服务和控制台令牌，但 OneBot/QQ 适配器、定时空间、回访和后台任务继续运行；退出时跳过 HTTP server 关闭。
 
@@ -39,7 +39,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 | 模块 | 职责 |
 | --- | --- |
 | `src/config.js` | 默认值、深合并、校验、密钥保留、原子保存、公共配置脱敏。 |
-| `src/store.js` | 按会话保存聊天历史，保存 v2 长期记忆（类型/重要度/来源/时间），迁移/导入/导出/备份。 |
+| `src/store.js` | SQLite 上的按会话历史与 v2 长期记忆投影；严格校验事件引用与已 sent 投递单元；旧 JSON 只读导入、导出与完整目录备份。 |
 | `src/memory.js` | AI 判断长期记忆、明确“记住”快捷保存、JSON 解析、去重/修剪协作、按记忆库异步排队。 |
 | `src/user-understanding.js` | 私聊消息的每日理解、7 日汇总、可信身份共享画像、定时/重试、遗忘 epoch 与原子持久化。 |
 | `src/conversation-state.js` | SHA-256 会话/身份 key、安全跨场景画像、ACL 上下文、结构化事项/用户情绪/共同梗、回复审校 schema、全局拟人情绪、TTL 与原子持久化。 |
@@ -135,7 +135,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - `Store.remember()` 负责文本归一化去重、重要度合并、按 `memory.maxPerKey` 修剪。
 - 记忆库 key：私聊 `identityLinks` 命中时共享身份，否则 `["private-memory", channel, userId]`；群聊 `["group-memory", channel, groupId]`。
 - 群记忆群内共享；网页记忆页可切换私聊/群/身份范围。
-- `data/store.json` 当前 version 2；v1 在 `Store.init()` 中迁移并写入 `data/backups/store-v1-*.json`。
+- 聊天历史与长期记忆的主写来源是 `data/main.sqlite` 的 Store 投影；`data/store.json`（version 2）只在首次启动时只读导入一次，之后保留作回滚证据，不再写回。新 user 历史引用真实入站事件，新 assistant 历史引用已 `sent` 的投递单元。
 
 ## 回忆与联网搜索
 

@@ -1,6 +1,6 @@
 # 维护指南（面向后续 AI 与开发者）
 
-这份文档描述项目的完整运行方式、数据边界、接口、测试和常见维护流程。后续 AI 在修改代码前应先读本文件，再读相关源码。
+这份文档描述项目的完整运行方式、数据边界、接口、测试和常见维护流程。后续 AI 在修改代码前应先读本文件，再读相关源码。开发分工、DeepSeek max、Git提交和最小验证约定见[协作约定](WORKING-AGREEMENTS.md)；阶段0–1实现与未验证项见[实施记录](STAGE-0-1.md)。
 
 ## 0. 阅读顺序
 
@@ -20,6 +20,8 @@
 - 外部操作必须继续受 `policy.paused`、`policy.autoActions`、`actionUsers`、冷却时间和频率限制约束。
 - QQ 空间只有拿到 `tid` 才能判定成功；未知结果不能被自动重发。
 - 历史与长期记忆必须按会话/身份隔离；表情库是全局共享，使用记录按会话统计。
+- 聊天历史主写 SQLite：新 user 消息必须引用真实入站事件，新 assistant 消息必须引用已 `sent` 的投递单元；生成返回不能代替实际外发。
+- 发送结果无法确认（超时/断线）时只能记为 `unknown`，不得自动换新计划重发；恢复标记存在且 `outboundDisabled=true` 时默认禁发，手动取消 `policy.paused` 不能绕过。
 - 修改 `src/`、服务端路由、配置校验或 AI 请求格式后，必须重启 Alice。
 - 修改 `public/` 后刷新浏览器即可，不需要构建。
 
@@ -292,8 +294,11 @@ releases/                    历史发布包
 | 文件 | 维护者 | 说明 |
 | --- | --- | --- |
 | `data/config.json` | `src/config.js` | 运行配置，含密钥。 |
-| `data/store.json` | `src/store.js` | version 2：`conversations`、`memories`；记忆含 `type/importance/source/createdAt/updatedAt/lastAccessedAt`。 |
-| `data/store.json` 备份 | `src/store.js` | 导入时写入 `data/backups/`；v1 迁移前写 `store-v1-*.json`。 |
+| `data/main.sqlite` | `src/storage/sqlite.js`、`src/store.js`、`src/storage/delivery.js` | 运行主库：路由、账本定位、Store 投影、投递计划/单元/attempt；schema 版本 2。 |
+| `data/events/YYYY.sqlite` | `src/modules/ledger/repository.js` | 按 UTC 年份切分的入站事件与审计记录。 |
+| `data/store.json` | `src/storage/legacy-import.js` | v2 旧聊天历史/长期记忆；首次启动只读导入一次，之后不再写入，保留作回滚证据。 |
+| `data/restore-state.json` | `src/hub/runtime-policy.js` | 恢复产物禁发标记；`outboundDisabled=true` 时启动后仍禁发，需确认后修改并重启。 |
+| `data/backups/store-*` | `src/store.js` | 控制台/Store 备份目录（含主库、年库与资源），不再是单个 JSON 文件。 |
 | `data/conversation-state.json` | `src/conversation-state.js` | version 1：SHA-256 身份/上下文 key、安全画像、结构化事项、用户情绪、共同梗、无原文习惯统计和全局情绪枚举/数值；不含账号、群号、原文或来源描述。 |
 | `data/conversation-state.json.corrupt-*` | `src/conversation-state.js` | 损坏会话状态的隔离文件；之后从空状态重新开始。 |
 | `data/user-understanding.json` | `src/user-understanding.js` | version 1：SHA-256 身份 key、私聊每日裁剪材料、安全摘要/枚举、7 日汇总和失败重试；不含账号或群号。 |
@@ -904,7 +909,7 @@ node --check public/app.js
 
 ### 备份与恢复
 
-备份前建议停止 Alice（NapCat 可保持运行）：
+源目录级备份前建议停止 Alice（NapCat 可保持运行）：
 
 ```powershell
 Stop-Process -Id <alice-pid> -Force
@@ -914,18 +919,20 @@ robocopy "C:\Projects\alice-qqbot" "C:\Backups\alice-qqbot-YYYYMMDD-HHMMSS" /E /
 恢复：
 
 1. 停止 Alice 和 NapCat。
-2. 将备份目录内容复制回项目目录。
+2. 完整目录镜像可在停机并另存当前增量后恢复；SQLite快照则使用 `node scripts/restore.js <backupDir> <targetRoot>` 恢复到**不存在的新目录**。CLI只接受备份脚本生成的清单快照，不接受任意项目副本；不要用旧JSON或旧代码覆盖并丢弃迁移后的SQLite增量。
 3. 启动 NapCat，再启动 Alice。
 4. 检查端口、OneBot 登录和表情库。
 
-备份包含 AI Key、OneBot 令牌和 NapCat 登录数据，不要上传或分享。
+恢复产物的 `data/restore-state.json` 带有禁发标记。确认主库、年库、配置与资源无误后，才可停止 Alice、把 `outboundDisabled` 改为 `false` 并重启；普通取消暂停不会绕过该标记。恢复目录可用 `ALICE_STATE_ROOT` 指向独立状态根做验收，避免写回原运行数据。
+
+上述完整目录镜像可能包含 AI Key、OneBot 令牌和 NapCat 登录数据，不要上传或分享。SQLite快照包含主/年库、授权资源和按字段脱敏的配置，不复制NapCat登录目录；凭据需单独安全保存/恢复，不能把快照当作完整登录态备份。命令行 `node scripts/backup.js <root> <destination> --offline` / `node scripts/restore.js <backupDir> <targetRoot>` 仅在确认停机后执行；进程内写屏障不是跨进程锁。
 
 ### 重置数据
 
 1. 停止服务。
 2. 先完整备份。
 3. 按需删除：
-   - 聊天/记忆：`data/store.json`
+   - 聊天/记忆：已主写 `data/main.sqlite` 与 `data/events/*.sqlite`，优先使用控制台重置/导入。删除只读旧 `data/store.json` 不会清空当前历史；不要在线单独删除主库或年库，以免破坏引用。
    - 用户理解：`data/user-understanding.json`
    - 自主发帖状态：`data/autonomy.json`
    - 空间发布记录：`data/qzone-outbox.json`

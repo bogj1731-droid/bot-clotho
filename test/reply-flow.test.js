@@ -223,7 +223,7 @@ test("production batcher cancels the queue delay immediately and regenerates the
   ]);
 });
 
-test("segmented sends keep the first delivered segment, reuse the passive id, and commit the failure boundary", async () => {
+test("segmented sends commit only delivered segments and leave an unconfirmed failure unknown", async () => {
   const delivery = new ConversationDeliveryQueue();
   const sent = [];
   const commits = [];
@@ -275,7 +275,7 @@ test("segmented sends keep the first delivered segment, reuse the passive id, an
     },
   );
 
-  assert.equal(outcome.status, "partial");
+  assert.equal(outcome.status, "unknown");
   assert.equal(beforeSendCalls, 1);
   assert.deepEqual(sent, [
     { id: "passive-id", text: "我先确认一下。" },
@@ -296,7 +296,7 @@ test("segmented sends keep the first delivered segment, reuse the passive id, an
   assert.equal(markedSupplements, 1);
 });
 
-test("a failed first send keeps the user turn but never commits an unsent assistant reply", async () => {
+test("an unconfirmed first send preserves user history without an assistant reply", async () => {
   const commits = [];
   const engine = {
     async handle() {
@@ -329,7 +329,7 @@ test("a failed first send keeps the user turn but never commits an unsent assist
       getSupplements: () => [event({ id: "failed-ack", text: "嗯" })],
     },
   );
-  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.status, "unknown");
   assert.deepEqual(commits, [
     {
       assistantText: null,

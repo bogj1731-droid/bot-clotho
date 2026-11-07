@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { normalizeStyleFlags } from "./conversation-style.js";
+import { routeForEvent } from "./core/conversation.js";
 
 export const SHORT_EMOTION_LABELS = Object.freeze([
   "neutral",
@@ -614,6 +615,7 @@ function dayKey(timestamp) {
 }
 
 export function conversationStateKey(event) {
+  const route = routeForEvent(event);
   const parts = [
     "conversation-state-v1",
     event.channel,
@@ -621,6 +623,7 @@ export function conversationStateKey(event) {
     event.conversationId,
     event.scope === "group" ? event.groupId : event.userId,
     ...(event.scope === "group" ? ["sender", event.userId] : []),
+    ...(route ? ["route", route.namespace, route.botAccountId] : []),
   ];
   return hashedId(parts);
 }

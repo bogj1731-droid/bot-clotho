@@ -1,6 +1,6 @@
 # 阶段0–1：实施记录
 
-本文件区分已实现服务与运行接线：阶段0已完成，阶段1的契约、SQLite底座、账本、持久送达和备份恢复服务已独立实现，**聊天仍未切换SQLite**。Store迁移、平台接头、恢复禁发门和统一接线继续实施，不宣称阶段1整体已完成。
+阶段0的备份/基线与阶段1的SQLite账本、Store迁移、平台入站、逐单元送达、备份恢复和运行门已完成代码接线。第7–9节保留各批次当时的历史状态，不代表当前仍未接线；当前验收与限制以第10节及后续review修复记录为准。范围仅阶段0–1，不含阶段2–8或真实账号部署验证。
 
 ## 1. 基线与环境
 
@@ -70,11 +70,11 @@
 ## 6. 阶段状态
 
 - 阶段0：备份、基线命令记录、SQLite 门槛已完成；PRE1 在用户授权后按锁文件安装依赖 `ws` 并重跑，`npm ci`、`npm test`（320/320）、`npm run check` 均退出 0，基线转绿
-- 阶段1：独立底座与ledger/ingress、delivery、backup服务已实现，尚未接入聊天运行路径。Store迁移、采集与互动分离的运行接头、恢复禁发门与统一发送接线仍待后续批次
+- 阶段1：底座/持久服务、SQLite Store和只读遗留导入、平台事实接头、采集与互动分离、真实发送回执、恢复禁发与状态根已接线；基础验收及review修复记录见第10节起。辅助JSON未全迁，真实平台/跨系统部署未验证。
 
 相关维护说明：[docs/MAINTENANCE.md](MAINTENANCE.md)、[docs/ARCHITECTURE.md](ARCHITECTURE.md)。阶段0原始日志与内部证据仅保存在本工作副本的 `.harness/preflight/`，不随源码发布；本页保留可公开的命令与结果摘要。
 
-## 7. 阶段1底座批次（20261107-foundation）
+## 7. 阶段1底座历史快照（20261107-foundation）
 
 | 模块 | 落点 | 已完成 | 定向测试 |
 | --- | --- | --- | --- |
@@ -88,7 +88,7 @@
 
 Git：阶段0提交 `f2ccf00`，独立底座提交 `47bde28`。仓库原无Git身份，自动化提交使用每条命令临时配置的 `Alice Maintenance Bot <alice-maintenance@localhost>`，未改用户或全局Git配置。
 
-## 8. 独立服务批次（20261107-services）
+## 8. 独立服务历史快照（20261107-services）
 
 | 服务 | 已完成 | 定向测试 |
 | --- | --- | --- |
@@ -105,7 +105,7 @@ Git：阶段0提交 `f2ccf00`，独立底座提交 `47bde28`。仓库原无Git�
 - locator按水位增量修复，不覆盖外部手工删除已过水位的旧locator；检测冲突会阻断继续登记，不能跳过冲突接入平台。
 - 尚未触及真实部署、运行数据、Windows/macOS、NapCat或真实QQ收发。下一批完成Store/遗留导入、平台事实接头与collection/恢复策略，再统一连接Engine/index/follow-up。
 
-## 9. 兼容层完成：统一接线前禁止启动
+## 9. 兼容层历史快照（统一接线前状态）
 
 本节是施工状态，不代表阶段1验收通过。
 
@@ -116,3 +116,39 @@ Git：阶段0提交 `f2ccf00`，独立底座提交 `47bde28`。仓库原无Git�
 - **此时不能启动应用**：原index尚未消费`interactionEligible`，适配器的新事实回调可能让未@/self/bot进入旧互动链。恢复门也尚未接入真实外发路径。必须完成最终接线后再启动，不能把当前代码当成可部署版本。
 - 风险控制/权限/限流触发时，既有传输入站早退仍保留，不承诺受此限制时事实完整采集。仅安全fact可持久化，旧回调attachments中的签名URL不能原样入账。
 
+
+## 10. 最终运行接线（20261107-final-integration）
+
+本节记录阶段0–1的实际运行接线与验收。它不把阶段2–8（删除/撤权水位、身份合并、复杂表达等）算作已完成。
+
+### 10.1 已接线
+
+- 入站：适配器回调先按 `collection`/旧互动范围登记安全 `fact`，再判断 `interactionEligible`、`canInteractEvent` 和原名单/暂停规则；未@、self/bot、撤回通知只入账并标记 `suppressed`，不进入批处理或 Engine。重复事件按完整 route 去重，不重复生成或发送。
+- 历史：批处理合并与补充消息聚合全部 `sourceEventIds`；Engine 新的 user 历史只引用真实入站事件，assistant 历史只引用已 `sent` 的投递单元。生成返回本身不再被当作已发送，非本机路径由真实调用方在收到回执后提交。
+- 发送：每段网络发送前懒创建计划并 `begin`（unit=`sending`），`send` 返回的实际 `message_id`/`msg_id` 写入 `recordSent` 后才提交 assistant；`suppressed`/明确失败不算 sent，超时/断线等无法确认的结果记为 `unknown`，不自动换新计划重发。取消只影响 pending 单元。
+- 本机聊天：`/api/chat` 走 `LocalChatService`，先登记 local 事实并准备投递单元；仅在 HTTP 响应 `finish` 后提交 `recordSent` 与历史。生成期间客户端断开、响应未写出时不记 sent，未确认单元重启恢复为 unknown，不自动重发。`finish` 是服务端响应写出边界，不承诺客户端实际阅读。暂停/恢复门禁用时不生成、不交付、不写 assistant；重复请求不重复生成。本机交付不代表 QQ 外发。
+- 恢复门：`loadRuntimeGate(stateRoot)` 初始 `ready=false`，只有 Store/账本修复与 `delivery.recover()`、审计补写成功后才 `setReady(true)`；`effectiveConfig` 把 `restoredOutboundDisabled || !ready` 与 `policy.paused` 相或。恢复标记存在且 `outboundDisabled=true` 时，即使手动取消暂停也不能外发，必须确认后修改标记并重启。
+- 生命周期：`ALICE_STATE_ROOT` 可把配置、SQLite、Store 与辅助 JSON 指向新状态根；`shutdown` 先拉下外发门、停止入口/定时器、完成在途事实并关闭 storage。旧 `data/store.json` 只读导入一次，SQLite 增量不被回写覆盖。
+
+### 10.2 命令与结果
+
+| 命令 | 退出码 | 结果 |
+| --- | --- | --- |
+| `npm test`（统一接线完成、边界修复前） | 0 | 423 项，通过 423，失败 0，跳过 0；日志 `.harness/integration/FINAL/test-final.txt` |
+| `npm run check` | 0 | Node.js 版本、项目结构、依赖与语法检查通过 |
+| `node --test test/integration-wiring.test.js` | 0 | 新增 7 项最小合成接线测试全部通过 |
+| 边界修复后的 delivery/reply-flow/server/integration-wiring 定向回归 | 0 | 42/42；日志 `.harness/integration/FIXES/targeted-tests.log`；check exit 0 |
+| 主会话小修后的 reply-flow 回归 | 0 | 6/6；unknown 仍保存真实 user，但不写未知 assistant，并正常结束 turn；日志 `.harness/integration/parent-reply-flow.log` |
+
+新增接线测试覆盖：暂停时采集/互动分离、同一事件重复只生成一次、同一 id 不同 bot 不串线、未知发送结果不重发、恢复标记禁发、本机入口登记来源且重复不生成、暂停时本机入口不生成不交付。
+
+一次边界review仅修正3处实际问题：无类别发送异常不能推断未执行；本机响应写出前不能记sent；提前退出必须取消剩余pending单元。修复任务仍由DeepSeek Flash（max）完成。主会话仅补齐unknown路径的user提交/turn结束（两处状态判断）及对应断言，不改写可用实现。小修后首次42项回归中1个旧断言未预期空assistant的finalize，补齐断言后仅重跑相关6项，均通过；未重跑完整423项。
+
+### 10.3 未验证与限制
+
+- 仅在 Linux（WSL2）、Node.js v22.23.2 实测；Windows/macOS 的安装、SQLite 备份和恢复未验证。
+- 未启动真实 Alice、NapCat 或真实 QQ 账号，未执行真实 AI 请求、收发消息、空间发布或评论。
+- 辅助 JSON（会话状态、聊天终止、活动、表情、空间、自主发帖、用户理解）仍按原格式存储，未整迁 SQLite；升级前不带完整 route 的 chat-state 条目无法重建 bot/namespace，主动回访以 `missing_route` 跳过，不发送也不伪造用户事件。
+- 恢复 CLI 产出新目录；本接线只保证该目录默认禁发，不代替跨进程锁或在线备份一致性承诺。
+- 阶段2–8 未实现；`collection` 只授予采集，不扩大互动资格。
+- 本机真实SQLite与真实客户端断连的联合场景、响应写出后记账失败，以及取消pending写库失败未做故障注入；当前合成回归不等同真实平台验收。取消写失败可能保留pending，但不建立自动重发路径。

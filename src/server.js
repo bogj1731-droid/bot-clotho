@@ -478,12 +478,14 @@ export function generateConsoleToken() {
 
 export function createWebServer({
   root,
+  stateRoot = root,
   token = generateConsoleToken(),
   publicDir = path.join(root, "public"),
   getConfig,
   saveConfig,
   store,
   engine,
+  chatService = null,
   adapters = {},
   qzone,
   qzoneComments,
@@ -496,6 +498,9 @@ export function createWebServer({
   logger = console,
 } = {}) {
   if (typeof root !== "string" || !root) throw new TypeError("root is required");
+  if (typeof stateRoot !== "string" || !stateRoot) {
+    throw new TypeError("stateRoot must be a non-empty path");
+  }
   if (typeof token !== "string" || token.length < 16) throw new TypeError("token is too short");
   if (typeof getConfig !== "function") throw new TypeError("getConfig is required");
   if (typeof saveConfig !== "function") throw new TypeError("saveConfig is required");
@@ -703,7 +708,7 @@ export function createWebServer({
         if (!plainObject(patch)) {
           throw new RequestError(400, "配置更新必须是对象", "VALIDATION_ERROR");
         }
-        const saved = await saveConfig(root, patch);
+        const saved = await saveConfig(stateRoot, patch);
         await configChanged?.(saved);
         sendJson(res, 200, {
           ok: true,
@@ -721,6 +726,39 @@ export function createWebServer({
         }
         const text = requiredText(body.text, "消息");
         const attachments = normalizeChatAttachments(body.attachments);
+        if (chatService) {
+          const prepared = await chatService.prepare({
+            id: randomUUID(),
+            text,
+            attachments,
+          });
+          if (res.destroyed || res.writableEnded) return;
+          // 只有响应真正写出（finish）后才提交 recordSent/历史；
+          // 客户端在生成期间断开时 close/error 先于 finish，不记录为已发送。
+          let settleResponse;
+          const responseSettled = new Promise((resolve) => {
+            settleResponse = resolve;
+          });
+          const onFinish = () => settleResponse(true);
+          const onUnfinished = () => settleResponse(false);
+          res.once("finish", onFinish);
+          res.once("close", onUnfinished);
+          res.once("error", onUnfinished);
+          try {
+            sendJson(res, 200, redactSecrets(prepared.payload));
+          } catch (error) {
+            res.off("finish", onFinish);
+            res.off("close", onUnfinished);
+            res.off("error", onUnfinished);
+            throw error;
+          }
+          const delivered = await responseSettled;
+          res.off("finish", onFinish);
+          res.off("close", onUnfinished);
+          res.off("error", onUnfinished);
+          if (delivered) await prepared.finalize();
+          return;
+        }
         const result = await engine.handle({
           id: randomUUID(),
           channel: "local",
@@ -916,7 +954,7 @@ export function createWebServer({
         if (!plainObject(body) || typeof body.paused !== "boolean") {
           throw new RequestError(400, "paused 必须是布尔值", "VALIDATION_ERROR");
         }
-        const saved = await saveConfig(root, { policy: { paused: body.paused } });
+        const saved = await saveConfig(stateRoot, { policy: { paused: body.paused } });
         await configChanged?.(saved, { policyOnly: true });
         sendJson(res, 200, { ok: true, paused: saved.policy.paused });
         return;

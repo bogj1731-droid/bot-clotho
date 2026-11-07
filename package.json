@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Local-first QQ companion with a web console",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.23.2"
   },
   "scripts": {
     "start": "node src/index.js",

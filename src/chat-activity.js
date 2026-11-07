@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { chatExitDefaults, followUpDefaults } from "./config.js";
 import { chatExitKey } from "./chat-exit.js";
+import { conversationKeyFor } from "./core/conversation.js";
 
 const VERSION = 1;
 const ACTIVITY_FILE = path.join("data", "chat-activity.json");
@@ -24,15 +25,6 @@ function isoTime(value, fallback = null) {
   if (value === undefined || value === null || value === "") return fallback;
   const time = Date.parse(value);
   return Number.isFinite(time) ? new Date(time).toISOString() : fallback;
-}
-
-function conversationKeyFor(event) {
-  return JSON.stringify([
-    event.channel,
-    "private",
-    event.conversationId,
-    String(event.userId),
-  ]);
 }
 
 function parseKey(key) {

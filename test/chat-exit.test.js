@@ -15,6 +15,8 @@ import {
 import { defaultConfig } from "../src/config.js";
 import { Engine } from "../src/engine.js";
 import { Store } from "../src/store.js";
+import { DeliveryRepository } from "../src/storage/delivery.js";
+import { routeKey } from "../src/core/keys.js";
 
 const noopLogger = { info() {}, warn() {} };
 
@@ -49,6 +51,76 @@ function event(overrides = {}) {
     timestamp: Date.now(),
     ...overrides,
   };
+}
+
+const fixtureRoute = {
+  platform: "onebot",
+  namespace: "chat-exit-test",
+  botAccountId: "fixture-bot",
+  conversationType: "private",
+  conversationId: "chat-exit-history",
+};
+let fixtureSequence = 0;
+
+async function registerFixtureEvent(store, text) {
+  fixtureSequence += 1;
+  const now = Date.now();
+  const result = await store.ledger.register({
+    route: fixtureRoute,
+    platformEventId: `chat-exit-fixture-${fixtureSequence}`,
+    kind: "message",
+    direction: "in",
+    senderId: "fixture-user",
+    text: text ?? "",
+    segments: [],
+    occurredAt: now,
+    receivedAt: now,
+    originalTimestamp: null,
+    replyToKey: null,
+    epoch: "chat-exit-fixture",
+    sequence: fixtureSequence,
+    metadata: {},
+  });
+  assert.equal(result.ok, true, result.message);
+  return result.value.eventId;
+}
+
+async function fixtureSentUnit(store, text) {
+  const delivery = new DeliveryRepository(store.storage);
+  const created = await delivery.createPlan({
+    routeId: routeKey(fixtureRoute),
+    units: [{ kind: "text", payload: { text } }],
+  });
+  assert.equal(created.ok, true, created.message);
+  const unitId = created.value.unitIds[0];
+  assert.equal((await delivery.begin(unitId)).ok, true);
+  assert.equal(
+    (
+      await delivery.recordSent(unitId, {
+        platformMessageId: `chat-exit-out-${fixtureSequence += 1}`,
+      })
+    ).ok,
+    true,
+  );
+  return unitId;
+}
+
+async function commitEngineReply(engine, reply, store, { assistantText = null } = {}) {
+  if (reply?.turn && !(reply.turn.event?.sourceEventIds?.length > 0)) {
+    reply.turn.event = {
+      ...reply.turn.event,
+      sourceEventIds: [await registerFixtureEvent(store, reply.turn.userText)],
+    };
+  }
+  const assistantUnitId = assistantText
+    ? await fixtureSentUnit(store, assistantText)
+    : null;
+  return engine.commitDeliveredTurn(reply, {
+    assistantText,
+    ...(assistantUnitId ? { assistantUnitId } : {}),
+    userTexts: [],
+    final: true,
+  });
 }
 
 function decision(payload) {
@@ -416,6 +488,7 @@ test("engine suppresses a terminated private reply and resumes on the next messa
   const conversationKey = JSON.stringify(["onebot", "private", "10001", "10001"]);
 
   const first = await engine.handle(event({ id: "exit-1", text: "好吧" }));
+  await commitEngineReply(engine, first, store);
   assert.equal(first.suppressed, true);
   assert.equal(first.text, "");
   assert.equal(mainCalls, 0);
@@ -425,6 +498,7 @@ test("engine suppresses a terminated private reply and resumes on the next messa
   assert.notEqual(await chatExit.getTerminatedAt(event()), null);
 
   const second = await engine.handle(event({ id: "exit-2", text: "在吗" }));
+  await commitEngineReply(engine, second, store, { assistantText: "在。" });
   assert.equal(second.text, "在。");
   assert.equal(mainCalls, 1);
   assert.equal(exitCalls, 2);
@@ -471,6 +545,7 @@ test("engine treats a sticker-only goodbye as termination and stores readable hi
     ],
   });
   const result = await engine.handle(target);
+  await commitEngineReply(engine, result, store);
   assert.equal(result.suppressed, true);
   assert.equal(result.text, "");
   assert.equal(mainCalls, 0);
@@ -529,6 +604,7 @@ test("engine sends only a fitting sticker after OneBot termination", async (t) =
   });
   const target = event({ id: "sticker-exit", text: "晚安" });
   const result = await engine.handle(target);
+  await commitEngineReply(engine, result, store);
 
   assert.equal(result.text, "");
   assert.equal(result.suppressed ?? false, false);

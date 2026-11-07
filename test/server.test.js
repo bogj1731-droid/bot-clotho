@@ -142,6 +142,7 @@ async function fixture(t, options = {}) {
     },
     store,
     engine,
+    chatService: options.chatService,
     qzone,
     qzoneComments,
     adapters: {
@@ -194,6 +195,14 @@ function rawRequest(port, { method = "GET", path: requestPath, headers = {}, bod
     if (body) req.write(body);
     req.end();
   });
+}
+
+async function waitFor(predicate, { timeoutMs = 2_000 } = {}) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error("等待条件超时");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 test("API requires Bearer authentication and rejects a mismatched Origin", async (t) => {
@@ -387,6 +396,89 @@ test("chat uses the fixed local owner event and accepts HTTPS images", async (t)
   assert.deepEqual(app.events[0].attachments, [
     { type: "image", url: "https://example.com/a.png" },
   ]);
+});
+
+test("local chat finalizes delivery only after the response is written", async (t) => {
+  const finalizeCalls = [];
+  const chatService = {
+    async prepare({ text }) {
+      return {
+        payload: { text: `收到：${text}`, faces: [] },
+        finalize: async () => {
+          finalizeCalls.push(text);
+        },
+      };
+    },
+  };
+  const app = await fixture(t, { chatService });
+  const response = await fetch(`${app.base}/api/chat`, {
+    method: "POST",
+    headers: {
+      ...auth(app.token),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ text: "你好" }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { text: "收到：你好", faces: [] });
+  await waitFor(() => finalizeCalls.length === 1);
+  assert.deepEqual(finalizeCalls, ["你好"]);
+});
+
+test("an aborted local chat request is not recorded as sent", async (t) => {
+  let releasePrepare;
+  let prepareEntered;
+  const entered = new Promise((resolve) => {
+    prepareEntered = resolve;
+  });
+  const finalizeCalls = [];
+  const chatService = {
+    async prepare({ text }) {
+      if (text === "慢请求") {
+        prepareEntered();
+        await new Promise((resolve) => {
+          releasePrepare = resolve;
+        });
+      }
+      return {
+        payload: { text: `收到：${text}` },
+        finalize: async () => {
+          finalizeCalls.push(text);
+        },
+      };
+    },
+  };
+  const app = await fixture(t, { chatService });
+  const controller = new AbortController();
+  const aborted = fetch(`${app.base}/api/chat`, {
+    method: "POST",
+    headers: {
+      ...auth(app.token),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ text: "慢请求" }),
+    signal: controller.signal,
+  }).catch((error) => error);
+  await entered;
+  controller.abort();
+  assert.equal((await aborted)?.name, "AbortError");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  releasePrepare();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(finalizeCalls, []);
+
+  const fresh = await fetch(`${app.base}/api/chat`, {
+    method: "POST",
+    headers: {
+      ...auth(app.token),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ text: "正常" }),
+  });
+  assert.equal(fresh.status, 200);
+  assert.deepEqual(await fresh.json(), { text: "收到：正常" });
+  await waitFor(() => finalizeCalls.length === 1);
+  assert.deepEqual(finalizeCalls, ["正常"]);
 });
 
 test("memory routes share the engine's configured local identity link", async (t) => {
