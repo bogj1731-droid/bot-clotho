@@ -1,0 +1,75 @@
+# 阶段0–1：阶段0前置事实记录
+
+本文件只记录阶段0已完成的事实与未验证项。阶段1（事件账本、Store 迁移、送达记录、备份/恢复 CLI）**尚未实施**，下文不宣称任何阶段1功能已可用。
+
+## 1. 基线与环境
+
+| 项 | 值 |
+| --- | --- |
+| 基线提交 | `7a1512c3cade44aae77d55cf286748d3c329664f`（短 `7a1512c`） |
+| 工作树状态 | 仅 `.harness/` 未跟踪；无已修改的受版本控制文件 |
+| 操作系统 | Linux（WSL2，内核 `6.18.33.2-microsoft-standard-WSL2`） |
+| Node.js | v22.23.2（内置 SQLite 3.51.3） |
+| npm | 10.9.8 |
+| 模块形态 | ESM（`package.json` 的 `"type": "module"`） |
+| 包声明 | `engines.node = ">=22"`；唯一运行依赖 `ws ^8.18.3` |
+
+基线来自 [AGENTS.md](../AGENTS.md) 描述的仓库状态；规划依据为内部方案 [stage-0-1.md](../.harness/prd/stage-0-1.md) 的 A1 锚点。
+
+## 2. 完整备份
+
+- 归档：`backups/stage0-20261107.tar.gz`（工作区内、不入 git）
+- 覆盖范围：备份时刻的完整项目，含 `.git/`、未跟踪的 `.harness/`；源目录内排除 `backups/` 自身以避免递归
+- 字节数：829203
+- SHA-256：`58dfe500238ce66e0744c55fb67357bcc86975aed54a3448ced56f72fc3dd9d3`
+- 创建时间：2026-11-07 22:05:09 +0800
+- 归档成员：130 项；已抽查 `./package.json`、`./package-lock.json`、`./src/index.js`、`./.git/HEAD`、`./.git/config` 均在归档内
+- 未打开归档内的 `data/`、`napcat/` 等敏感内容；本次基线目录中这两个目录本就不存在
+
+## 3. 命令与退出码
+
+执行时机：备份完成之后、任何源码改动之前。分两轮：PRE0（首次记录）与 PRE1（依赖安装后重跑，用户另行授权仓库根写入范围），两轮之间未改动源码。日志见 [.harness/preflight/](../.harness/preflight/)。
+
+| 命令 | 退出码 | 说明 |
+| --- | --- | --- |
+| `npm ci --ignore-scripts` | PRE0 未执行；PRE1 为 0 | PRE0 被沙箱写入范围拒绝（声明不含仓库根，原文见 [result.md](../.harness/preflight/result.md) §3）；PRE1 在用户授权仓库根后执行，`added 1 package in 355ms`，仅安装锁定依赖 `ws`，未修改锁文件，日志 `pre1-npm-ci.log` |
+| `npm test`（`node --test`） | PRE0 为 1（基线失败）；PRE1 为 0 | PRE0：279 项中通过 276、失败 3、跳过 0，3 个失败套件 `test/adapters.test.js`、`test/reply-flow.test.js`、`test/server.test.js` 均为 `ERR_MODULE_NOT_FOUND: Cannot find package 'ws'`，套件内测试未计入，非代码缺陷；PRE1 依赖就绪后共 320 项：通过 320、失败 0、跳过 0，日志 `pre1-npm-test.log` |
+| `npm run check`（`node scripts/check.js`） | PRE0 为 1（基线失败）；PRE1 为 0 | PRE0 输出 `Node.js v22.23.2 可用` 后 `检查失败：依赖未安装，请运行 npm install`，同为依赖缺失所致；PRE1 输出 `依赖 ws 已安装` 与 `项目结构、Node.js 版本和 JavaScript 语法检查通过`，日志 `pre1-npm-check.log` |
+
+结论：PRE0 两项基线命令因依赖未安装而**不通过**，失败原因单一且已知（缺 `ws`）。PRE1 在用户明确授权仓库根写入范围后，按锁文件安装依赖（未改包文件）并重跑，三项命令均退出 0，基线转绿。这属于阶段0前置补全，不代表阶段1已实施。
+
+## 4. SQLite 运行门槛
+
+门槛脚本：[.harness/preflight/sqlite-gate.mjs](../.harness/preflight/sqlite-gate.mjs)，仅使用合成临时库（`.harness/preflight/sqlite-gate/`），未接触真实 `data/`，未安装任何 SQLite 包。
+
+实测结果（Node v22.23.2）：
+
+- `node:sqlite` 导出：`DatabaseSync`、`StatementSync`、`backup`、`constants`、`default`
+- 打开：`new DatabaseSync(path)` 成功，可 `exec`/`prepare`/`run`/`get`/`all`
+- 事务：`BEGIN` + 插入 + `COMMIT` 后数据可读；`BEGIN` + 插入 + `ROLLBACK` 后数据不存在
+- 备份：`backup(db, targetPath)`（Promise，需 `await`）生成 8192 字节备份文件，耗时约 5 ms
+- 重开校验：用 `DatabaseSync` 打开备份文件，读回唯一一行 `committed` 数据
+- 无需 `--experimental-sqlite`：不加 flag 退出码为 0；加 flag 结果相同。两种方式均只有 `ExperimentalWarning: SQLite is an experimental feature and might change at any time`
+- 脚本整体判定 `allOk = true`
+
+最低支持版本：
+
+- 已验证版本：v22.23.2（本机实际运行）
+- 官方文档版本表记载「v23.4.0, v22.13.0：SQLite 不再位于 `--experimental-sqlite` 之后，但仍为 experimental」（[Node.js SQLite 文档](https://nodejs.org/api/sqlite.html)，经检索结果转述，未直接抓取页面）。因此**不使用 flag 的合理下限为 v22.13.0**；`node:sqlite` 首次引入版本与 `backup()` 首次可用小版本**未核实**，不在本文断言
+- `package.json` 目前仍声明 `">=22"`，低于上述下限。按方案 §8 风险项，若要收紧声明应另行改动包声明；本次未修改
+- 未验证 Windows/macOS 的 SQLite 行为
+
+## 5. 未验证项
+
+- Windows / macOS 安装与运行
+- NapCat 实际版本与行为
+- 真实 QQ 收发、真实账号 E2E
+- 服务重启与端口（3210/3001）检查
+- 真实部署配置、真实运行数据；未读取任何凭证或账号信息
+
+## 6. 阶段状态
+
+- 阶段0：备份、基线命令记录、SQLite 门槛已完成；PRE1 在用户授权后按锁文件安装依赖 `ws` 并重跑，`npm ci`、`npm test`（320/320）、`npm run check` 均退出 0，基线转绿
+- 阶段1：未开始。事件契约/keys/schema、账本、采集与互动分离、Store 迁移、送达记录、备份恢复 CLI 均不存在
+
+相关维护说明：[docs/MAINTENANCE.md](MAINTENANCE.md)、[docs/ARCHITECTURE.md](ARCHITECTURE.md)。本次阶段0的证据摘要见 [.harness/preflight/result.md](../.harness/preflight/result.md)。

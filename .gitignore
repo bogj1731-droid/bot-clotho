@@ -37,3 +37,7 @@ screenshots/
 *.tgz
 .DS_Store
 Thumbs.db
+
+# Local agent maps
+structure.md
+subagent.md
