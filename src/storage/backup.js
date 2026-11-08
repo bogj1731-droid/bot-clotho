@@ -36,6 +36,7 @@ import { DatabaseSync, backup } from "node:sqlite";
 
 import { publicConfig } from "../config.js";
 import { fail, ok } from "../core/contracts.js";
+import { writeRestoreMarker } from "../hub/restore-state.js";
 
 export const BACKUP_FORMAT_VERSION = 1;
 const COMPLETE_FILE = "complete.json";
@@ -993,10 +994,15 @@ async function secureRestoredConfig(targetRoot) {
   await chmod(file, 0o600);
 }
 
-/**
- * 把已校验备份恢复到新的 targetRoot/data；不启动业务，外发默认关闭。
+/* 把已校验备份恢复到新的 targetRoot/data；不启动业务，外发默认关闭。
+ * 提供 revocationsPath 时写 v2 pending marker，普通业务读也保持关闭，
+ * 直到 applyRestoreGovernance 重放该日志并写入 complete。
  */
-export async function restoreBackup({ backupDir, targetRoot } = {}) {
+export async function restoreBackup({
+  backupDir,
+  targetRoot,
+  revocationsPath = null,
+} = {}) {
   if (
     typeof backupDir !== "string" ||
     backupDir.trim() === "" ||
@@ -1004,6 +1010,15 @@ export async function restoreBackup({ backupDir, targetRoot } = {}) {
     targetRoot.trim() === ""
   ) {
     return fail("INVALID_RESTORE_INPUT", "需要 backupDir 与 targetRoot 两个路径");
+  }
+  if (
+    revocationsPath !== null &&
+    (typeof revocationsPath !== "string" || revocationsPath.trim() === "")
+  ) {
+    return fail(
+      "INVALID_RESTORE_INPUT",
+      "revocationsPath 必须是非空路径或 null",
+    );
   }
   const sourceDir = path.resolve(backupDir);
   const targetRootPath = path.resolve(targetRoot);
@@ -1046,22 +1061,39 @@ export async function restoreBackup({ backupDir, targetRoot } = {}) {
     const counts = recoverDeliveryState(path.join(dataDir, "main.sqlite"));
     await secureRestoredConfig(targetRootPath);
 
-    const marker = {
-      version: 1,
-      outboundDisabled: true,
-      restoredAt: new Date().toISOString(),
-    };
-    await writeFile(
-      path.join(dataDir, "restore-state.json"),
-      `${JSON.stringify(marker, null, 2)}\n`,
-      { mode: 0o600 },
-    );
-    await chmod(path.join(dataDir, "restore-state.json"), 0o600);
+    let marker;
+    if (revocationsPath !== null) {
+      const journalFile = path.resolve(revocationsPath);
+      marker = {
+        version: 2,
+        outboundDisabled: true,
+        restoredAt: new Date().toISOString(),
+        governance: {
+          status: "pending",
+          journalPath: journalFile,
+          lastSeq: 0,
+          appliedAt: null,
+          error: existsSync(journalFile) ? null : "REVOCATIONS_MISSING",
+        },
+      };
+    } else {
+      // 兼容阶段1 API：v1 marker 由阶段2 启动门视为治理未完成。
+      marker = {
+        version: 1,
+        outboundDisabled: true,
+        restoredAt: new Date().toISOString(),
+      };
+    }
+    await writeRestoreMarker(targetRootPath, marker);
 
     return ok({
       root: targetRootPath,
       requiresOutboundEnable: true,
       recovered: counts,
+      governance: {
+        status: marker.version === 2 ? "pending" : "legacy-incomplete",
+        journalPath: marker.version === 2 ? marker.governance.journalPath : null,
+      },
     });
   } catch (error) {
     await cleanupDirectory(targetRootPath, state.created);

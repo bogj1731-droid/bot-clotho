@@ -6,9 +6,8 @@
  * 恢复 marker 由启动接线在 ledger/delivery 就绪后通过 setReady 放行；本模块
  * 只消费调用方传入的 stateRoot，不读取项目根的真实 data/config.json。
  */
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { routeKey } from "../core/keys.js";
+import { readRestoreMarker, restoreGateFacts } from "./restore-state.js";
 
 const CONVERSATION_TYPES = new Set(["private", "group", "qzone_thread"]);
 const ROUTE_FIELDS = Object.freeze([
@@ -18,7 +17,6 @@ const ROUTE_FIELDS = Object.freeze([
   "conversationType",
   "conversationId",
 ]);
-const RESTORE_STATE_FILE = path.join("data", "restore-state.json");
 
 function isPlainObject(value) {
   return (
@@ -222,72 +220,34 @@ export function canInteractEvent(config, event) {
 }
 
 /**
- * 校验恢复 marker。版本、outboundDisabled、restoredAt 任一畸形都抛错，
- * 由启动入口阻止外发；不能把无效 marker 静默当成“未恢复”或 false。
- */
-function assertRestoreMarker(marker, file) {
-  if (!isPlainObject(marker)) {
-    throw new Error(`restore marker 必须是对象：${file}`);
-  }
-  if (marker.version !== 1) {
-    throw new Error(`restore marker 版本不受支持：${file}`);
-  }
-  if (typeof marker.outboundDisabled !== "boolean") {
-    throw new Error(`restore marker outboundDisabled 必须是布尔值：${file}`);
-  }
-  if (
-    typeof marker.restoredAt !== "string" ||
-    Number.isNaN(Date.parse(marker.restoredAt))
-  ) {
-    throw new Error(`restore marker restoredAt 必须是有效时间：${file}`);
-  }
-}
-
-async function readRestoreMarker(stateRoot) {
-  if (typeof stateRoot !== "string" || stateRoot.trim() === "") {
-    throw new TypeError("stateRoot 必须是非空字符串");
-  }
-  const file = path.join(path.resolve(stateRoot), RESTORE_STATE_FILE);
-  let raw;
-  try {
-    raw = await readFile(file, "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
-    throw error;
-  }
-  let marker;
-  try {
-    marker = JSON.parse(raw);
-  } catch {
-    throw new Error(`restore marker 不是合法 JSON：${file}`);
-  }
-  assertRestoreMarker(marker, file);
-  return marker;
-}
-
-/**
  * 读取 stateRoot/data/restore-state.json 并返回启动外发门。
  *
  * marker 不存在表示非恢复；存在且 outboundDisabled=true 时即使 setReady(true)
  * 也继续禁发。初始 ready=false，最终接线在 ledger.init/repair 与
  * delivery.recover 成功后调用 setReady(true)。普通取消 policy.paused 不能
  * 绕过恢复门；管理员手动把 marker.outboundDisabled 改为 false 并重启才解除。
+ * 阶段2 起 v1 marker 或 v2 governance 未完成时，普通业务读与外发都关闭；
+ * 只有 v2 governance complete 且 outboundDisabled=false 才解除恢复门。
  *
  * @param {string} stateRoot 状态根目录（不是项目根配置路径）
  * @returns {Promise<{
  *   setReady: (ready: boolean) => void,
  *   isOutboundEnabled: (config?: object) => boolean,
+ *   isBusinessReadEnabled: () => boolean,
+ *   restoreState: () => {restored: boolean, markerVersion: number|null, governanceComplete: boolean},
  *   effectiveConfig: (config: object) => object,
  *   status: (config?: object) => {ready: boolean, restoredOutboundDisabled: boolean, outboundEnabled: boolean},
  * }>}
  */
 export async function loadRuntimeGate(stateRoot) {
   const marker = await readRestoreMarker(stateRoot);
-  const restoredOutboundDisabled = marker?.outboundDisabled === true;
+  const facts = restoreGateFacts(marker);
+  const restoredOutboundDisabled = facts.restoredOutboundDisabled;
+  const governanceComplete = facts.governanceComplete;
   let ready = false;
 
   function systemOutboundEnabled() {
-    return ready && !restoredOutboundDisabled;
+    return ready && !restoredOutboundDisabled && governanceComplete;
   }
 
   function isOutboundEnabled(config) {
@@ -297,12 +257,19 @@ export async function loadRuntimeGate(stateRoot) {
     return config.policy?.paused !== true;
   }
 
+  function isBusinessReadEnabled() {
+    return ready && governanceComplete;
+  }
+
   function effectiveConfig(config) {
     if (!isPlainObject(config)) throw new TypeError("config 必须是对象");
     const next = structuredClone(config);
     if (!isPlainObject(next.policy)) next.policy = {};
     next.policy.paused =
-      next.policy.paused === true || !ready || restoredOutboundDisabled;
+      next.policy.paused === true ||
+      !ready ||
+      restoredOutboundDisabled ||
+      !governanceComplete;
     return next;
   }
 
@@ -314,6 +281,14 @@ export async function loadRuntimeGate(stateRoot) {
       ready = value;
     },
     isOutboundEnabled,
+    isBusinessReadEnabled,
+    restoreState() {
+      return {
+        restored: facts.restored,
+        markerVersion: marker?.version ?? null,
+        governanceComplete,
+      };
+    },
     effectiveConfig,
     status(config) {
       return {

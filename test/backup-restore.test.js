@@ -232,7 +232,7 @@ test("备份主库、两年库、资源与安全配置并通过完整校验", as
     ].sort(),
   );
   assert.equal(entries.get("data/main.sqlite").role, "main-db");
-  assert.equal(entries.get("data/main.sqlite").schemaVersion, 2);
+  assert.equal(entries.get("data/main.sqlite").schemaVersion, 5);
   assert.equal(entries.get("data/events/2025.sqlite").role, "year-db");
   assert.equal(entries.get("data/events/2025.sqlite").year, 2025);
   assert.equal(entries.get("data/config.json").role, "config");
@@ -547,9 +547,11 @@ test("offline CLI 要求 --offline，备份/恢复成功且不覆盖现有目标
   assert.equal(existsSync(path.join(destination, "data", "store.json")), false);
 
   const target = path.join(scratch, "cli-restored");
+  const revocations = path.join(scratch, "revocations.jsonl");
+  await writeFile(revocations, "", { mode: 0o600 });
   const restored = spawnSync(
     process.execPath,
-    [restoreCli, destination, target],
+    [restoreCli, destination, target, "--revocations", revocations],
     { cwd: projectRoot, encoding: "utf8" },
   );
   assert.equal(restored.status, 0, restored.stderr);
@@ -557,11 +559,14 @@ test("offline CLI 要求 --offline，备份/恢复成功且不覆盖现有目标
   const state = JSON.parse(
     await readFile(path.join(target, "data", "restore-state.json"), "utf8"),
   );
+  assert.equal(state.version, 2);
   assert.equal(state.outboundDisabled, true);
+  assert.equal(state.governance.status, "complete");
+  assert.equal(state.governance.error, null);
 
   const overwritten = spawnSync(
     process.execPath,
-    [restoreCli, destination, target],
+    [restoreCli, destination, target, "--revocations", revocations],
     { cwd: projectRoot, encoding: "utf8" },
   );
   assert.equal(overwritten.status, 1);

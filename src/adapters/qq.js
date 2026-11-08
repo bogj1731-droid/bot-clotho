@@ -26,13 +26,18 @@ export class QQAdapter {
     socketFactory = (url, options) => new WebSocket(url, options),
     timers = globalThis,
     random = Math.random,
+    guardSend = null,
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig must be a function");
+    if (guardSend !== null && typeof guardSend !== "function") {
+      throw new TypeError("guardSend must be a function or null");
+    }
     if (typeof fetchImpl !== "function") throw new TypeError("fetch must be a function");
     if (typeof socketFactory !== "function") throw new TypeError("socketFactory must be a function");
 
     this.getConfig = getConfig;
     this.logger = logger;
+    this.guardSend = guardSend;
     this.fetchImpl = fetchImpl;
     this.socketFactory = socketFactory;
     this.timers = timers;
@@ -147,6 +152,16 @@ export class QQAdapter {
     if (normalizePolicy(this._currentPolicy()).paused) {
       throw new AdapterError("QQ policy is paused", "POLICY_PAUSED", { category: "policy" });
     }
+    if (this.guardSend) {
+      const decision = await this.guardSend(event, reply, { action: "send" });
+      if (decision === false || decision?.allowed === false) {
+        throw new AdapterError(
+          "Send blocked by governance policy",
+          "SEND_GOVERNANCE_BLOCKED",
+          { category: "policy" },
+        );
+      }
+    }
 
     const body = {
       content: normalized.text,
@@ -172,6 +187,22 @@ export class QQAdapter {
       if (!response.ok) throw this._httpError(response, "QQ_SEND_FAILED");
       return parseJsonResponse(response, "QQ_SEND_RESPONSE_INVALID");
     }
+  }
+
+  get supportsFriendRequests() {
+    return false;
+  }
+
+  setFriendRequestHandler() {
+    // QQ 官方 Bot API 当前没有好友申请事件/接口；保留统一适配器形状。
+  }
+
+  async decideFriendRequest() {
+    throw new AdapterError(
+      "QQ official Bot API does not expose friend-request handling",
+      "QQ_FRIEND_REQUEST_UNSUPPORTED",
+      { category: "unsupported", fatal: false },
+    );
   }
 
   async like() {

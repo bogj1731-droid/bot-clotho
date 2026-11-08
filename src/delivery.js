@@ -259,6 +259,7 @@ export class ConversationDeliveryQueue {
     if (typeof sleep !== "function") throw new TypeError("sleep 必须是函数");
     this.sleep = sleep;
     this._queues = new Map();
+    this._cancellations = new Map();
   }
 
   enqueue(key, { delayMs = 0, run, signal = null }) {
@@ -272,12 +273,18 @@ export class ConversationDeliveryQueue {
     if (signal?.aborted) {
       return Promise.reject(deliveryCancelledError());
     }
+    const controller = new AbortController();
+    const controllers = this._cancellations.get(key) ?? new Set();
+    controllers.add(controller);
+    this._cancellations.set(key, controllers);
+    const combined =
+      signal === null ? controller.signal : AbortSignal.any([signal, controller.signal]);
     const previous = this._queues.get(key) ?? Promise.resolve();
     const execution = (async () => {
       await previous;
-      if (signal?.aborted) throw deliveryCancelledError();
-      if (wait > 0) await this.sleep(wait, signal);
-      if (signal?.aborted) throw deliveryCancelledError();
+      if (combined.aborted) throw deliveryCancelledError();
+      if (wait > 0) await this.sleep(wait, combined);
+      if (combined.aborted) throw deliveryCancelledError();
       return run();
     })();
     const settled = execution.then(
@@ -287,12 +294,32 @@ export class ConversationDeliveryQueue {
     this._queues.set(key, settled);
     settled.finally(() => {
       if (this._queues.get(key) === settled) this._queues.delete(key);
+      controllers.delete(controller);
+      if (controllers.size === 0 && this._cancellations.get(key) === controllers) {
+        this._cancellations.delete(key);
+      }
     });
-    const cancellation = abortCancellation(signal);
+    const cancellation = abortCancellation(combined);
     if (!cancellation.promise) return execution;
     return Promise.race([execution, cancellation.promise]).finally(
       cancellation.dispose,
     );
+  }
+
+  /**
+   * 取消某个会话/route 尚未发出的排队项。已进入 run() 的发送不会因此回滚；
+   * 真实回执仍由 delivery journal 记录。
+   *
+   * @param {string} key
+   * @returns {number} 被取消的排队项数量
+   */
+  cancel(key) {
+    const controllers = this._cancellations.get(key);
+    if (!controllers || controllers.size === 0) return 0;
+    const count = controllers.size;
+    this._cancellations.delete(key);
+    for (const controller of controllers) controller.abort();
+    return count;
   }
 
   size() {

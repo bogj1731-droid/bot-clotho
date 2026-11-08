@@ -43,6 +43,13 @@ import {
   canInteractEvent,
   loadRuntimeGate,
 } from "./hub/runtime-policy.js";
+import { BindingCommandRouter } from "./hub/binding-commands.js";
+import { FriendRequestService } from "./hub/friend-requests.js";
+import { GovernanceHub } from "./hub/governance.js";
+import { BindingService } from "./identity/binding.js";
+import { IdentityService } from "./identity/service.js";
+import { ListService } from "./security/lists.js";
+import { SourceService } from "./sources/service.js";
 import { DeliveryRepository } from "./storage/delivery.js";
 import { SqliteStorage } from "./storage/sqlite.js";
 import { TypingIndicator } from "./typing.js";
@@ -103,6 +110,7 @@ export function createReplyFlow({
   sleep = sleepWithSignal,
   random = Math.random,
   journal = null,
+  governance = null,
 }) {
   if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
   if (!engine || typeof engine.handle !== "function") {
@@ -156,6 +164,16 @@ export function createReplyFlow({
       notify("suppressed");
       return { status: "suppressed", sentSegments: [] };
     }
+    if (governance?.hub) {
+      const decision = await governance.hub.canDeliver(event, {
+        config: latest,
+        gate: governance.gate ?? null,
+      });
+      if (!decision.allowed) {
+        notify("suppressed", { reason: decision.reason ?? "governance" });
+        return { status: "suppressed", sentSegments: [] };
+      }
+    }
     const segmentSettings = latest.replyPacing ?? {};
     const planned =
       segmentation && latest.replyDelay?.enabled !== false
@@ -182,7 +200,14 @@ export function createReplyFlow({
       send: (target, segmentReply) => adapter.send(target, segmentReply),
       isAllowed: () => {
         const current = getConfig();
-        return !current.policy?.paused && conversationAllowed(event, current.policy);
+        if (current.policy?.paused || !conversationAllowed(event, current.policy)) {
+          return false;
+        }
+        if (governance?.hub) {
+          const routeId = routeIdForEvent(event);
+          if (routeId && governance.hub.isRouteBlocked(routeId)) return false;
+        }
+        return true;
       },
       pauseBetween: (segmentIndex) =>
         sleep(
@@ -232,6 +257,13 @@ export function createReplyFlow({
       const latest = getConfig();
       if (latest.policy?.paused || !conversationAllowed(event, latest.policy)) {
         return { status: "suppressed" };
+      }
+      if (governance?.hub) {
+        const decision = await governance.hub.canDeliver(event, {
+          config: latest,
+          gate: governance.gate ?? null,
+        });
+        if (!decision.allowed) return { status: "suppressed" };
       }
       if (signal?.aborted) throw new BatchCancelledError();
 
@@ -394,6 +426,52 @@ async function main() {
   const journal = new DeliveryRepository(storage);
   const recovery = await journal.recover();
   await journal.flushAudit();
+
+  const identity = new IdentityService(storage);
+  const sources = new SourceService(storage);
+  const sourcesInit = await sources.init();
+  if (!sourcesInit.ok) {
+    throw new Error(`治理日志不可用：${sourcesInit.message ?? sourcesInit.code}`);
+  }
+  const lists = new ListService(storage);
+  const hub = new GovernanceHub({
+    storage,
+    identity,
+    sources,
+    lists,
+    delivery: journal,
+    logger,
+  });
+  const hubInit = await hub.init();
+  if (!hubInit.ok) {
+    throw new Error(`治理投影恢复失败：${hubInit.message ?? hubInit.code}`);
+  }
+  if ((hubInit.value.pending?.length ?? 0) > 0) {
+    safeLog(
+      logger,
+      "warn",
+      `治理投影仍有 ${hubInit.value.pending.length} 条待重试；受影响 route 已阻断`,
+    );
+  }
+  const initialConfig = baseGetConfig();
+  const legacyImport = await hub.importLegacy({
+    identityLinks: initialConfig.identityLinks ?? {},
+    policy: initialConfig.policy ?? {},
+    access: initialConfig.access ?? {},
+  });
+  if (!legacyImport.ok) {
+    throw new Error(`旧身份/名单导入失败：${legacyImport.message ?? legacyImport.code}`);
+  }
+  if (
+    (legacyImport.value.identity.restricted?.length ?? 0) > 0 ||
+    (legacyImport.value.lists.restricted?.length ?? 0) > 0
+  ) {
+    safeLog(logger, "warn", "旧身份/名单导入存在受限条目，未扩大权限");
+  }
+  await hub.refreshBlockedRoutes();
+  hub.registerRouteCancel(({ routeIds }) => {
+    for (const routeId of routeIds) delivery.cancel(routeId);
+  });
   gate.setReady(true);
   const ingress = new IngressService({
     ledger: store.ledger,
@@ -413,8 +491,67 @@ async function main() {
   const stickers = new StickerLibrary({ root: stateRoot, getConfig, logger });
   await stickers.init();
 
-  const qq = new QQAdapter({ getConfig, logger });
-  const onebot = new OneBotAdapter({ getConfig, logger });
+  const sendGuard = async (event) =>
+    hub.canDeliver(event, { config: getConfig(), gate });
+  const actionGuard = async (action, params) => {
+    const current = getConfig();
+    if (current.policy?.paused || !gate.isOutboundEnabled(current)) {
+      return { allowed: false, reason: "outbound_disabled" };
+    }
+    if (action === "get_status" || action === "get_login_info") {
+      return { allowed: true, reason: "connectivity" };
+    }
+    if (!gate.isBusinessReadEnabled()) {
+      return { allowed: false, reason: "business_read_disabled" };
+    }
+    if (action === "send_like") {
+      const userId = params?.user_id;
+      if (userId === undefined || userId === null) {
+        return { allowed: false, reason: "missing_identity" };
+      }
+      const contact = await hub.checkContact({
+        ref: {
+          platform: "onebot",
+          namespace: "default",
+          externalId: String(userId),
+        },
+      });
+      if (!contact.ok || !contact.value.allowed) {
+        return {
+          allowed: false,
+          reason: contact.ok ? contact.value.reason : "lists_unavailable",
+        };
+      }
+    }
+    return { allowed: true, reason: "governed" };
+  };
+  const qq = new QQAdapter({ getConfig, logger, guardSend: sendGuard });
+  const onebot = new OneBotAdapter({
+    getConfig,
+    logger,
+    guardSend: sendGuard,
+    guardAction: actionGuard,
+  });
+  const friendRequests = new FriendRequestService({
+    storage,
+    identity,
+    lists,
+    getConfig,
+    gate,
+    adapter: onebot,
+    logger,
+  });
+  const friendInit = await friendRequests.init();
+  if (!friendInit.ok) {
+    throw new Error("好友申请恢复失败");
+  }
+  onebot.setFriendRequestHandler(async (fact) => {
+    const result = await friendRequests.ingest(fact);
+    if (!result.ok) {
+      safeLog(logger, "warn", `friend request pending: ${result.code}`);
+    }
+    return result;
+  });
   const typing = new TypingIndicator({ getConfig, adapter: onebot, logger });
   const qzoneComments = new QzoneCommentsManager({
     root: stateRoot,
@@ -470,13 +607,34 @@ async function main() {
     logger,
   });
 
+  const publishQzone = createQzoneToolPublisher(qzone);
   let engine;
   engine = new Engine({
     getConfig,
     store,
     services: {
-      like: (userId, times) => onebot.like(userId, times),
-      publishQzone: createQzoneToolPublisher(qzone),
+      like: async (userId, times) => {
+        const decision = await actionGuard("send_like", { user_id: userId });
+        if (!decision.allowed) {
+          const error = new Error("点赞被运行治理拒绝");
+          error.code = "ACTION_GOVERNANCE_BLOCKED";
+          throw error;
+        }
+        return onebot.like(userId, times);
+      },
+      publishQzone: async (text, options) => {
+        const current = getConfig();
+        if (
+          current.policy?.paused ||
+          !gate.isOutboundEnabled(current) ||
+          !gate.isBusinessReadEnabled()
+        ) {
+          const error = new Error("空间发布被恢复门或暂停关闭");
+          error.code = "OUTBOUND_DISABLED";
+          throw error;
+        }
+        return publishQzone(text, options);
+      },
       stickers,
       memory,
       userUnderstanding,
@@ -484,7 +642,20 @@ async function main() {
       conversationState,
       webSearch,
       qzoneComments,
-      fetchHistory: (event, options) => onebot.fetchHistory(event, options),
+      fetchHistory: async (event, options) => {
+        if (!gate.isBusinessReadEnabled()) {
+          const error = new Error("恢复治理未完成，禁止读取远端历史");
+          error.code = "BUSINESS_READ_DISABLED";
+          throw error;
+        }
+        const routeId = routeIdForEvent(event);
+        if (routeId && hub.isRouteBlocked(routeId)) {
+          const error = new Error("该会话已被治理阻断");
+          error.code = "ROUTE_BLOCKED";
+          throw error;
+        }
+        return onebot.fetchHistory(event, options);
+      },
       logger,
     },
   });
@@ -495,6 +666,15 @@ async function main() {
     typing,
     activity,
     journal,
+    governance: { hub, gate },
+    logger,
+  });
+  const binding = new BindingService(identity);
+  const bindingRouter = new BindingCommandRouter({
+    binding,
+    getConfig,
+    gate,
+    canDeliver: (event, options) => hub.canDeliver(event, options),
     logger,
   });
   const chatService = new LocalChatService({
@@ -557,6 +737,31 @@ async function main() {
   });
 
   async function receive(adapter, event) {
+    if (event?.fact?.kind === "recall") {
+      const handled = await hub.handleRecallNotice(event.fact, {
+        config: getConfig(),
+      });
+      if (!handled.ok) {
+        safeLog(logger, "warn", "recall projection failed", handled?.message);
+        return { status: "failed" };
+      }
+      return { status: "handled", recall: handled.value.status };
+    }
+    if (event?.fact?.kind === "message" && event.fact.direction === "in") {
+      const bindingMatch = bindingRouter.match(event);
+      if (bindingMatch) {
+        return bindingRouter.handle(adapter, event);
+      }
+      const bindingPlatform = event.fact.route?.platform;
+      if (
+        ["onebot", "qq"].includes(bindingPlatform) &&
+        event.fact.route?.conversationType !== "private" &&
+        bindingRouter.isBindingShaped(event)
+      ) {
+        return { status: "suppressed" };
+      }
+    }
+
     let ledgerEventId = null;
     if (event?.fact) {
       let accepted;
@@ -582,6 +787,18 @@ async function main() {
         ledgerEventId,
         sourceEventIds: [ledgerEventId],
       };
+      if (event.fact.kind === "message") {
+        const observed = await hub.observeInbound({
+          fact: event.fact,
+          eventId: ledgerEventId,
+        });
+        if (!observed.ok) {
+          const routeId = routeIdForEvent(event);
+          if (routeId) hub.markRouteBlocked(routeId, "source_observe_failed");
+          safeLog(logger, "warn", "inbound source observe failed", observed.message);
+          return { status: "failed" };
+        }
+      }
       if (
         event.interactionEligible === false ||
         !canInteractEvent(getConfig(), event)
@@ -594,6 +811,13 @@ async function main() {
     if (current.policy?.paused || !replyFlow.conversationAllowed(event, current.policy)) {
       await markProcessed(ledgerEventId, "suppressed");
       return { status: "suppressed" };
+    }
+    if (event?.fact) {
+      const decision = await hub.canDeliver(event, { config: current, gate });
+      if (!decision.allowed) {
+        await markProcessed(ledgerEventId, "suppressed");
+        return { status: "suppressed" };
+      }
     }
 
     if (event.channel !== "local") {
@@ -709,6 +933,7 @@ async function main() {
       userUnderstanding,
       reconnect,
       configChanged: onConfigChanged,
+      governance: { hub, identity, lists, binding, friendRequests, sources, gate },
       logger,
     });
 

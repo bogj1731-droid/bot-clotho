@@ -153,6 +153,7 @@ async function fixture(t, options = {}) {
     stickers: options.stickers,
     conversationState: options.conversationState,
     userUnderstanding: options.userUnderstanding,
+    governance: options.governance,
   });
   const address = await listenLocal(server, 0);
   t.after(
@@ -866,4 +867,66 @@ test("QZone tool wrapper only treats confirmed tid as success", async () => {
     () => unknown("maybe"),
     (error) => error.dispatched === true && error.code === "timeout",
   );
+});
+
+
+test("governance API requires auth and uses the trusted local admin actor", async (t) => {
+  let lastOperationId = null;
+  const ok = (value) => ({ ok: true, value });
+  const app = await fixture(t, {
+    governance: {
+      hub: {
+        pendingOperations: async () => ok([]),
+        blockedRoutes: async () => ok([]),
+      },
+      identity: {},
+      sources: {},
+      gate: {
+        isBusinessReadEnabled: () => true,
+        restoreState: () => ({ restored: false, markerVersion: null, governanceComplete: true }),
+      },
+      lists: {
+        getState: async () =>
+          ok({
+            allowlist: { enabled: true, entries: [] },
+            denylist: { enabled: false, entries: [] },
+            permissionVersion: 3,
+          }),
+        setEnabled: async (patch, { operationId }) => {
+          lastOperationId = operationId;
+          return ok({ ...patch, permissionVersion: 4 });
+        },
+      },
+      friendRequests: {
+        list: async () => ok({ requests: [] }),
+      },
+    },
+  });
+
+  const anonymous = await fetch(`${app.base}/api/governance/status`);
+  assert.equal(anonymous.status, 401);
+
+  const status = await fetch(`${app.base}/api/governance/status`, {
+    headers: auth(app.token),
+  });
+  assert.equal(status.status, 200);
+  const statusBody = await status.json();
+  assert.equal(statusBody.ok, true);
+  assert.equal(statusBody.businessRead, true);
+  assert.deepEqual(statusBody.blockedRoutes, []);
+
+  const enabled = await fetch(`${app.base}/api/governance/lists/enabled`, {
+    method: "POST",
+    headers: { ...auth(app.token), "content-type": "application/json" },
+    body: JSON.stringify({ denylist: false, allowlist: true }),
+  });
+  assert.equal(enabled.status, 200);
+  assert.match(lastOperationId, /^local-admin:lists-enabled:/);
+
+  const invalid = await fetch(`${app.base}/api/governance/lists/enabled`, {
+    method: "POST",
+    headers: { ...auth(app.token), "content-type": "application/json" },
+    body: JSON.stringify({ actor: "model", purpose: "admin_audit" }),
+  });
+  assert.equal(invalid.status, 400);
 });

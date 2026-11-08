@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeOneBotEvent } from "../src/adapters/onebot-normalize.js";
+import {
+  normalizeOneBotEvent,
+  normalizeOneBotFriendRequest,
+} from "../src/adapters/onebot-normalize.js";
 
 const NOW = 1_760_000_000_123;
 const OPTIONS = { receivedAt: NOW };
@@ -527,4 +530,51 @@ test("synthetic credentials and signed attachment urls are not retained", () => 
   assert.deepEqual(cqImage.segments, [
     { type: "image", data: { file: "abc.jpg" } },
   ]);
+});
+
+test("friend requests keep minimal facts and never expose OneBot flag", () => {
+  const fact = normalizeOneBotFriendRequest(
+    {
+      post_type: "request",
+      request_type: "friend",
+      self_id: 10001,
+      user_id: 20002,
+      request_id: "req-1",
+      flag: "secret-flag-value",
+      comment: "hello",
+      sub_type: "add",
+    },
+    { namespace: "default", receivedAt: NOW },
+  );
+  assert.deepEqual(fact, {
+    platform: "onebot",
+    namespace: "default",
+    botAccountId: "10001",
+    requestId: "req-1",
+    applicantId: "20002",
+    requestType: "friend",
+    subType: "add",
+    receivedAt: NOW,
+  });
+  const serialized = JSON.stringify(fact);
+  assert.equal(serialized.includes("secret-flag-value"), false);
+  assert.equal(serialized.includes("hello"), false);
+  assert.equal(Object.hasOwn(fact, "flag"), false);
+});
+
+test("group invitations and friend requests missing ids are not automatic facts", () => {
+  assert.equal(
+    normalizeOneBotFriendRequest(
+      { post_type: "request", request_type: "group", self_id: 1, group_id: 2 },
+      { namespace: "default", receivedAt: NOW },
+    ),
+    null,
+  );
+  assert.equal(
+    normalizeOneBotFriendRequest(
+      { post_type: "request", request_type: "friend", self_id: 1, user_id: 2 },
+      { namespace: "default", receivedAt: NOW },
+    ),
+    null,
+  );
 });

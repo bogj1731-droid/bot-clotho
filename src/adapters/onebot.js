@@ -13,7 +13,7 @@ import {
   policyReason,
   redactSecrets,
 } from "./shared.js";
-import { normalizeOneBotEvent } from "./onebot-normalize.js";
+import { normalizeOneBotEvent, normalizeOneBotFriendRequest } from "./onebot-normalize.js";
 
 const RECONNECT_DELAYS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const RATE_LIMIT_BLOCK_MS = 60_000;
@@ -25,7 +25,10 @@ const CHAT_ACTION_POLICY = new Set([
   "send_group_msg",
   "send_like",
   "set_input_status",
+  "set_friend_add_request",
 ]);
+const FRIEND_REQUEST_TTL_MS = 24 * 60 * 60 * 1_000;
+const FRIEND_REQUEST_MEMORY_LIMIT = 256;
 const RESTRICTION_RANK = { "rate-limit": 1, "permission-disabled": 2, "risk-control": 3 };
 
 export class OneBotAdapter {
@@ -35,12 +38,22 @@ export class OneBotAdapter {
     socketFactory = (url, options) => new WebSocket(url, options),
     timers = globalThis,
     random = Math.random,
+    guardSend = null,
+    guardAction = null,
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig must be a function");
+    if (guardSend !== null && typeof guardSend !== "function") {
+      throw new TypeError("guardSend must be a function or null");
+    }
+    if (guardAction !== null && typeof guardAction !== "function") {
+      throw new TypeError("guardAction must be a function or null");
+    }
     if (typeof socketFactory !== "function") throw new TypeError("socketFactory must be a function");
 
     this.getConfig = getConfig;
     this.logger = logger;
+    this.guardSend = guardSend;
+    this.guardAction = guardAction;
     this.socketFactory = socketFactory;
     this.timers = timers;
     this.random = random;
@@ -67,6 +80,51 @@ export class OneBotAdapter {
     this._namespace = "default";
     this._epoch = randomUUID();
     this._sequence = 0;
+    this._friendRequests = new Map();
+    this._onFriendRequest = null;
+  }
+
+  get supportsFriendRequests() {
+    return true;
+  }
+
+  /**
+   * Register a handler for minimal friend-request facts. The OneBot flag is
+   * kept in this adapter's memory and is never included in the fact.
+   */
+  setFriendRequestHandler(handler) {
+    if (handler !== null && typeof handler !== "function") {
+      throw new TypeError("friend request handler must be a function");
+    }
+    this._onFriendRequest = handler;
+  }
+
+  /**
+   * Answer a previously received friend request. Callers must make this call
+   * idempotent: a missing in-memory flag is a confirmed-not-executed failure,
+   * never a reason to guess or resend.
+   */
+  async decideFriendRequest({ requestId, approve = false } = {}) {
+    const id = String(requestId ?? "").trim();
+    if (!id) {
+      throw new AdapterError("Friend request id is required", "REQUEST_ID_INVALID", {
+        category: "validation",
+      });
+    }
+    const entry = this._friendRequests.get(id);
+    if (!entry || typeof entry.flag !== "string" || !entry.flag) {
+      throw new AdapterError(
+        "Friend request flag is no longer available in memory",
+        "FLAG_MISSING",
+        { category: "validation" },
+      );
+    }
+    await this.call("set_friend_add_request", {
+      flag: entry.flag,
+      approve: approve === true,
+    });
+    this._friendRequests.delete(id);
+    return { requestId: id, approved: approve === true };
   }
 
   async start(onMessage) {
@@ -105,6 +163,7 @@ export class OneBotAdapter {
     this._online = null;
     this._good = null;
     this._socketOpenedAt = 0;
+    this._friendRequests.clear();
     this._clearReconnectTimer();
     this._rejectPending(
       new AdapterError("OneBot adapter stopped", "ONEBOT_DISCONNECTED", {
@@ -133,6 +192,16 @@ export class OneBotAdapter {
     const policy = normalizePolicy(this._currentPolicy());
     if (policy.paused) {
       throw new AdapterError("OneBot policy is paused", "POLICY_PAUSED", { category: "policy" });
+    }
+    if (this.guardSend) {
+      const decision = await this.guardSend(event, reply, { action: "send" });
+      if (decision === false || decision?.allowed === false) {
+        throw new AdapterError(
+          "Send blocked by governance policy",
+          "SEND_GOVERNANCE_BLOCKED",
+          { category: "policy" },
+        );
+      }
     }
 
     const message = bodyFromOneBotReply(reply);
@@ -314,6 +383,16 @@ export class OneBotAdapter {
       throw new AdapterError("OneBot params must be an object", "ONEBOT_PARAMS_INVALID", {
         category: "validation",
       });
+    }
+    if (this.guardAction) {
+      const decision = await this.guardAction(name, params);
+      if (decision === false || decision?.allowed === false) {
+        throw new AdapterError(
+          "OneBot action blocked by runtime governance",
+          "ACTION_GOVERNANCE_BLOCKED",
+          { category: "policy" },
+        );
+      }
     }
     this._assertActionAllowed(name);
     this._assertCallPolicy(name);
@@ -525,6 +604,15 @@ export class OneBotAdapter {
       return;
     }
 
+    if (payload.post_type === "request") {
+      this._handleFriendRequest(payload).catch((error) => {
+        this._reportError(
+          asAdapterError(error, "ONEBOT_FRIEND_REQUEST_FAILED", { category: "handler" }),
+        );
+      });
+      return;
+    }
+
     if (payload.post_type !== "message" && payload.post_type !== "notice") {
       return;
     }
@@ -574,6 +662,34 @@ export class OneBotAdapter {
       );
     }
     await this._onMessage(event);
+  }
+
+  async _handleFriendRequest(payload) {
+    this._selfId = String(payload.self_id ?? this._selfId ?? "");
+    if (this._refreshRestrictionState()) return;
+    const fact = normalizeOneBotFriendRequest(payload, {
+      namespace: this._namespace,
+      receivedAt: Date.now(),
+    });
+    if (!fact) return;
+    this._lastEventAt = new Date().toISOString();
+    const flag = typeof payload.flag === "string" && payload.flag ? payload.flag : null;
+    this._rememberFriendRequest(fact.requestId, flag);
+    if (!this._onFriendRequest) return;
+    await this._onFriendRequest(fact);
+  }
+
+  _rememberFriendRequest(requestId, flag) {
+    const now = Date.now();
+    for (const [id, entry] of this._friendRequests) {
+      if (now - entry.at > FRIEND_REQUEST_TTL_MS) this._friendRequests.delete(id);
+    }
+    this._friendRequests.delete(requestId);
+    this._friendRequests.set(requestId, { flag, at: now });
+    while (this._friendRequests.size > FRIEND_REQUEST_MEMORY_LIMIT) {
+      const oldest = this._friendRequests.keys().next().value;
+      this._friendRequests.delete(oldest);
+    }
   }
 
   /**

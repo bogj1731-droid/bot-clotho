@@ -495,6 +495,7 @@ export function createWebServer({
   userUnderstanding,
   reconnect,
   configChanged,
+  governance = null,
   logger = console,
 } = {}) {
   if (typeof root !== "string" || !root) throw new TypeError("root is required");
@@ -506,6 +507,255 @@ export function createWebServer({
   if (typeof saveConfig !== "function") throw new TypeError("saveConfig is required");
   if (!store) throw new TypeError("store is required");
   if (!engine || typeof engine.handle !== "function") throw new TypeError("engine is required");
+  if (
+    governance !== null &&
+    (!governance || typeof governance !== "object" || !governance.hub || !governance.identity || !governance.lists)
+  ) {
+    throw new TypeError("governance must provide hub, identity and lists");
+  }
+
+  async function handleGovernanceApi(req, res, route, requestUrl) {
+    if (!governance) {
+      throw new RequestError(503, "治理模块不可用", "GOVERNANCE_UNAVAILABLE");
+    }
+    const { hub, identity, lists, friendRequests, sources, gate } = governance;
+    const statusFor = (result) => {
+      const code = String(result?.code ?? "");
+      if (code.includes("NOT_FOUND")) return 404;
+      if (code.includes("CONFLICT") || code === "OPERATION_CONFLICT") return 409;
+      return 400;
+    };
+    const respond = (result, status = 200) => {
+      if (!result || result.ok !== true) {
+        throw new RequestError(
+          statusFor(result),
+          result?.message ?? "治理操作失败",
+          result?.code ?? "GOVERNANCE_FAILED",
+        );
+      }
+      const value = result.value ?? null;
+      sendJson(res, status, plainObject(value) ? { ok: true, ...value } : { ok: true, value });
+      return true;
+    };
+    const requireAdminBody = async () => {
+      const body = await readJsonBody(req);
+      if (!plainObject(body)) {
+        throw new RequestError(400, "请求体必须是 JSON 对象", "VALIDATION_ERROR");
+      }
+      return body;
+    };
+    const idFor = (prefix) =>
+      `local-admin:${prefix}:${randomUUID()}`;
+    const operationIdFrom = (body, prefix) =>
+      typeof body?.operationId === "string" && body.operationId.trim()
+        ? body.operationId.trim().slice(0, 200)
+        : idFor(prefix);
+
+    if (route === "/api/governance/status" && req.method === "GET") {
+      const [listState, pending, blocked] = await Promise.all([
+        lists.getState(),
+        hub.pendingOperations(),
+        hub.blockedRoutes(),
+      ]);
+      sendJson(res, 200, {
+        ok: true,
+        businessRead: gate?.isBusinessReadEnabled?.() ?? null,
+        restore: gate?.restoreState?.() ?? null,
+        lists: listState.ok ? listState.value : null,
+        pendingOperations: pending.ok ? pending.value : [],
+        blockedRoutes: blocked.ok ? blocked.value : [],
+      });
+      return true;
+    }
+
+    if (route === "/api/governance/lists" && req.method === "GET") {
+      respond(await lists.getState());
+      return true;
+    }
+
+    if (route === "/api/governance/lists/enabled" && req.method === "POST") {
+      const body = await requireAdminBody();
+      const patch = {};
+      if (typeof body.allowlist === "boolean") patch.allowlist = body.allowlist;
+      if (typeof body.denylist === "boolean") patch.denylist = body.denylist;
+      if (Object.keys(patch).length === 0) {
+        throw new RequestError(400, "需要 allowlist 或 denylist 布尔值", "VALIDATION_ERROR");
+      }
+      respond(await lists.setEnabled(patch, { operationId: operationIdFrom(body, "lists-enabled") }));
+      return true;
+    }
+
+    if (route === "/api/governance/lists/entries" && req.method === "POST") {
+      const body = await requireAdminBody();
+      if (!["allow", "deny"].includes(body.list)) {
+        throw new RequestError(400, "list 必须是 allow 或 deny", "VALIDATION_ERROR");
+      }
+      const entry = {
+        id: typeof body.id === "string" && body.id.trim()
+          ? body.id.trim().slice(0, 200)
+          : randomUUID(),
+        list: body.list,
+        identityId: typeof body.identityId === "string" ? body.identityId : null,
+        refs: body.refs,
+        reason: typeof body.reason === "string" ? body.reason.slice(0, 240) : "",
+      };
+      respond(
+        await lists.putEntry(entry, { operationId: operationIdFrom(body, "lists-entry") }),
+        201,
+      );
+      return true;
+    }
+
+    const listEntryMatch = /^\/api\/governance\/lists\/entries\/([^/]+)$/u.exec(route);
+    if (listEntryMatch && req.method === "DELETE") {
+      let id;
+      try {
+        id = decodeURIComponent(listEntryMatch[1]);
+      } catch {
+        throw new RequestError(400, "名单条目 ID 无效", "VALIDATION_ERROR");
+      }
+      const operationId = requestUrl.searchParams.get("operationId") ||
+        idFor("lists-remove");
+      respond(await lists.removeEntry(id, { operationId }));
+      return true;
+    }
+
+    if (route === "/api/governance/identities/merge" && req.method === "POST") {
+      const body = await requireAdminBody();
+      respond(await hub.mergeIdentities(body.linkIds, {
+        operationId: operationIdFrom(body, "identity-merge"),
+      }));
+      return true;
+    }
+
+    if (route === "/api/governance/identities/split" && req.method === "POST") {
+      const body = await requireAdminBody();
+      respond(await hub.splitIdentity(body.linkId, {
+        operationId: operationIdFrom(body, "identity-split"),
+      }));
+      return true;
+    }
+
+    if (route === "/api/governance/identities/share" && req.method === "POST") {
+      const body = await requireAdminBody();
+      respond(await hub.setSharing(body.identityId, body.routeIds, {
+        operationId: operationIdFrom(body, "identity-share"),
+      }));
+      return true;
+    }
+
+    const identityShareMatch = /^\/api\/governance\/identities\/([^/]+)\/share$/u.exec(route);
+    if (identityShareMatch && req.method === "GET") {
+      let identityId;
+      try {
+        identityId = decodeURIComponent(identityShareMatch[1]);
+      } catch {
+        throw new RequestError(400, "身份 ID 无效", "VALIDATION_ERROR");
+      }
+      respond(await hub.getSharing(identityId));
+      return true;
+    }
+
+    const identityLinksMatch = /^\/api\/governance\/identities\/([^/]+)\/links$/u.exec(route);
+    if (identityLinksMatch && req.method === "GET") {
+      let identityId;
+      try {
+        identityId = decodeURIComponent(identityLinksMatch[1]);
+      } catch {
+        throw new RequestError(400, "身份 ID 无效", "VALIDATION_ERROR");
+      }
+      respond(await hub.getLinks(identityId));
+      return true;
+    }
+
+    if (route === "/api/governance/sources/invalidate" && req.method === "POST") {
+      const body = await requireAdminBody();
+      if (!["delete", "revoke"].includes(body.kind)) {
+        throw new RequestError(400, "kind 必须是 delete 或 revoke", "VALIDATION_ERROR");
+      }
+      respond(await hub.invalidateSources({
+        operationId: operationIdFrom(body, "sources"),
+        kind: body.kind,
+        sourceKeys: body.sourceKeys,
+        routeIds: body.routeIds,
+        actions: body.actions,
+        reason: typeof body.reason === "string" ? body.reason.slice(0, 240) : "admin",
+      }));
+      return true;
+    }
+
+    if (route === "/api/governance/sources/snapshot" && req.method === "POST") {
+      const body = await requireAdminBody();
+      respond(await sources.snapshot(body.keys));
+      return true;
+    }
+
+    if (route === "/api/governance/pending" && req.method === "GET") {
+      const pending = await hub.pendingOperations();
+      respond(pending);
+      return true;
+    }
+
+    if (route === "/api/governance/routes/unblock" && req.method === "POST") {
+      const body = await requireAdminBody();
+      const routeId = typeof body.routeId === "string" ? body.routeId.trim() : "";
+      if (!routeId) {
+        throw new RequestError(400, "需要 routeId", "VALIDATION_ERROR");
+      }
+      await hub.unmarkRouteBlocked(routeId);
+      sendJson(res, 200, { ok: true, routeId });
+      return true;
+    }
+
+    if (route === "/api/governance/friend-requests" && req.method === "GET") {
+      if (!friendRequests) {
+        throw new RequestError(503, "好友申请模块不可用", "FRIEND_REQUESTS_UNAVAILABLE");
+      }
+      const state = requestUrl.searchParams.get("state");
+      const limit = Number(requestUrl.searchParams.get("limit") ?? 100);
+      respond(friendRequests.list({
+        state: state || null,
+        limit: Number.isSafeInteger(limit) ? limit : 100,
+      }));
+      return true;
+    }
+
+    const friendDecisionMatch = /^\/api\/governance\/friend-requests\/([^/]+)\/decision$/u.exec(route);
+    if (friendDecisionMatch && req.method === "POST") {
+      if (!friendRequests) {
+        throw new RequestError(503, "好友申请模块不可用", "FRIEND_REQUESTS_UNAVAILABLE");
+      }
+      let id;
+      try {
+        id = decodeURIComponent(friendDecisionMatch[1]);
+      } catch {
+        throw new RequestError(400, "申请 ID 无效", "VALIDATION_ERROR");
+      }
+      const body = await requireAdminBody();
+      if (typeof body.approve !== "boolean") {
+        throw new RequestError(400, "approve 必须是布尔值", "VALIDATION_ERROR");
+      }
+      respond(await friendRequests.decide({ id, approve: body.approve }));
+      return true;
+    }
+
+    const friendGetMatch = /^\/api\/governance\/friend-requests\/([^/]+)$/u.exec(route);
+    if (friendGetMatch && req.method === "GET") {
+      if (!friendRequests) {
+        throw new RequestError(503, "好友申请模块不可用", "FRIEND_REQUESTS_UNAVAILABLE");
+      }
+      let id;
+      try {
+        id = decodeURIComponent(friendGetMatch[1]);
+      } catch {
+        throw new RequestError(400, "申请 ID 无效", "VALIDATION_ERROR");
+      }
+      respond(friendRequests.get(id));
+      return true;
+    }
+
+    return false;
+  }
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -518,6 +768,10 @@ export function createWebServer({
       assertRequestBoundary(req);
       requireBearer(req, token);
       const route = requestUrl.pathname;
+      if (route.startsWith("/api/governance/")) {
+        const handled = await handleGovernanceApi(req, res, route, requestUrl);
+        if (handled) return;
+      }
 
       if (route === "/api/status" && req.method === "GET") {
         const config = await getConfig();

@@ -5,10 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { routeKey } from "../src/core/keys.js";
-import {
-  mainSql as sourcesMainSql,
-  yearSql as sourcesYearSql,
-} from "../src/storage/migrations/004-sources.js";
+import { yearSql as sourcesYearSql } from "../src/storage/migrations/004-sources.js";
 import { SqliteStorage } from "../src/storage/sqlite.js";
 import { SourceService, sourceKey } from "../src/sources/service.js";
 
@@ -47,7 +44,6 @@ async function createCase(label) {
   await rm(dir, { recursive: true, force: true });
   const storage = new SqliteStorage(dir);
   await storage.init();
-  storage.main.exec(sourcesMainSql);
   const journalPath = path.join(dir, "revocations.jsonl");
   const service = new SourceService(storage, {
     journalPath,

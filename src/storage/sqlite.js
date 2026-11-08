@@ -10,6 +10,18 @@ import { DatabaseSync } from "node:sqlite";
 
 import { mainSql, yearSql } from "./migrations/001-initial.js";
 import { mainSql as storeMainSql, yearSql as storeYearSql } from "./migrations/002-store.js";
+import {
+  mainSql as identityMainSql,
+  yearSql as identityYearSql,
+} from "./migrations/003-identity.js";
+import {
+  mainSql as sourcesMainSql,
+  yearSql as sourcesYearSql,
+} from "./migrations/004-sources.js";
+import {
+  mainSql as listsMainSql,
+  yearSql as listsYearSql,
+} from "./migrations/005-lists.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -22,6 +34,21 @@ const YEAR_FILE_PATTERN = /^(\d{4})\.sqlite$/;
 const MIGRATIONS = Object.freeze([
   Object.freeze({ version: 1, mainSql, yearSql }),
   Object.freeze({ version: 2, mainSql: storeMainSql, yearSql: storeYearSql }),
+  Object.freeze({
+    version: 3,
+    mainSql: identityMainSql,
+    yearSql: identityYearSql,
+  }),
+  Object.freeze({
+    version: 4,
+    mainSql: sourcesMainSql,
+    yearSql: sourcesYearSql,
+  }),
+  Object.freeze({
+    version: 5,
+    mainSql: listsMainSql,
+    yearSql: listsYearSql,
+  }),
 ]);
 
 function ensurePrivateDirectory(directory) {

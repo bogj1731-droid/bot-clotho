@@ -65,6 +65,47 @@ export function normalizeOneBotEvent(payload, options = {}) {
 }
 
 /**
+ * Normalize a OneBot friend request into the minimal, non-secret fact.
+ *
+ * The OneBot `flag` is required to answer the request but is deliberately not
+ * part of the fact: callers keep it in adapter memory only, so it can never
+ * reach the ledger, history, model, logs or backups.
+ *
+ * Group invitations and other request types return null; they are never
+ * auto-approved.
+ *
+ * @param {unknown} payload
+ * @param {{receivedAt?: number, namespace?: string}} [options]
+ * @returns {{platform:"onebot", namespace:string, botAccountId:string,
+ *   requestId:string, applicantId:string, requestType:string,
+ *   subType:string|null, receivedAt:number}|null}
+ */
+export function normalizeOneBotFriendRequest(payload, options = {}) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  if (payload.post_type !== "request" || payload.request_type !== "friend") {
+    return null;
+  }
+  const config = options && typeof options === "object" ? options : {};
+  const botAccountId = toPlatformId(payload.self_id);
+  const applicantId = firstPlatformId(payload.user_id, payload.sender_id);
+  const requestId = firstPlatformId(payload.request_id);
+  if (!botAccountId || !applicantId || !requestId) return null;
+  return {
+    platform: "onebot",
+    namespace: normalizeLabel(config.namespace, "default"),
+    botAccountId,
+    requestId,
+    applicantId,
+    requestType: "friend",
+    subType:
+      typeof payload.sub_type === "string" && payload.sub_type.trim()
+        ? payload.sub_type.trim()
+        : null,
+    receivedAt: normalizeReceivedAt(config.receivedAt),
+  };
+}
+
+/**
  * @param {Record<string, any>} payload
  * @param {{receivedAt:number, namespace:string, epoch:string, sequence:number}} context
  * @returns {OneBotEvent|null}

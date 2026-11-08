@@ -190,6 +190,11 @@ export const defaultConfig = deepFreeze({
     ],
   },
   identityLinks: {},
+  access: {
+    allowlist: { enabled: null },
+    denylist: { enabled: null },
+  },
+  friendRequests: { denyAction: "ignore" },
   demo: true,
 });
 
@@ -316,6 +321,8 @@ function validateConfig(config) {
     "userUnderstanding",
     "persona",
     "identityLinks",
+    "access",
+    "friendRequests",
   ]) {
     if (!(key in config)) throw new TypeError(`配置缺少 ${key}`);
   }
@@ -765,6 +772,27 @@ function validateConfig(config) {
   }
   if (!isPlainObject(config.identityLinks)) {
     throw new TypeError("identityLinks 必须是对象");
+  }
+  if (!isPlainObject(config.access)) {
+    throw new TypeError("access 必须是对象");
+  }
+  for (const kind of ["allowlist", "denylist"]) {
+    const list = config.access[kind];
+    if (!isPlainObject(list)) {
+      throw new TypeError(`access.${kind} 必须是对象`);
+    }
+    if (
+      list.enabled !== null &&
+      typeof list.enabled !== "boolean"
+    ) {
+      throw new TypeError(`access.${kind}.enabled 必须是布尔值或 null`);
+    }
+  }
+  if (!isPlainObject(config.friendRequests)) {
+    throw new TypeError("friendRequests 必须是对象");
+  }
+  if (!["ignore", "reject"].includes(config.friendRequests.denyAction)) {
+    throw new TypeError("friendRequests.denyAction 必须是 ignore 或 reject");
   }
   if (typeof config.demo !== "boolean") {
     throw new TypeError("demo 必须是布尔值");

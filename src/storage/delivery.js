@@ -615,6 +615,38 @@ export class DeliveryRepository {
   }
 
   /**
+   * 撤回/撤权投影：只取消这些 route 上尚未开始的单元。sent/sending/unknown
+   * 保留真实回执，绝不改写为取消或自动重发。
+   *
+   * @param {string[]} routeIds
+   * @returns {Promise<{ok: true, value: {cancelled: number, routeIds: string[]}}>}
+   */
+  async cancelPendingForRoutes(routeIds) {
+    const routes = Array.isArray(routeIds)
+      ? [...new Set(routeIds.filter((id) => isNonEmptyString(id)))].sort()
+      : [];
+    if (routes.length === 0) {
+      return ok({ cancelled: 0, routeIds: [] });
+    }
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const placeholders = routes.map(() => "?").join(", ");
+        const result = db
+          .prepare(
+            `UPDATE delivery_units
+                SET status = 'cancelled', updated_at = ?
+              WHERE status = 'pending'
+                AND plan_id IN (
+                  SELECT id FROM delivery_plans WHERE route_id IN (${placeholders})
+                )`,
+          )
+          .run(Date.now(), ...routes);
+        return ok({ cancelled: Number(result.changes), routeIds: routes });
+      }),
+    );
+  }
+
+  /**
    * 启动恢复：sending 与未完成 attempt 全部标为 unknown；幂等且不调用发送。
    *
    * @returns {Promise<{ok: true, value: {unknown: number}}>}

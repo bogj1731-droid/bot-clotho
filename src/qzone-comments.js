@@ -258,13 +258,18 @@ export class QzoneCommentsManager {
     now = Date.now,
     timers = globalThis,
     isReady = null,
+    canInteractUser = null,
   } = {}) {
     if (!root) throw new TypeError("QzoneCommentsManager 需要 root");
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
     if (typeof chat !== "function") throw new TypeError("chat 必须是函数");
+    if (canInteractUser !== null && typeof canInteractUser !== "function") {
+      throw new TypeError("canInteractUser 必须是函数或 null");
+    }
     this.root = root;
     this.getConfig = getConfig;
     this.onebot = onebot;
+    this.canInteractUser = canInteractUser;
     this.logger = logger;
     this.chat = chat;
     this.now = now;

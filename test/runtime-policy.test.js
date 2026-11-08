@@ -421,7 +421,18 @@ test("marker outboundDisabled=true：ready 后仍禁发且派生 paused", async 
 
 test("marker outboundDisabled=false：ready 后解除恢复禁发", async (t) => {
   const root = await createTempRoot(t);
-  await writeMarker(root, { ...VALID_MARKER, outboundDisabled: false });
+  await writeMarker(root, {
+    version: 2,
+    outboundDisabled: false,
+    restoredAt: "2026-11-07T00:00:00.000Z",
+    governance: {
+      status: "complete",
+      journalPath: "data/revocations.jsonl",
+      lastSeq: 0,
+      appliedAt: "2026-11-07T00:00:01.000Z",
+      error: null,
+    },
+  });
   const gate = await loadRuntimeGate(root);
   gate.setReady(true);
   assert.equal(gate.isOutboundEnabled(makeConfig()), true);
@@ -437,16 +448,107 @@ test("marker outboundDisabled=false：ready 后解除恢复禁发", async (t) =>
 
 test("管理员改 marker 并重启才解除恢复禁发", async (t) => {
   const root = await createTempRoot(t);
-  await writeMarker(root, VALID_MARKER);
+  await writeMarker(root, {
+    version: 2,
+    outboundDisabled: true,
+    restoredAt: "2026-11-07T00:00:00.000Z",
+    governance: {
+      status: "complete",
+      journalPath: "data/revocations.jsonl",
+      lastSeq: 0,
+      appliedAt: "2026-11-07T00:00:01.000Z",
+      error: null,
+    },
+  });
   const first = await loadRuntimeGate(root);
   first.setReady(true);
   assert.equal(first.isOutboundEnabled(makeConfig()), false);
 
-  await writeMarker(root, { ...VALID_MARKER, outboundDisabled: false });
+  await writeMarker(root, {
+    version: 2,
+    outboundDisabled: false,
+    restoredAt: "2026-11-07T00:00:00.000Z",
+    governance: {
+      status: "complete",
+      journalPath: "data/revocations.jsonl",
+      lastSeq: 0,
+      appliedAt: "2026-11-07T00:00:01.000Z",
+      error: null,
+    },
+  });
   const second = await loadRuntimeGate(root);
   assert.equal(second.isOutboundEnabled(makeConfig()), false);
   second.setReady(true);
   assert.equal(second.isOutboundEnabled(makeConfig()), true);
+});
+
+test("v2 governance pending：ready 后读与发均关闭", async (t) => {
+  const root = await createTempRoot(t);
+  await writeMarker(root, {
+    version: 2,
+    outboundDisabled: false,
+    restoredAt: "2026-11-07T00:00:00.000Z",
+    governance: {
+      status: "pending",
+      journalPath: null,
+      lastSeq: 0,
+      appliedAt: null,
+      error: "REVOCATIONS_MISSING",
+    },
+  });
+  const gate = await loadRuntimeGate(root);
+  assert.equal(gate.isBusinessReadEnabled(), false);
+  assert.equal(gate.isOutboundEnabled(makeConfig()), false);
+  gate.setReady(true);
+  assert.equal(gate.isBusinessReadEnabled(), false);
+  assert.equal(gate.isOutboundEnabled(makeConfig()), false);
+  assert.equal(gate.effectiveConfig(makeConfig()).policy.paused, true);
+  assert.deepEqual(gate.restoreState(), {
+    restored: true,
+    markerVersion: 2,
+    governanceComplete: false,
+  });
+});
+
+test("v1 marker 视为治理未完成：ready 后读与发均关闭", async (t) => {
+  const root = await createTempRoot(t);
+  await writeMarker(root, { ...VALID_MARKER, outboundDisabled: false });
+  const gate = await loadRuntimeGate(root);
+  gate.setReady(true);
+  assert.equal(gate.isBusinessReadEnabled(), false);
+  assert.equal(gate.isOutboundEnabled(makeConfig()), false);
+  assert.equal(gate.effectiveConfig(makeConfig()).policy.paused, true);
+  assert.deepEqual(gate.restoreState(), {
+    restored: true,
+    markerVersion: 1,
+    governanceComplete: false,
+  });
+});
+
+test("v2 governance complete：读开启，外发仍受 outboundDisabled 控制", async (t) => {
+  const root = await createTempRoot(t);
+  await writeMarker(root, {
+    version: 2,
+    outboundDisabled: true,
+    restoredAt: "2026-11-07T00:00:00.000Z",
+    governance: {
+      status: "complete",
+      journalPath: "data/revocations.jsonl",
+      lastSeq: 0,
+      appliedAt: "2026-11-07T00:00:01.000Z",
+      error: null,
+    },
+  });
+  const gate = await loadRuntimeGate(root);
+  gate.setReady(true);
+  assert.equal(gate.isBusinessReadEnabled(), true);
+  assert.equal(gate.isOutboundEnabled(makeConfig()), false);
+  assert.equal(gate.effectiveConfig(makeConfig()).policy.paused, true);
+  assert.deepEqual(gate.restoreState(), {
+    restored: true,
+    markerVersion: 2,
+    governanceComplete: true,
+  });
 });
 
 test("无效 marker 阻止启动而不是静默放行", async (t) => {
@@ -454,7 +556,7 @@ test("无效 marker 阻止启动而不是静默放行", async (t) => {
     ["坏 JSON", "{not-json", /不是合法 JSON/],
     ["非对象", "[]", /必须是对象/],
     ["缺版本", { outboundDisabled: true, restoredAt: VALID_MARKER.restoredAt }, /版本不受支持/],
-    ["版本不支持", { ...VALID_MARKER, version: 2 }, /版本不受支持/],
+    ["版本不支持", { ...VALID_MARKER, version: 99 }, /版本不受支持/],
     ["禁用标记非布尔", { ...VALID_MARKER, outboundDisabled: "true" }, /outboundDisabled 必须是布尔值/],
     ["恢复时间无效", { ...VALID_MARKER, restoredAt: "not-a-date" }, /restoredAt 必须是有效时间/],
   ];
