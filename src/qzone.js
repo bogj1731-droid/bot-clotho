@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { routeKey } from './core/keys.js';
 
 const OUTBOX_FILE = path.join('data', 'qzone-outbox.json');
 const ACTIVE_STATES = new Set(['sending', 'unknown', 'sent']);
@@ -184,7 +185,7 @@ class QzoneOperationError extends Error {
 }
 
 export class QzonePublisher {
-  constructor({ root, getConfig, logger = console, onebot, onSent } = {}) {
+  constructor({ root, getConfig, logger = console, onebot, onSent, stage3 = null, route = null } = {}) {
     if (!root) {
       throw new TypeError('QzonePublisher 需要 root');
     }
@@ -194,6 +195,19 @@ export class QzonePublisher {
     if (!onebot || typeof onebot.call !== 'function') {
       throw new TypeError('QzonePublisher 需要带 call(action, params) 的 onebot 适配器');
     }
+    if (
+      stage3 !== null &&
+      (typeof stage3?.runWork !== 'function' ||
+        typeof stage3?.currentWork !== 'function' ||
+        typeof stage3?.canLearn !== 'function')
+    ) {
+      throw new TypeError('QzonePublisher 的 stage3 必须提供 runWork/currentWork/canLearn');
+    }
+    if (route !== null && (typeof route !== 'object' || Array.isArray(route))) {
+      throw new TypeError('QzonePublisher 的 route 必须是 route 对象或 null');
+    }
+    this.stage3 = stage3;
+    this.route = route;
     this.root = root;
     this.getConfig = getConfig;
     this.logger = logger;
@@ -233,7 +247,50 @@ export class QzonePublisher {
   }
 
   async publish(text, options = {}) {
-    return this.#enqueue(() => this.#publishNow(text, options));
+    if (!this.stage3) {
+      return this.#enqueue(() => this.#publishNow(text, options));
+    }
+    return this.#publishThroughStage3(text, options);
+  }
+
+  async #publishThroughStage3(text, options) {
+    const parent =
+      typeof this.stage3.currentWork === 'function' ? this.stage3.currentWork() : null;
+    const route = options?.route ?? this.route ?? parent?.route ?? null;
+    if (!route) {
+      return {
+        status: 'blocked',
+        reason: 'stage3_no_route',
+        message: '缺少可信 route，空间发布未进入统一候选，未调用 OneBot。',
+        retryAllowed: false,
+      };
+    }
+    const work = {
+      type: 'qzone_publish',
+      route,
+      sourceEventIds: Array.isArray(options?.sourceEventIds)
+        ? options.sourceEventIds
+        : [],
+      sourceKeys: Array.isArray(options?.sourceKeys) ? options.sourceKeys : [],
+      sourceSnapshot: options?.sourceSnapshot,
+      access: options?.access,
+      dedupeKey: options?.dedupeKey,
+      joinExisting: Boolean(parent),
+      origin: parent?.origin,
+    };
+    const publishOptions = { ...(options ?? {}), route };
+    try {
+      return await this.stage3.runWork(work, async (scope) => {
+        return this.#enqueue(() => this.#publishNow(text, publishOptions, scope));
+      });
+    } catch (error) {
+      return {
+        status: 'blocked',
+        reason: this.#stage3Reason(error),
+        message: `空间发布未获统一工作门批准：${String(error?.message ?? error).slice(0, 300)}`,
+        retryAllowed: false,
+      };
+    }
   }
 
   async status() {
@@ -290,7 +347,7 @@ export class QzonePublisher {
     return { status: 'stopped' };
   }
 
-  async #publishNow(text, options) {
+  async #publishNow(text, options, scope = null) {
     let normalized;
     let images;
     try {
@@ -351,7 +408,13 @@ export class QzonePublisher {
       state: 'draft',
       sourceKeys,
       routeId:
-        typeof options?.routeId === 'string' && options.routeId ? options.routeId : null,
+        typeof options?.routeId === 'string'
+          ? options.routeId
+          : options?.route
+            ? routeKey(options.route)
+            : this.route
+              ? routeKey(this.route)
+              : null,
       createdAt: now,
       updatedAt: now,
     };
@@ -468,6 +531,25 @@ export class QzonePublisher {
       }
     }
 
+    for (const gate of ['beforeSideEffect', 'beforeSend']) {
+      if (!scope || typeof scope[gate] !== 'function') continue;
+      try {
+        await scope[gate]();
+      } catch (error) {
+        return this.#finish(record, 'blocked', {
+          reason: this.#stage3Reason(error),
+          message: `统一工作门拒绝了空间发布：${String(error?.message ?? error).slice(0, 300)}`,
+        });
+      }
+    }
+
+    if (!(await this.#sourceCurrent(options))) {
+      return this.#finish(record, 'blocked', {
+        reason: 'source_stale',
+        message: '统一发送门前复查发现来源或权限已变化；草稿已保存，尚未调用 OneBot。',
+      });
+    }
+
     record.dispatchAt = new Date().toISOString();
     await this.#updateRecord(record);
 
@@ -503,6 +585,12 @@ export class QzonePublisher {
             : `NapCat 发布失败：${error?.message ?? error}`,
       });
     }
+  }
+
+  #stage3Reason(error) {
+    const code = typeof error?.code === "string" ? error.code.trim().toLowerCase() : "";
+    if (!code) return "stage3_blocked";
+    return code.startsWith("stage3_") ? code : `stage3_${code}`;
   }
 
   async #sourceCurrent(options) {

@@ -296,12 +296,21 @@ export class StickerLibrary {
     now = () => new Date(),
     random = Math.random,
     verifySources = null,
+    stage3 = null,
   } = {}) {
     if (typeof root !== "string" || !root.trim()) throw new TypeError("root 必须是非空路径");
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
     if (typeof chat !== "function") throw new TypeError("chat 必须是函数");
     if (verifySources !== null && typeof verifySources !== "function") {
       throw new TypeError("verifySources 必须是函数或 null");
+    }
+    if (
+      stage3 !== null &&
+      (typeof stage3 !== "object" ||
+        typeof stage3.captureWork !== "function" ||
+        typeof stage3.runWork !== "function")
+    ) {
+      throw new TypeError("stage3 必须提供 captureWork/runWork");
     }
 
     this.root = path.resolve(root);
@@ -312,6 +321,7 @@ export class StickerLibrary {
     this.now = now;
     this.random = random;
     this.verifySources = verifySources;
+    this.stage3 = stage3;
     this.dir = path.join(this.root, "data", "stickers");
     this.filesDir = path.join(this.dir, "files");
     this.indexPath = path.join(this.dir, "index.json");
@@ -392,6 +402,43 @@ export class StickerLibrary {
       ...DEFAULT_STICKER_CONFIG,
       ...(isPlainObject(raw) ? raw : {}),
     };
+  }
+
+  #controlledProvenance(provenance) {
+    const access = provenance?.access;
+    return (
+      isPlainObject(access) &&
+      typeof access.routeId === "string" &&
+      access.routeId.trim() !== ""
+    );
+  }
+
+  async #allowStickerCommit(scope) {
+    try {
+      if (typeof scope.beforeCommit === "function") await scope.beforeCommit();
+    } catch (error) {
+      this.logger?.debug?.(
+        `[stickers] 提交门拒绝：${String(error?.code ?? error?.message ?? error).slice(0, 160)}`,
+      );
+      return { ok: false, reason: "commit_denied" };
+    }
+    try {
+      const canLearn =
+        typeof scope.canLearn === "function"
+          ? () => scope.canLearn()
+          : typeof this.stage3?.canLearn === "function"
+            ? () => this.stage3.canLearn(scope.origin)
+            : null;
+      if (!canLearn || !(await canLearn())) {
+        return { ok: false, reason: "learning_denied" };
+      }
+    } catch (error) {
+      this.logger?.debug?.(
+        `[stickers] 学习门拒绝：${String(error?.code ?? error?.message ?? error).slice(0, 160)}`,
+      );
+      return { ok: false, reason: "learning_denied" };
+    }
+    return { ok: true };
   }
 
   isStickerEvent(event) {
@@ -708,12 +755,64 @@ export class StickerLibrary {
       : [];
     if (!attachments.length) return { saved: false, reason: "not_sticker" };
 
-    return this.#serialize(() =>
-      this.#observeNow(event, attachments[0], config, settings, provenance),
-    );
+    if (!this.stage3) {
+      return this.#serialize(() =>
+        this.#observeNow(event, attachments[0], config, settings, provenance),
+      );
+    }
+
+    // 注入统一工作 facade 后，只有带受控 access 的 provenance 才能开始付费分类。
+    // 旧无来源调用不猜成 public，也不回落到 raw chat。
+    if (!this.#controlledProvenance(provenance)) {
+      return { saved: false, reason: "no_source" };
+    }
+    const access = provenance.access;
+    const sourceKey = sourceKeyFor(attachments[0]);
+    const options = {
+      type: "sticker",
+      event,
+      route: isPlainObject(access.route) ? access.route : undefined,
+      access,
+      sourceKeys: Array.isArray(provenance.sourceKeys) ? provenance.sourceKeys : undefined,
+      sourceEventIds: Array.isArray(provenance.sourceEventIds)
+        ? provenance.sourceEventIds
+        : undefined,
+      dedupeKey: sourceKey ? `sticker:${access.routeId}:${sourceKey}` : undefined,
+      joinExisting: false,
+    };
+    let origin;
+    try {
+      origin = this.stage3.captureWork(options);
+    } catch (error) {
+      this.logger?.warn?.(
+        `[stickers] 分类来源捕获失败：${String(error?.code ?? error?.message ?? error).slice(0, 160)}`,
+      );
+      return { saved: false, reason: "stage3_blocked" };
+    }
+
+    return this.#serialize(async () => {
+      try {
+        return await this.stage3.runWork({ ...options, origin }, async (scope) => {
+          const activeConfig = scope?.config ?? config;
+          return this.#observeNow(
+            event,
+            attachments[0],
+            activeConfig,
+            this.#config(activeConfig),
+            provenance,
+            scope,
+          );
+        });
+      } catch (error) {
+        this.logger?.warn?.(
+          `[stickers] 分类工作未执行：${String(error?.code ?? error?.message ?? error).slice(0, 160)}`,
+        );
+        return { saved: false, reason: "stage3_blocked" };
+      }
+    });
   }
 
-  async #observeNow(event, attachment, config, settings, provenance = {}) {
+  async #observeNow(event, attachment, config, settings, provenance = {}, scope = null) {
     if (this.index.items.length >= settings.maxItems) {
       return { saved: false, reason: "library_full" };
     }
@@ -748,10 +847,17 @@ export class StickerLibrary {
 
     let review;
     try {
-      review = await this.#classify(bytes, image.mime, config, settings);
+      review = await this.#classify(bytes, image.mime, config, settings, scope);
     } catch (error) {
       this.logger?.warn?.(`[stickers] 审核失败：${String(error?.message ?? error).slice(0, 160)}`);
       return { saved: false, reason: "classifier_failed" };
+    }
+
+    // 分类是已付费结果；写入标签/拒绝记录前必须再过提交与学习门。
+    // debug、已关闭的 scope 或来源失效时只丢弃本地结果，不追溯已发生费用。
+    if (scope) {
+      const allowed = await this.#allowStickerCommit(scope);
+      if (!allowed.ok) return { saved: false, reason: allowed.reason };
     }
 
     if (!review.save) {
@@ -845,7 +951,7 @@ export class StickerLibrary {
     this.rejected.items = this.rejected.items.slice(-MAX_REJECTED);
   }
 
-  async #classify(bytes, mime, config, settings) {
+  async #classify(bytes, mime, config, settings, scope = null) {
     const persona = String(config?.persona?.name ?? "Alice").trim() || "Alice";
     const systemPrompt = [
       `你是「${persona}」的表情包收藏评审。`,
@@ -861,7 +967,11 @@ export class StickerLibrary {
       "summary 不超过 80 字，tags 为 2-6 个中文关键词。",
     ].join("\n");
 
-    const reply = await this.chat({
+    const chat = scope ? scope.chat : this.chat;
+    if (scope && typeof chat !== "function") {
+      throw new TypeError("stage3 scope.chat 不可用");
+    }
+    const reply = await chat({
       config: { ...config.ai, temperature: 0.2 },
       messages: [
         { role: "system", content: systemPrompt },

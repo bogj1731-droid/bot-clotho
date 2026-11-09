@@ -201,6 +201,18 @@ function replyLimitReached(repliesThisCycle, maxPerCycle, replyTimes, maxPerHour
   );
 }
 
+function isWorkBlockError(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  const name = typeof error?.name === "string" ? error.name : "";
+  return (
+    code.startsWith("STAGE3_") ||
+    code.startsWith("BUDGET_") ||
+    code.startsWith("DEBUG_") ||
+    name === "BudgetError" ||
+    name === "BudgetGuardError"
+  );
+}
+
 function sanitizeReply(value, maxChars = DEFAULT_MAX_REPLY_CHARS) {
   let text = String(value ?? "")
     .replace(/^\s*\[(?:回复|reply)\]\s*/iu, "")
@@ -259,6 +271,7 @@ export class QzoneCommentsManager {
     timers = globalThis,
     isReady = null,
     canInteractUser = null,
+    stage3 = null,
   } = {}) {
     if (!root) throw new TypeError("QzoneCommentsManager 需要 root");
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
@@ -266,10 +279,19 @@ export class QzoneCommentsManager {
     if (canInteractUser !== null && typeof canInteractUser !== "function") {
       throw new TypeError("canInteractUser 必须是函数或 null");
     }
+    if (
+      stage3 !== null &&
+      (typeof stage3 !== "object" ||
+        typeof stage3.captureWork !== "function" ||
+        typeof stage3.runWork !== "function")
+    ) {
+      throw new TypeError("stage3 必须提供 captureWork/runWork");
+    }
     this.root = root;
     this.getConfig = getConfig;
     this.onebot = onebot;
     this.canInteractUser = canInteractUser;
+    this.stage3 = stage3;
     this.logger = logger;
     this.chat = chat;
     this.now = now;
@@ -452,26 +474,56 @@ export class QzoneCommentsManager {
         return { ok: false, reason: "dry_run", owner: post.owner, tid: post.tid };
       }
 
-      const text = await this.#generateExternalComment({ mood, event, config });
-      if (!text) return { ok: false, reason: "empty_comment" };
-      await sleep(this.#delay(settings));
-      const latestConfig = await this.getConfig();
-      if (
-        !(await this.#sendStillAllowed({
-          uin: event?.userId,
-          config: latestConfig,
-          local: event?.channel === "local",
-        }))
-      ) {
+      const run = await this.#executeCommentWork({
+        event,
+        dedupeKey: `qzone_comment:${key}:mention:${String(
+          event?.userId ?? event?.channel ?? "local",
+        )}`,
+        fn: async (scope) => {
+          const activeConfig = scope?.config ?? config;
+          const text = await this.#generateExternalComment({
+            mood,
+            event,
+            config: activeConfig,
+            chat: scope?.chat ?? null,
+          });
+          if (!text) return { status: "empty_comment" };
+          await sleep(this.#delay(settings));
+          const latestConfig = await this.getConfig();
+          if (
+            !(await this.#sendStillAllowed({
+              uin: event?.userId,
+              config: latestConfig,
+              local: event?.channel === "local",
+            }))
+          ) {
+            return { status: "permission_changed" };
+          }
+          // 实际发送前最后过统一副作用/发送门；旧 @ 来源、名单与空间开关先查。
+          if (scope) {
+            await scope.beforeSideEffect();
+            await scope.beforeSend();
+          }
+          attempted = true;
+          attemptedText = text;
+          const sent = await this.web.addComment({
+            owner: post.owner,
+            tid: post.tid,
+            content: text,
+          });
+          return { status: sent.ok ? "replied" : "unknown", text, result: sent };
+        },
+      });
+      if (run.blocked) return { ok: false, reason: run.code };
+      if (run.value.status === "empty_comment") {
+        return { ok: false, reason: "empty_comment" };
+      }
+      if (run.value.status === "permission_changed") {
         return { ok: false, reason: "permission_changed" };
       }
-      attempted = true;
-      attemptedText = text;
-      const result = await this.web.addComment({
-        owner: post.owner,
-        tid: post.tid,
-        content: text,
-      });
+      if (run.value.status === "expired") return { ok: false, reason: "expired" };
+      const text = run.value.text;
+      const result = run.value.result;
       const check = this.state.seenComments;
       check[`${key}_external`] = {
         at: isoTime(this.now()),
@@ -688,13 +740,27 @@ export class QzoneCommentsManager {
             pollStats.dryRun += 1;
             continue;
           }
-          const decision = await this.#decideReply({
+          const outcome = await this.#attemptReplyWork({
             kind: "own",
             post: mood,
             comment,
             config,
+            settings,
+            dedupeKey: `qzone_comment:${key}:${comment.id}`,
+            reply: (content) => ({
+              owner: self,
+              tid: mood.tid,
+              commentId: comment.replyToId ?? comment.id,
+              commentUin: comment.uin,
+              nick: comment.name,
+              content,
+              direct: comment.direct === true,
+              threadId: comment.threadId,
+              fallbackToThread: settings.nestedReplyFallback === true,
+            }),
           });
-          if (!decision.reply) {
+          if (outcome.status === "blocked" || outcome.status === "expired") continue;
+          if (outcome.status === "skipped") {
             this.state.seenComments[seenKey] = {
               at: isoTime(this.now()),
               status: "skipped",
@@ -702,13 +768,7 @@ export class QzoneCommentsManager {
             pollStats.skipped += 1;
             continue;
           }
-          await sleep(this.#delay(settings));
-          if (
-            !(await this.#sendStillAllowed({
-              uin: comment.uin,
-              config: await this.getConfig(),
-            }))
-          ) {
+          if (outcome.status === "filtered") {
             this.state.seenComments[seenKey] = {
               at: isoTime(this.now()),
               status: "filtered",
@@ -716,43 +776,30 @@ export class QzoneCommentsManager {
             pollStats.filtered += 1;
             continue;
           }
-          let result;
-          try {
-            result = await this.web.replyComment({
-              owner: self,
-              tid: mood.tid,
-              commentId: comment.replyToId ?? comment.id,
-              commentUin: comment.uin,
-              nick: comment.name,
-              content: decision.text,
-              direct: comment.direct === true,
-              threadId: comment.threadId,
-              fallbackToThread: settings.nestedReplyFallback === true,
-            });
-          } catch (error) {
+          if (outcome.status === "unknown") {
             this.state.seenComments[seenKey] = {
               at: isoTime(this.now()),
               status: "unknown",
             };
             this.state.stats.failed += 1;
-            this.state.lastError = safeError(error);
-            if (error instanceof QzoneWebError && error.auth) throw error;
+            if (outcome.error) {
+              this.state.lastError = safeError(outcome.error);
+              if (outcome.error instanceof QzoneWebError && outcome.error.auth) {
+                throw outcome.error;
+              }
+            }
             continue;
           }
           this.state.seenComments[seenKey] = {
             at: isoTime(this.now()),
-            status: result.ok ? "replied" : "unknown",
+            status: "replied",
           };
-          if (result.ok) {
-            repliesThisCycle += 1;
-            replyTimes.push(this.now());
-            this.state.stats.replies += 1;
-            this.state.lastReplyAt = isoTime(this.now());
-            pollStats.replied += 1;
-            this.#touchActivity(settings);
-          } else {
-            this.state.stats.failed += 1;
-          }
+          repliesThisCycle += 1;
+          replyTimes.push(this.now());
+          this.state.stats.replies += 1;
+          this.state.lastReplyAt = isoTime(this.now());
+          pollStats.replied += 1;
+          this.#touchActivity(settings);
         }
       }
 
@@ -878,13 +925,32 @@ export class QzoneCommentsManager {
             pollStats.dryRun += 1;
             continue;
           }
-          const decision = await this.#decideReply({
+          const outcome = await this.#attemptReplyWork({
             kind: "external",
             post: mood,
             comment,
             config,
+            settings,
+            dedupeKey: `qzone_comment:${key}:${comment.id}`,
+            expired: () => {
+              if (this.state.externalPosts[key] !== tracked) return true;
+              const until = Date.parse(tracked?.trackUntil ?? "");
+              return Number.isFinite(until) && until <= this.now();
+            },
+            reply: (content) => ({
+              owner: tracked.owner,
+              tid: tracked.tid,
+              commentId: comment.replyToId ?? comment.id,
+              commentUin: comment.uin,
+              nick: comment.name,
+              content,
+              direct: comment.direct === true,
+              threadId: comment.threadId,
+              fallbackToThread: settings.nestedReplyFallback === true,
+            }),
           });
-          if (!decision.reply) {
+          if (outcome.status === "blocked" || outcome.status === "expired") continue;
+          if (outcome.status === "skipped") {
             this.state.seenComments[seenKey] = {
               at: isoTime(now),
               status: "skipped",
@@ -892,13 +958,7 @@ export class QzoneCommentsManager {
             pollStats.skipped += 1;
             continue;
           }
-          await sleep(this.#delay(settings));
-          if (
-            !(await this.#sendStillAllowed({
-              uin: comment.uin,
-              config: await this.getConfig(),
-            }))
-          ) {
+          if (outcome.status === "filtered") {
             this.state.seenComments[seenKey] = {
               at: isoTime(now),
               status: "filtered",
@@ -906,43 +966,30 @@ export class QzoneCommentsManager {
             pollStats.filtered += 1;
             continue;
           }
-          let result;
-          try {
-            result = await this.web.replyComment({
-              owner: tracked.owner,
-              tid: tracked.tid,
-              commentId: comment.replyToId ?? comment.id,
-              commentUin: comment.uin,
-              nick: comment.name,
-              content: decision.text,
-              direct: comment.direct === true,
-              threadId: comment.threadId,
-              fallbackToThread: settings.nestedReplyFallback === true,
-            });
-          } catch (error) {
+          if (outcome.status === "unknown") {
             this.state.seenComments[seenKey] = {
               at: isoTime(now),
               status: "unknown",
             };
             this.state.stats.failed += 1;
-            this.state.lastError = safeError(error);
-            if (error instanceof QzoneWebError && error.auth) throw error;
+            if (outcome.error) {
+              this.state.lastError = safeError(outcome.error);
+              if (outcome.error instanceof QzoneWebError && outcome.error.auth) {
+                throw outcome.error;
+              }
+            }
             continue;
           }
           this.state.seenComments[seenKey] = {
             at: isoTime(now),
-            status: result.ok ? "replied" : "unknown",
+            status: "replied",
           };
-          if (result.ok) {
-            repliesThisCycle += 1;
-            replyTimes.push(now);
-            this.state.stats.replies += 1;
-            this.state.lastReplyAt = isoTime(now);
-            pollStats.replied += 1;
-            this.#touchActivity(settings);
-          } else {
-            this.state.stats.failed += 1;
-          }
+          repliesThisCycle += 1;
+          replyTimes.push(now);
+          this.state.stats.replies += 1;
+          this.state.lastReplyAt = isoTime(now);
+          pollStats.replied += 1;
+          this.#touchActivity(settings);
         }
         tracked.failures = 0;
         tracked.lastCheckedAt = isoTime(now);
@@ -956,7 +1003,107 @@ export class QzoneCommentsManager {
     }
   }
 
-  async #decideReply({ kind, post, comment, config }) {
+  async #runCommentWork({ event = null, dedupeKey, fn }) {
+    if (!this.stage3) return fn(null);
+    const route =
+      isPlainObject(event?.fact) && isPlainObject(event.fact.route)
+        ? event.fact.route
+        : undefined;
+    const sourceEventIds = [];
+    if (Array.isArray(event?.sourceEventIds)) {
+      for (const id of event.sourceEventIds) {
+        if (typeof id === "string" && id) sourceEventIds.push(id);
+      }
+    } else if (typeof event?.ledgerEventId === "string" && event.ledgerEventId) {
+      sourceEventIds.push(event.ledgerEventId);
+    }
+    const options = {
+      type: "qzone_comment",
+      event: event ?? undefined,
+      route,
+      sourceEventIds: sourceEventIds.length ? sourceEventIds : undefined,
+      dedupeKey,
+      joinExisting: false,
+    };
+    const origin = this.stage3.captureWork(options);
+    return this.stage3.runWork({ ...options, origin }, fn);
+  }
+
+  async #executeCommentWork({ event = null, dedupeKey, fn }) {
+    try {
+      return {
+        blocked: false,
+        value: await this.#runCommentWork({ event, dedupeKey, fn }),
+      };
+    } catch (error) {
+      if (isWorkBlockError(error)) {
+        this.logger?.debug?.(
+          `[qzone-comments] 工作未执行：${String(error?.code ?? error?.message ?? error).slice(0, 160)}`,
+        );
+        return {
+          blocked: true,
+          code: typeof error?.code === "string" ? error.code : "STAGE3_BLOCKED",
+        };
+      }
+      throw error;
+    }
+  }
+
+  async #attemptReplyWork({
+    event = null,
+    dedupeKey,
+    kind,
+    post,
+    comment,
+    config,
+    settings,
+    local = false,
+    reply,
+    expired = null,
+  }) {
+    const run = await this.#executeCommentWork({
+      event,
+      dedupeKey,
+      fn: async (scope) => {
+        const activeConfig = scope?.config ?? config;
+        const decision = await this.#decideReply({
+          kind,
+          post,
+          comment,
+          config: activeConfig,
+          chat: scope?.chat ?? null,
+        });
+        if (!decision.reply) return { status: "skipped" };
+        await sleep(this.#delay(settings));
+        if (expired && expired()) return { status: "expired" };
+        const latestConfig = await this.getConfig();
+        if (
+          !(await this.#sendStillAllowed({
+            uin: comment.uin,
+            config: latestConfig,
+            local,
+          }))
+        ) {
+          return { status: "filtered" };
+        }
+        // 实际发送前最后过统一副作用/发送门；旧名单、开关与频率门已在上面先查。
+        if (scope) {
+          await scope.beforeSideEffect();
+          await scope.beforeSend();
+        }
+        try {
+          const result = await this.web.replyComment(reply(decision.text));
+          return { status: result.ok ? "replied" : "unknown", result };
+        } catch (error) {
+          return { status: "unknown", error };
+        }
+      },
+    });
+    if (run.blocked) return { status: "blocked", code: run.code };
+    return run.value;
+  }
+
+  async #decideReply({ kind, post, comment, config, chat = null }) {
     const settings = config?.qzoneComments ?? {};
     const postText = String(post?.content ?? "").trim().slice(0, 300);
     const commentText = String(comment?.content ?? "").trim().slice(0, 300);
@@ -980,7 +1127,9 @@ export class QzoneCommentsManager {
         ].join("\n");
     let content = "";
     try {
-      const response = await this.chat({
+      const call = chat ?? this.chat;
+      if (typeof call !== "function") throw new TypeError("stage3 scope.chat 不可用");
+      const response = await call({
         config: { ...config.ai, temperature: 0.7 },
         messages: [{ role: "user", content: prompt }],
         timeoutMs: 20_000,
@@ -989,6 +1138,7 @@ export class QzoneCommentsManager {
       });
       content = String(response?.content ?? "").trim();
     } catch (error) {
+      if (isWorkBlockError(error)) throw error;
       this.state.lastError = safeError(error);
       return { reply: false, text: "" };
     }
@@ -1003,7 +1153,7 @@ export class QzoneCommentsManager {
     return { reply: true, text };
   }
 
-  async #generateExternalComment({ mood, event, config }) {
+  async #generateExternalComment({ mood, event, config, chat = null }) {
     const custom = String(config?.qzoneComments?.replyPrompt ?? "").trim();
     const postText = String(mood?.content ?? "").trim().slice(0, 500);
     const instruction = String(event?.text ?? "").trim().slice(0, 300);
@@ -1021,7 +1171,9 @@ export class QzoneCommentsManager {
           .filter(Boolean)
           .join("\n");
     try {
-      const response = await this.chat({
+      const call = chat ?? this.chat;
+      if (typeof call !== "function") throw new TypeError("stage3 scope.chat 不可用");
+      const response = await call({
         config: { ...config.ai, temperature: 0.7 },
         messages: [{ role: "user", content: prompt }],
         timeoutMs: 20_000,
@@ -1035,6 +1187,7 @@ export class QzoneCommentsManager {
         this.#int(config?.qzoneComments?.maxReplyChars, DEFAULT_MAX_REPLY_CHARS, 10, 200),
       );
     } catch (error) {
+      if (isWorkBlockError(error)) throw error;
       this.state.lastError = safeError(error);
       return "";
     }

@@ -63,6 +63,18 @@ export const MEMORY_JUDGE_SYSTEM_PROMPT = `你是一个严格的长期记忆筛�
   "reason": "简短说明"
 }`;
 
+const STAGE3_SKIP_CODES = new Set([
+  "STAGE3_BLOCKED",
+  "STAGE3_SLEEP",
+  "STAGE3_STALE",
+  "STAGE3_CANCELLED",
+  "STAGE3_NO_ROUTE",
+]);
+
+function isStage3Skip(error) {
+  return Boolean(error && STAGE3_SKIP_CODES.has(error.code));
+}
+
 function isPlainObject(value) {
   return (
     value !== null &&
@@ -208,16 +220,68 @@ export function buildJudgeMessages({
 }
 
 export class MemoryManager {
-  constructor({ getConfig, store, chat = defaultChat, logger = console, fetchImpl } = {}) {
+  constructor({
+    getConfig,
+    store,
+    chat = defaultChat,
+    logger = console,
+    fetchImpl,
+    stage3 = null,
+  } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
     if (!store) throw new TypeError("store 不能为空");
+    if (
+      stage3 !== null &&
+      stage3 !== undefined &&
+      (typeof stage3.captureWork !== "function" ||
+        typeof stage3.runWork !== "function" ||
+        typeof stage3.canLearn !== "function")
+    ) {
+      throw new TypeError("stage3 必须提供 captureWork/runWork/canLearn");
+    }
     this.getConfig = getConfig;
     this.store = store;
     this.chat = chat;
     this.logger = logger;
     this.fetchImpl = fetchImpl;
+    this.stage3 = stage3 ?? null;
     this._queues = new Map();
     this._pending = new Set();
+  }
+
+  _stage3Options(origin, fields = {}) {
+    const options = {
+      type: "memory",
+      joinExisting: false,
+      origin,
+    };
+    if (fields.event) options.event = fields.event;
+    if (fields.route) options.route = fields.route;
+    if (fields.access) options.access = fields.access;
+    if (Array.isArray(fields.sourceEventIds) && fields.sourceEventIds.length) {
+      options.sourceEventIds = fields.sourceEventIds;
+    }
+    if (fields.sourceSnapshot) options.sourceSnapshot = fields.sourceSnapshot;
+    return options;
+  }
+
+  async _canLearnInStage3(origin) {
+    if (!this.stage3 || !origin) return true;
+    try {
+      return (await this.stage3.canLearn(origin)) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _commitGate(scope) {
+    if (!scope || typeof scope.beforeCommit !== "function") return true;
+    try {
+      await scope.beforeCommit();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   _enqueue(key, operation) {
@@ -248,6 +312,23 @@ export class MemoryManager {
     commitCheck = null,
     attachEvidence = null,
   }) {
+    let origin = null;
+    if (this.stage3) {
+      try {
+        // 调度点立即捕获来源/调试归属；延迟启动时不再读取当时状态。
+        origin = this.stage3.captureWork({
+          type: "memory",
+          event,
+          ...(event?.fact?.route ? { route: event.fact.route } : {}),
+          ...(access ? { access } : {}),
+          ...(sourceEventIds.length ? { sourceEventIds } : {}),
+          ...(evidenceSnapshot ? { sourceSnapshot: evidenceSnapshot } : {}),
+        });
+      } catch (error) {
+        this._warn("记忆工作来源捕获失败，跳过", event, error);
+        return Promise.resolve(null);
+      }
+    }
     const operation = this._enqueue(memoryKey, () =>
       this._processTurn({
         event,
@@ -262,6 +343,7 @@ export class MemoryManager {
         evidenceSnapshot,
         commitCheck,
         attachEvidence,
+        origin,
       }),
     ).catch((error) => {
       try {
@@ -292,6 +374,7 @@ export class MemoryManager {
     evidenceSnapshot = null,
     commitCheck = null,
     attachEvidence = null,
+    origin = null,
   }) {
     const memory = { ...memoryDefaults, ...(config.memory ?? {}) };
     if (!memory.enabled || !memory.autoExtract) return null;
@@ -309,6 +392,70 @@ export class MemoryManager {
     const explicit = explicitMemoryDirective(text);
     if (explicit.kind === "forget") return null;
 
+    // 调试/来源失效的 origin 在最贵的判断甚至显式记忆写入前就被跳过。
+    if (this.stage3 && origin && !(await this._canLearnInStage3(origin))) {
+      return null;
+    }
+    const learn = (scope) =>
+      this._learnTurn({
+        event,
+        memoryKey,
+        history,
+        config,
+        memory,
+        access,
+        readGate,
+        audience,
+        sourceEventIds,
+        evidenceKeys,
+        evidenceSnapshot,
+        commitCheck,
+        attachEvidence,
+        text,
+        explicit,
+        origin,
+        scope,
+      });
+    if (!this.stage3 || !origin) return learn(null);
+    try {
+      return await this.stage3.runWork(
+        this._stage3Options(origin, {
+          event,
+          route: event?.fact?.route ?? null,
+          access,
+          sourceEventIds,
+          sourceSnapshot: evidenceSnapshot,
+        }),
+        learn,
+      );
+    } catch (error) {
+      if (isStage3Skip(error)) {
+        this._warn("记忆工作被来源/调试门跳过", event, error);
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async _learnTurn({
+    event,
+    memoryKey,
+    history,
+    config,
+    memory,
+    access = null,
+    readGate = null,
+    audience = { kind: "none" },
+    sourceEventIds = [],
+    evidenceKeys = [],
+    evidenceSnapshot = null,
+    commitCheck = null,
+    attachEvidence = null,
+    text,
+    explicit,
+    origin = null,
+    scope = null,
+  }) {
     let decision;
     if (explicit.kind === "remember") {
       if (!explicit.content) return null;
@@ -336,18 +483,31 @@ export class MemoryManager {
         groupId: event.groupId,
         userId: event.userId,
       });
-      const reply = await this.chat({
-        config: {
-          ...config.ai,
-          model: memory.judgeModel?.trim() || config.ai.model,
-          temperature: 0.1,
-        },
-        messages,
-        timeoutMs: memory.judgeTimeoutMs,
-        maxTokens: 300,
-        thinking: "disabled",
-        fetchImpl: this.fetchImpl,
-      });
+      const reply = scope
+        ? await scope.chat({
+            config: {
+              ...config.ai,
+              model: memory.judgeModel?.trim() || config.ai.model,
+              temperature: 0.1,
+            },
+            messages,
+            timeoutMs: memory.judgeTimeoutMs,
+            maxTokens: 300,
+            thinking: "disabled",
+            fetchImpl: this.fetchImpl,
+          })
+        : await this.chat({
+            config: {
+              ...config.ai,
+              model: memory.judgeModel?.trim() || config.ai.model,
+              temperature: 0.1,
+            },
+            messages,
+            timeoutMs: memory.judgeTimeoutMs,
+            maxTokens: 300,
+            thinking: "disabled",
+            fetchImpl: this.fetchImpl,
+          });
       decision = parseMemoryDecision(reply.content);
     }
 
@@ -362,6 +522,12 @@ export class MemoryManager {
         return null;
       }
     }
+    // 先用调度时捕获的 origin 复核来源/调试归属，再走工作作用域提交门；
+    // 两次都通过才允许写正常长期记忆。
+    if (this.stage3 && origin && !(await this._canLearnInStage3(origin))) {
+      return null;
+    }
+    if (!(await this._commitGate(scope))) return null;
 
     const remoteAccess = Boolean(access && access.route?.platform !== "local");
     const requiresEvidence = Boolean(attachEvidence && remoteAccess);

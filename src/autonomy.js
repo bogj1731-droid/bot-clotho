@@ -6,6 +6,7 @@ import {
   buildEnvironmentContext,
   fetchNanjingWeather,
 } from "./weather.js";
+import { routeKey } from "./core/keys.js";
 
 const MINUTE_MS = 60_000;
 const MIN_INTERVAL_MINUTES = 60;
@@ -105,6 +106,8 @@ export class Autonomy {
     now = () => new Date(),
     setIntervalImpl = globalThis.setInterval,
     clearIntervalImpl = globalThis.clearInterval,
+    stage3 = null,
+    route = null,
   } = {}) {
     if (typeof root !== "string" || !path.isAbsolute(root)) {
       throw new TypeError("Autonomy root must be an absolute path");
@@ -115,6 +118,19 @@ export class Autonomy {
     }
     if (typeof chat !== "function") throw new TypeError("chat is required");
     if (typeof weather !== "function") throw new TypeError("weather is required");
+    if (
+      stage3 !== null &&
+      (typeof stage3?.runWork !== "function" ||
+        typeof stage3?.currentWork !== "function" ||
+        typeof stage3?.canLearn !== "function")
+    ) {
+      throw new TypeError("stage3 must provide runWork/currentWork/canLearn");
+    }
+    if (route !== null && (typeof route !== "object" || Array.isArray(route))) {
+      throw new TypeError("route must be a route object or null");
+    }
+    this.stage3 = stage3;
+    this.route = route;
     this.root = root;
     this.getConfig = getConfig;
     this.qzone = qzone;
@@ -297,7 +313,15 @@ export class Autonomy {
       return { skipped: true, reason: "not_due" };
     }
     const isCatchUp = this.catchUp === true;
-    if (
+    const rhythm = await this.#rhythmState(autonomy, current);
+    if (rhythm.available) {
+      if (rhythm.sleeping) {
+        this.state.quietDeferred = true;
+        this.state.lastStatus = "rhythm_sleep";
+        await this.#writeState();
+        return { skipped: true, reason: "rhythm_sleep" };
+      }
+    } else if (
       !isCatchUp &&
       isQuietHour(hourInTimezone(current, autonomy.timezone), autonomy.quietHours)
     ) {
@@ -309,6 +333,7 @@ export class Autonomy {
     const readiness = readinessReason(config, autonomy);
     if (readiness) return { skipped: true, reason: readiness };
 
+    const previousNextAt = this.state.nextAt;
     this.catchUp = false;
     this.state.quietDeferred = false;
     this.state.nextAt = this.#nextDate(current, autonomy.intervalMinutes).toISOString();
@@ -318,9 +343,70 @@ export class Autonomy {
     this.state.lastError = null;
     await this.#writeState();
 
+    if (this.stage3) {
+      if (!this.route) {
+        return this.#recordStage3Skip(
+          "STAGE3_NO_ROUTE",
+          "缺少可信 route，定时空间未生成",
+        );
+      }
+      const execute = async (scope) => {
+        const effectiveConfig = scope?.config ?? config;
+        const effectiveAutonomy = scope?.config
+          ? autonomyConfig(scope.config)
+          : autonomy;
+        const runNow = this.#now();
+        const latestRhythm = await this.#rhythmState(effectiveAutonomy, runNow);
+        if (latestRhythm.available && latestRhythm.sleeping) {
+          return this.#finishCancelled(
+            "rhythm_sleep",
+            "选中后已进入睡眠时段，未生成",
+          );
+        }
+        const activity = await this.#activityState(this.route);
+        if (activity.error) {
+          return this.#finishCancelled("activity_unavailable", activity.error);
+        }
+        if (activity.mode === "takeover") {
+          return this.#finishCancelled("takeover", "会话处于接管状态");
+        }
+        return this.#generateAndPublish(
+          effectiveConfig,
+          effectiveAutonomy,
+          runNow,
+          isCatchUp,
+          scope,
+        );
+      };
+      try {
+        return await this.stage3.runWork(
+          {
+            type: "autonomy",
+            route: this.route,
+            sourceEventIds: [],
+            dedupeKey: `autonomy:${routeKey(this.route)}:${previousNextAt ?? "due"}`,
+            joinExisting: false,
+          },
+          execute,
+        );
+      } catch (error) {
+        return this.#recordStage3Skip(
+          error?.code ?? "STAGE3_BLOCKED",
+          error?.message ?? String(error),
+        );
+      }
+    }
+
+    return this.#generateAndPublish(config, autonomy, current, isCatchUp, null);
+  }
+
+  async #generateAndPublish(config, autonomy, current, isCatchUp, scope) {
     let weather = null;
     try {
-      weather = await this.weather({ fetchImpl: this.fetchImpl, now: () => current });
+      weather = await this.weather({
+        fetchImpl: this.fetchImpl,
+        now: () => current,
+      });
     } catch (error) {
       try {
         this.logger?.debug?.("Autonomy weather failed", safeError(error));
@@ -336,7 +422,8 @@ export class Autonomy {
 
     let generated;
     try {
-      generated = await this.chat({
+      const chat = scope ? (options) => scope.chat(options) : this.chat;
+      generated = await chat({
         config: config.ai,
         messages: [
           {
@@ -364,35 +451,65 @@ export class Autonomy {
 
     const text = typeof generated?.content === "string" ? generated.content.trim() : "";
     if (!text || text.length > 5000) {
-      return this.#recordFailure("invalid_generated_text", "生成内容为空或超过 5000 字");
+      return this.#recordFailure(
+        "invalid_generated_text",
+        "生成内容为空或超过 5000 字",
+      );
     }
     const latestConfig = await this.getConfig();
     const latestAutonomy = autonomyConfig(latestConfig);
     this.lastEnabled = latestAutonomy.enabled;
     const latestReadiness = readinessReason(latestConfig, latestAutonomy);
     const latestNow = this.#now();
-    const latestQuiet =
-      !isCatchUp &&
-      isQuietHour(
-        hourInTimezone(latestNow, latestAutonomy.timezone),
-        latestAutonomy.quietHours,
-      );
-    const latestBlocked = this.stopped || latestReadiness || latestQuiet;
+    const latestRhythm = await this.#rhythmState(latestAutonomy, latestNow);
+    const latestQuiet = latestRhythm.available
+      ? latestRhythm.sleeping
+      : !isCatchUp &&
+        isQuietHour(
+          hourInTimezone(latestNow, latestAutonomy.timezone),
+          latestAutonomy.quietHours,
+        );
+    const latestActivity = this.stage3
+      ? await this.#activityState(this.route)
+      : { available: false };
+    const latestBlocked =
+      this.stopped ||
+      latestReadiness ||
+      latestQuiet ||
+      latestActivity.error ||
+      latestActivity.mode === "takeover";
     if (latestBlocked) {
       const reason = this.stopped
         ? "stopped_before_publish"
-        : latestReadiness || "quiet_hours";
-      this.state.lastRunAt = latestNow.toISOString();
-      this.state.lastStatus = "cancelled";
-      this.state.lastError = `生成完成时已不再满足发布条件：${reason}`;
-      this.state.lastResult = { status: "cancelled", reason };
-      await this.#writeState();
-      return { skipped: true, reason };
+        : latestReadiness ||
+          (latestActivity.error
+            ? "activity_unavailable"
+            : latestActivity.mode === "takeover"
+              ? "takeover"
+              : "quiet_hours");
+      return this.#finishCancelled(
+        reason,
+        `生成完成时已不再满足发布条件：${reason}`,
+      );
+    }
+
+    if (scope && typeof scope.beforeSend === "function") {
+      try {
+        await scope.beforeSend();
+      } catch (error) {
+        return this.#finishCancelled(
+          this.#stage3Reason(error),
+          `发送前门拒绝：${String(error?.message ?? error).slice(0, 300)}`,
+        );
+      }
     }
 
     let result;
     try {
-      result = await this.qzone.publish(text, { images: [] });
+      result = await this.qzone.publish(text, {
+        images: [],
+        route: this.route ?? undefined,
+      });
     } catch (error) {
       return this.#recordFailure("publish_failed", error);
     }
@@ -409,6 +526,88 @@ export class Autonomy {
     };
     await this.#writeState();
     return { attempted: true, text, result };
+  }
+
+  async #rhythmState(autonomy, now) {
+    const rhythm = this.stage3?.rhythm;
+    if (!rhythm || typeof rhythm.current !== "function") {
+      return { available: false, sleeping: false };
+    }
+    try {
+      const result = await rhythm.current({
+        personaId: "alice",
+        timeZone: autonomy.timezone,
+      });
+      if (!result?.ok) return { available: false, sleeping: false };
+      const state = result.value?.state;
+      return {
+        available: true,
+        sleeping: state === "sleep" || state === "preparing_sleep",
+        state: state ?? null,
+        nextChangeAt: result.value?.nextChangeAt ?? null,
+      };
+    } catch (error) {
+      try {
+        this.logger?.warn?.(
+          "Autonomy rhythm unavailable, falling back to quiet hours",
+          safeError(error),
+        );
+      } catch {
+        // A rhythm failure must not crash the scheduler.
+      }
+      return { available: false, sleeping: false };
+    }
+  }
+
+  async #activityState(route) {
+    const activity = this.stage3?.activity;
+    if (!activity || !route || typeof activity.get !== "function") {
+      return { available: false };
+    }
+    try {
+      const result = await activity.get(routeKey(route));
+      if (!result?.ok) {
+        return {
+          available: true,
+          error:
+            typeof result?.code === "string"
+              ? result.code
+              : "activity_unavailable",
+        };
+      }
+      return {
+        available: true,
+        mode: result.value?.mode ?? null,
+        care: result.value?.care ?? null,
+      };
+    } catch (error) {
+      return { available: true, error: safeError(error) };
+    }
+  }
+
+  #stage3Reason(error) {
+    const code = typeof error?.code === "string" ? error.code.trim().toLowerCase() : "";
+    if (!code) return "stage3_blocked";
+    return code.startsWith("stage3_") ? code : `stage3_${code}`;
+  }
+
+  async #finishCancelled(reason, message) {
+    this.state.lastRunAt = this.#now().toISOString();
+    this.state.lastStatus = "cancelled";
+    this.state.lastError = String(message ?? reason).slice(0, 500);
+    this.state.lastResult = { status: "cancelled", reason };
+    await this.#writeState();
+    return { skipped: true, reason };
+  }
+
+  async #recordStage3Skip(code, message) {
+    const reason = typeof code === "string" && code ? code : "STAGE3_BLOCKED";
+    this.state.lastRunAt = this.#now().toISOString();
+    this.state.lastStatus = "blocked";
+    this.state.lastError = `STAGE3 ${reason}: ${String(message ?? reason).slice(0, 400)}`;
+    this.state.lastResult = { status: "blocked", reason };
+    await this.#writeState();
+    return { skipped: true, reason, blocked: true };
   }
 
   async #recordFailure(code, error) {

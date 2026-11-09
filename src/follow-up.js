@@ -4,11 +4,11 @@ import { conversationStateKey } from "./conversation-state.js";
 import { extractJson } from "./memory.js";
 import { STYLE_CONTRACT } from "./style.js";
 import { routeFromConversationKey } from "./core/conversation.js";
+import { routeKey } from "./core/keys.js";
 
 const TICK_MS = 60_000;
 const QUIET_JITTER_MINUTES = 15;
 const MAX_FOLLOW_UP_ATTEMPTS = 3;
-const MAX_TIME_RESOLUTION_ATTEMPTS = 3;
 
 export const FOLLOW_UP_TIME_SYSTEM_PROMPT = `你是 Alice 的回访时间选择器。根据 user 消息里的最近对话、话题依据、当前时间和允许范围，判断 Alice 之后是否适合主动联系，以及何时联系。
 
@@ -439,6 +439,7 @@ export class FollowUpScheduler {
     fetchImpl,
     random = Math.random,
     onTick = null,
+    stage3 = null,
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
     if (!state) throw new TypeError("state 不能为空");
@@ -460,6 +461,15 @@ export class FollowUpScheduler {
     if (onTick !== null && typeof onTick !== "function") {
       throw new TypeError("onTick 必须是函数或 null");
     }
+    if (
+      stage3 !== null &&
+      (typeof stage3?.runWork !== "function" ||
+        typeof stage3?.currentWork !== "function" ||
+        typeof stage3?.canLearn !== "function")
+    ) {
+      throw new TypeError("stage3 必须提供 runWork/currentWork/canLearn");
+    }
+    this.stage3 = stage3;
     this.getConfig = getConfig;
     this.state = state;
     this.store = store;
@@ -556,62 +566,87 @@ export class FollowUpScheduler {
     return task;
   }
 
-  async _resolveTimeLoop({ key, history, text, config, idleCount = 0 }) {
+  async _resolveTimeLoop({
+    key,
+    history,
+    text,
+    config,
+    idleCount = 0,
+    sourceEventIds = [],
+    sourceSnapshot,
+    access,
+  }) {
     const currentConfig = config ?? (await this.getConfig());
     const settings = settingsFor(currentConfig);
     if (!settings.enabled) return { key, status: "disabled" };
+    let entry = await this.state.getEntryByKey(key);
+    if (!entry) return { key, status: "cancelled", reason: "missing" };
+    const expectedTerminatedAt = entry.terminatedAt;
+    if (entry.followUpStatus === "needs_time") {
+      const claimed = await this.state.claimTimeResolution(
+        key,
+        this._now().toISOString(),
+      );
+      if (!claimed) {
+        entry = await this.state.getEntryByKey(key);
+        if (!entry || entry.followUpStatus !== "resolving") {
+          return { key, status: "cancelled", reason: "busy" };
+        }
+      }
+    } else if (entry.followUpStatus !== "resolving") {
+      return { key, status: "cancelled", reason: entry.followUpStatus };
+    }
+
     let currentHistory = history;
-    let currentVisibleState;
-    let feedback = null;
-    let attempts = 0;
-
-    while (true) {
-      attempts += 1;
-      let entry = await this.state.getEntryByKey(key);
-      if (!entry) return { key, status: "cancelled", reason: "missing" };
-      const expectedTerminatedAt = entry.terminatedAt;
-      if (entry.followUpStatus === "needs_time") {
-        const claimed = await this.state.claimTimeResolution(
+    if (!currentHistory) {
+      try {
+        currentHistory = await this.store.history(entry.conversationKey);
+      } catch (error) {
+        await this.state.markFollowUpSkipped(
           key,
-          this._now().toISOString(),
+          `history_failed: ${error?.message ?? error}`,
+          expectedTerminatedAt,
         );
-        if (!claimed) {
-          entry = await this.state.getEntryByKey(key);
-          if (!entry || entry.followUpStatus !== "resolving") {
-            return { key, status: "cancelled", reason: "busy" };
-          }
-        }
-      } else if (entry.followUpStatus !== "resolving") {
-        return { key, status: "cancelled", reason: entry.followUpStatus };
+        return { key, status: "skipped", reason: "history_failed" };
       }
+    }
+    const currentVisibleState = await this._visibleContext(
+      entry,
+      currentConfig,
+      this._now(),
+    );
+    const route = entry.route ?? routeFromConversationKey(entry.conversationKey);
+    const ids = this._mergeSourceIds(
+      sourceEventIds,
+      this._sourceIdsFromHistory(currentHistory),
+      await this._sourceIdsFromStore(entry),
+    );
 
-      if (!currentHistory) {
-        try {
-          currentHistory = await this.store.history(entry.conversationKey);
-        } catch (error) {
-          await this.state.markFollowUpSkipped(
-            key,
-            `history_failed: ${error?.message ?? error}`,
-            expectedTerminatedAt,
-          );
-          return { key, status: "skipped", reason: "history_failed" };
-        }
-      }
+    if (this.stage3 && !route) {
+      await this.state.markFollowUpSkipped(
+        key,
+        "missing_route",
+        expectedTerminatedAt,
+      );
+      return { key, status: "skipped", reason: "missing_route" };
+    }
+    if (this.stage3 && ids.length === 0) {
+      await this.state.markFollowUpSkipped(
+        key,
+        "missing_source",
+        expectedTerminatedAt,
+      );
+      return { key, status: "skipped", reason: "missing_source" };
+    }
 
-      if (currentVisibleState === undefined) {
-        currentVisibleState = await this._visibleContext(
-          entry,
-          currentConfig,
-          this._now(),
-        );
-      }
-
+    const execute = async (scope = null) => {
+      const effectiveConfig = scope?.config ?? currentConfig;
       const requestNow = this._now();
       let reply;
       try {
-        reply = await this.chat({
+        reply = await (scope ? scope.chat : this.chat)({
           config: {
-            ...currentConfig.ai,
+            ...effectiveConfig.ai,
             temperature: 0,
           },
           messages: buildFollowUpTimeMessages({
@@ -619,7 +654,6 @@ export class FollowUpScheduler {
             text,
             minMinutes: settings.minMinutes,
             maxMinutes: settings.maxMinutes,
-            feedback,
             idleCount,
             followupReason: entry.followupReason,
             visibleState: currentVisibleState,
@@ -632,6 +666,9 @@ export class FollowUpScheduler {
           fetchImpl: this.fetchImpl,
         });
       } catch (error) {
+        if (this.stage3 && this._isStage3Error(error)) {
+          return this._stage3Skip(key, expectedTerminatedAt, error);
+        }
         await this.state.markFollowUpSkipped(
           key,
           `time_request_failed: ${String(error?.message ?? error).slice(0, 200)}`,
@@ -643,13 +680,21 @@ export class FollowUpScheduler {
       const liveEntry = await this.state.getEntryByKey(key);
       if (
         !liveEntry ||
-        liveEntry.terminatedAt !== entry.terminatedAt ||
+        liveEntry.terminatedAt !== expectedTerminatedAt ||
         !["resolving", "needs_time"].includes(liveEntry.followUpStatus)
       ) {
         return { key, status: "cancelled", reason: "state_changed" };
       }
-      const decision = parseFollowUpDecision(reply.content);
-      if (decision?.shouldFollowUp === false) {
+      const decision = parseFollowUpDecision(reply?.content);
+      if (!decision) {
+        await this.state.markFollowUpSkipped(
+          key,
+          "invalid_time_decision",
+          expectedTerminatedAt,
+        );
+        return { key, status: "skipped", reason: "invalid_time_decision" };
+      }
+      if (decision.shouldFollowUp === false) {
         await this.state.markFollowUpSkipped(
           key,
           "followup_declined",
@@ -657,9 +702,8 @@ export class FollowUpScheduler {
         );
         return { key, status: "skipped", reason: "followup_declined" };
       }
-      const minutes = decision?.minutes;
+      const minutes = decision.minutes;
       if (
-        decision &&
         Number.isInteger(minutes) &&
         minutes >= settings.minMinutes &&
         minutes <= settings.maxMinutes &&
@@ -677,27 +721,159 @@ export class FollowUpScheduler {
         return { key, status: "scheduled", minutes };
       }
 
-      if (attempts >= MAX_TIME_RESOLUTION_ATTEMPTS) {
-        await this.state.markFollowUpSkipped(
-          key,
-          "invalid_time_decision_exhausted",
-          expectedTerminatedAt,
-        );
-        return {
-          key,
-          status: "skipped",
-          reason: "invalid_time_decision_exhausted",
-        };
-      }
-
-      feedback = `should_follow_up=${String(decision?.shouldFollowUp)}，followup_minutes=${minutes ?? "null"}，有效范围 ${settings.minMinutes}–${settings.maxMinutes}；为 true 时还需给出简短 followup_reason`;
-      await this.state.markTimeInvalid(
+      await this.state.markFollowUpSkipped(
         key,
-        `invalid_followup_minutes: ${feedback}`,
+        "invalid_time_decision",
         expectedTerminatedAt,
       );
-      // Continue immediately with the validation feedback.
+      return { key, status: "skipped", reason: "invalid_time_decision" };
+    };
+
+    if (!this.stage3) return execute(null);
+    try {
+      return await this.stage3.runWork(
+        {
+          type: "followup",
+          route,
+          sourceEventIds: ids,
+          ...(sourceSnapshot ? { sourceSnapshot } : {}),
+          ...(access ? { access } : {}),
+          dedupeKey: `followup:time:${routeKey(route)}:${expectedTerminatedAt}`,
+          joinExisting: false,
+        },
+        execute,
+      );
+    } catch (error) {
+      return this._stage3Skip(key, expectedTerminatedAt, error);
     }
+  }
+
+  _sourceIdsFromHistory(history) {
+    const ids = [];
+    if (!Array.isArray(history)) return ids;
+    for (let index = history.length - 1; index >= 0 && ids.length < 64; index -= 1) {
+      const values =
+        history[index]?.sourceEventIds ?? history[index]?.__sourceEventIds;
+      if (!Array.isArray(values)) continue;
+      for (const value of values) {
+        if (typeof value === "string" && value && !ids.includes(value)) {
+          ids.push(value);
+        }
+        if (ids.length >= 64) break;
+      }
+    }
+    return ids;
+  }
+
+  async _sourceIdsFromStore(entry) {
+    const repository = this.store?.repository;
+    if (!repository || typeof repository.historyMeta !== "function") return [];
+    try {
+      const rows = await repository.historyMeta(entry.conversationKey, {
+        limit: 80,
+      });
+      const ids = [];
+      for (let index = rows.length - 1; index >= 0 && ids.length < 64; index -= 1) {
+        const value = rows[index]?.source_event_id;
+        if (typeof value === "string" && value && !ids.includes(value)) {
+          ids.push(value);
+        }
+      }
+      return ids;
+    } catch {
+      return [];
+    }
+  }
+
+  _mergeSourceIds(...groups) {
+    const ids = [];
+    for (const group of groups) {
+      if (!Array.isArray(group)) continue;
+      for (const value of group) {
+        if (typeof value === "string" && value && !ids.includes(value)) {
+          ids.push(value);
+        }
+        if (ids.length >= 64) break;
+      }
+    }
+    return ids;
+  }
+
+  _isStage3Error(error) {
+    const code = typeof error?.code === "string" ? error.code : "";
+    return (
+      code.startsWith("STAGE3_") ||
+      code.startsWith("BUDGET_") ||
+      code === "CONCURRENCY_LIMIT"
+    );
+  }
+
+  _stage3Reason(error) {
+    const code = typeof error?.code === "string" ? error.code.trim().toLowerCase() : "";
+    if (!code) return "stage3_blocked";
+    return code.startsWith("stage3_") ? code : `stage3_${code}`;
+  }
+
+  async _stage3Skip(key, terminatedAt, error) {
+    const reason = this._stage3Reason(error);
+    await this.state.markFollowUpSkipped(key, reason, terminatedAt);
+    return { key, status: "skipped", reason };
+  }
+
+  async _rhythmState(settings, now) {
+    const rhythm = this.stage3?.rhythm;
+    if (!rhythm || typeof rhythm.current !== "function") {
+      return { available: false, sleeping: false };
+    }
+    try {
+      const result = await rhythm.current({
+        personaId: "alice",
+        timeZone: settings.timezone,
+      });
+      if (!result?.ok) return { available: false, sleeping: false };
+      const state = result.value?.state;
+      return {
+        available: true,
+        sleeping: state === "sleep" || state === "preparing_sleep",
+        state: state ?? null,
+        nextChangeAt: result.value?.nextChangeAt ?? null,
+      };
+    } catch (error) {
+      this._warn("读取共享作息失败，回退旧安静时段", error);
+      return { available: false, sleeping: false };
+    }
+  }
+
+  async _activityState(route) {
+    const activity = this.stage3?.activity;
+    if (!activity || !route || typeof activity.get !== "function") {
+      return { available: false };
+    }
+    try {
+      const result = await activity.get(routeKey(route));
+      if (!result?.ok) {
+        return {
+          available: true,
+          error: typeof result?.code === "string" ? result.code : "activity_unavailable",
+        };
+      }
+      return {
+        available: true,
+        mode: result.value?.mode ?? null,
+        care: result.value?.care ?? null,
+      };
+    } catch (error) {
+      return {
+        available: true,
+        error: String(error?.message ?? error).slice(0, 200),
+      };
+    }
+  }
+
+  _parseClock(value) {
+    if (typeof value !== "string" || !value) return null;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? date : null;
   }
 
   _serialize(operation) {
@@ -803,17 +979,38 @@ export class FollowUpScheduler {
     }
 
     const now = this._now();
-    const current = localParts(now, settings.timezone);
-    if (isQuietHour(current.hour, settings.quietHours)) {
-      const next = nextQuietEnd(now, settings.quietHours, settings.timezone);
-      next.setMinutes(next.getMinutes() + Math.floor(this.random() * QUIET_JITTER_MINUTES));
-      await this.state.rescheduleFollowUp(
-        entry.key,
-        next.toISOString(),
-        "quiet_hours",
-        entry.terminatedAt,
-      );
-      return { key: entry.key, status: "deferred", reason: "quiet_hours" };
+    const rhythm = await this._rhythmState(settings, now);
+    if (rhythm.available) {
+      if (rhythm.sleeping) {
+        const next =
+          this._parseClock(rhythm.nextChangeAt) ??
+          nextQuietEnd(now, settings.quietHours, settings.timezone);
+        next.setMinutes(
+          next.getMinutes() + Math.floor(this.random() * QUIET_JITTER_MINUTES),
+        );
+        await this.state.rescheduleFollowUp(
+          entry.key,
+          next.toISOString(),
+          "rhythm_sleep",
+          entry.terminatedAt,
+        );
+        return { key: entry.key, status: "deferred", reason: "rhythm_sleep" };
+      }
+    } else {
+      const current = localParts(now, settings.timezone);
+      if (isQuietHour(current.hour, settings.quietHours)) {
+        const next = nextQuietEnd(now, settings.quietHours, settings.timezone);
+        next.setMinutes(
+          next.getMinutes() + Math.floor(this.random() * QUIET_JITTER_MINUTES),
+        );
+        await this.state.rescheduleFollowUp(
+          entry.key,
+          next.toISOString(),
+          "quiet_hours",
+          entry.terminatedAt,
+        );
+        return { key: entry.key, status: "deferred", reason: "quiet_hours" };
+      }
     }
 
     if (
@@ -844,6 +1041,120 @@ export class FollowUpScheduler {
       return { key: entry.key, status: "deferred", reason: "onebot_not_ready" };
     }
 
+    const route = entry.route ?? routeFromConversationKey(entry.conversationKey);
+
+    if (this.stage3) {
+      if (!route) {
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          "missing_route",
+          entry.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason: "missing_route" };
+      }
+      const activity = await this._activityState(route);
+      if (activity.error) {
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          "activity_unavailable",
+          entry.terminatedAt,
+        );
+        return {
+          key: entry.key,
+          status: "skipped",
+          reason: "activity_unavailable",
+        };
+      }
+      if (activity.mode === "takeover") {
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          "takeover",
+          entry.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason: "takeover" };
+      }
+      if (activity.care && activity.care.state !== "unresolved") {
+        const reason = `care_${String(activity.care.state).toLowerCase()}`;
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          reason,
+          entry.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason };
+      }
+
+      let history;
+      let visibleState;
+      try {
+        [history, visibleState] = await Promise.all([
+          this.store.history(entry.conversationKey),
+          this._visibleContext(entry, config, now),
+        ]);
+      } catch (error) {
+        await this._retry(
+          entry.key,
+          now,
+          settings,
+          "history_failed",
+          error,
+          entry.terminatedAt,
+        );
+        return { key: entry.key, status: "deferred", reason: "history_failed" };
+      }
+      const sourceIds = this._mergeSourceIds(
+        this._sourceIdsFromHistory(history),
+        await this._sourceIdsFromStore(entry),
+      );
+      if (sourceIds.length === 0) {
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          "missing_source",
+          entry.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason: "missing_source" };
+      }
+
+      const execute = async (scope) => {
+        const claimed = await this.state.claimFollowUp(
+          entry.key,
+          this._now().toISOString(),
+        );
+        if (!claimed) {
+          return { key: entry.key, status: "skipped", reason: "not_due" };
+        }
+        claimed.key = entry.key;
+        return this._processClaimed(
+          entry,
+          claimed,
+          scope?.config ?? config,
+          scope?.config ? settingsFor(scope.config) : settings,
+          history,
+          visibleState,
+          route,
+          this._now(),
+          scope,
+          sourceIds,
+        );
+      };
+
+      try {
+        return await this.stage3.runWork(
+          {
+            type: "followup",
+            route,
+            sourceEventIds: sourceIds,
+            dedupeKey: `followup:send:${routeKey(route)}:${
+              entry.followUpAt ?? entry.nextAttemptAt ?? entry.terminatedAt
+            }`,
+            joinExisting: false,
+          },
+          execute,
+        );
+      } catch (error) {
+        return this._stage3Skip(entry.key, entry.terminatedAt, error);
+      }
+    }
+
     const claimed = await this.state.claimFollowUp(entry.key, now.toISOString());
     if (!claimed) {
       return { key: entry.key, status: "skipped", reason: "not_due" };
@@ -867,13 +1178,39 @@ export class FollowUpScheduler {
       );
     }
 
+    return this._processClaimed(
+      entry,
+      claimed,
+      config,
+      settings,
+      history,
+      visibleState,
+      route,
+      now,
+      null,
+      this._sourceIdsFromHistory(history),
+    );
+  }
+
+  async _processClaimed(
+    entry,
+    claimed,
+    config,
+    settings,
+    history,
+    visibleState,
+    route,
+    now,
+    scope,
+    sourceIds,
+  ) {
+    const chat = scope ? (options) => scope.chat(options) : this.chat;
     let checkReply;
     try {
-      checkReply = await this.chat({
+      checkReply = await chat({
         config: {
           ...config.ai,
-          model:
-            config.chatExit?.judgeModel?.trim?.() || config.ai.model,
+          model: config.chatExit?.judgeModel?.trim?.() || config.ai.model,
           temperature: 0,
         },
         messages: buildFollowUpCheckMessages({
@@ -890,6 +1227,9 @@ export class FollowUpScheduler {
         fetchImpl: this.fetchImpl,
       });
     } catch (error) {
+      if (scope && this._isStage3Error(error)) {
+        return this._stage3Skip(entry.key, claimed.terminatedAt, error);
+      }
       return this._retryOrSkip(
         claimed,
         now,
@@ -921,12 +1261,7 @@ export class FollowUpScheduler {
       };
     }
 
-    let live = await this.state.getEntry({
-      channel: entry.channel,
-      scope: "private",
-      conversationId: entry.conversationId,
-      userId: entry.userId,
-    });
+    let live = await this.state.getEntryByKey(entry.key);
     if (!live || live.followUpStatus !== "sending") {
       return { key: entry.key, status: "cancelled", reason: "state_changed" };
     }
@@ -934,9 +1269,46 @@ export class FollowUpScheduler {
       return { key: entry.key, status: "cancelled", reason: "state_changed" };
     }
 
+    let care = null;
+    if (scope && route) {
+      const activity = await this._activityState(route);
+      if (activity.error) {
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          "activity_unavailable",
+          claimed.terminatedAt,
+        );
+        return {
+          key: entry.key,
+          status: "skipped",
+          reason: "activity_unavailable",
+        };
+      }
+      if (activity.mode === "takeover") {
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          "takeover",
+          claimed.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason: "takeover" };
+      }
+      if (activity.care) {
+        if (activity.care.state !== "unresolved") {
+          const reason = `care_${String(activity.care.state).toLowerCase()}`;
+          await this.state.markFollowUpSkipped(
+            entry.key,
+            reason,
+            claimed.terminatedAt,
+          );
+          return { key: entry.key, status: "skipped", reason };
+        }
+        care = activity.care;
+      }
+    }
+
     let generated;
     try {
-      generated = await this.chat({
+      generated = await chat({
         config: {
           ...config.ai,
           temperature: config.ai.temperature ?? 0.8,
@@ -955,6 +1327,9 @@ export class FollowUpScheduler {
         fetchImpl: this.fetchImpl,
       });
     } catch (error) {
+      if (scope && this._isStage3Error(error)) {
+        return this._stage3Skip(entry.key, claimed.terminatedAt, error);
+      }
       return this._retryOrSkip(
         claimed,
         now,
@@ -974,12 +1349,7 @@ export class FollowUpScheduler {
       );
     }
 
-    live = await this.state.getEntry({
-      channel: entry.channel,
-      scope: "private",
-      conversationId: entry.conversationId,
-      userId: entry.userId,
-    });
+    live = await this.state.getEntryByKey(entry.key);
     if (
       !live ||
       live.followUpStatus !== "sending" ||
@@ -988,7 +1358,6 @@ export class FollowUpScheduler {
       return { key: entry.key, status: "cancelled", reason: "state_changed" };
     }
 
-    const route = entry.route ?? routeFromConversationKey(entry.conversationKey);
     if (!route && this.requireRoute) {
       await this.state.markFollowUpSkipped(
         entry.key,
@@ -997,6 +1366,47 @@ export class FollowUpScheduler {
       );
       return { key: entry.key, status: "skipped", reason: "missing_route" };
     }
+
+    if (scope && typeof scope.beforeSend === "function") {
+      try {
+        await scope.beforeSend();
+      } catch (error) {
+        const reason = this._stage3Reason(error);
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          reason,
+          claimed.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason };
+      }
+    }
+
+    if (care) {
+      let claimResult;
+      try {
+        claimResult = await this.stage3.activity.claimCare(routeKey(route), {
+          validSourceKeys: sourceIds,
+          contactAllowed: true,
+        });
+      } catch (error) {
+        this._warn("占用一次关心失败", error);
+        claimResult = null;
+      }
+      const value = claimResult?.value;
+      if (!claimResult?.ok || value?.claimed !== true) {
+        const detail = String(
+          value?.reason ?? claimResult?.code ?? "not_claimed",
+        ).toLowerCase();
+        const reason = `care_${detail}`;
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          reason,
+          claimed.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason };
+      }
+    }
+
     const event = {
       id: `followup-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
       channel: route?.platform ?? "onebot",
@@ -1011,6 +1421,9 @@ export class FollowUpScheduler {
     try {
       outcome = await this.deliver(event, { text, faces: [], images: [] });
     } catch (error) {
+      if (scope && this._isStage3Error(error)) {
+        return this._stage3Skip(entry.key, claimed.terminatedAt, error);
+      }
       return this._retryOrSkip(claimed, now, settings, "send_failed", error);
     }
     if (outcome?.status === "unknown") {

@@ -746,6 +746,7 @@ export class ChatExitManager {
     fetchImpl,
     now = () => new Date(),
     onNeedsTime = null,
+    stage3 = null,
   } = {}) {
     this.state = state ?? new ChatExitState({ root, logger });
     this.chat = chat;
@@ -753,6 +754,7 @@ export class ChatExitManager {
     this.fetchImpl = fetchImpl;
     this.now = now;
     this.onNeedsTime = onNeedsTime;
+    this.stage3 = stage3;
   }
 
   async init() {
@@ -785,12 +787,98 @@ export class ChatExitManager {
     }
   }
 
-  async evaluate({ event, history = [], config, stickerTags = [], sticker = null, signal = null }) {
+  async evaluate({
+    event,
+    history = [],
+    config,
+    stickerTags = [],
+    sticker = null,
+    signal = null,
+    scope = null,
+    route = null,
+  }) {
     const settings = { ...chatExitDefaults, ...(config?.chatExit ?? {}) };
     if (!settings.enabled) return { terminate: false, skipped: "disabled" };
     if (event?.scope !== "private" || !["onebot", "qq"].includes(event.channel)) {
       return { terminate: false, skipped: "scope" };
     }
+    if (scope) {
+      return this.#evaluateInScope({
+        event,
+        history,
+        config,
+        stickerTags,
+        sticker,
+        signal,
+        scope,
+      });
+    }
+    if (this.stage3 && typeof this.stage3.runWork === "function") {
+      try {
+        return await this.stage3.runWork(
+          {
+            type: "exit",
+            event,
+            route: route ?? null,
+            sourceEventIds: [],
+            joinExisting: true,
+          },
+          async (runScope) =>
+            this.#evaluateInScope({
+              event,
+              history,
+              config,
+              stickerTags,
+              sticker,
+              signal,
+              scope: runScope,
+            }),
+        );
+      } catch (error) {
+        if (signal?.aborted || error?.code === "CANCELLED") throw error;
+        this._warn("阶段3未执行聊天结束判断，按继续聊天处理", error);
+        return {
+          terminate: false,
+          skipped: true,
+          reason: error?.code ?? "stage3_blocked",
+        };
+      }
+    }
+    return this.#evaluateInScope({
+      event,
+      history,
+      config,
+      stickerTags,
+      sticker,
+      signal,
+      scope: null,
+    });
+  }
+
+  async #evaluateInScope({
+    event,
+    history = [],
+    config,
+    stickerTags = [],
+    sticker = null,
+    signal = null,
+    scope = null,
+  }) {
+    const settings = { ...chatExitDefaults, ...(config?.chatExit ?? {}) };
+    if (!settings.enabled) return { terminate: false, skipped: "disabled" };
+    if (event?.scope !== "private" || !["onebot", "qq"].includes(event.channel)) {
+      return { terminate: false, skipped: "scope" };
+    }
+    if (scope?.support?.mode === "suppressed") {
+      return { terminate: false, skipped: "stage3_suppressed" };
+    }
+    if (scope?.support?.mode === "local_support") {
+      return { terminate: false, skipped: "stage3_local_support" };
+    }
+    if (scope && typeof scope.chat !== "function") {
+      throw new TypeError("阶段3作用域缺少 chat 方法");
+    }
+    if (!signal && scope?.signal) signal = scope.signal;
     const text = String(event.text ?? "").trim();
     const info = normalizeStickerInfo(sticker);
     if (!text && !info) return { terminate: false, skipped: "empty" };
@@ -811,6 +899,7 @@ export class ChatExitManager {
           followUpMinutes: null,
         },
         text: `[表情包] ${stickerLabel(info) || "表情包"}`,
+        scope,
       });
     }
 
@@ -833,14 +922,16 @@ export class ChatExitManager {
       signal,
     };
     const imageUrls = !text && info?.imageUrl ? [info.imageUrl] : [];
+    const judgeChat =
+      scope && typeof scope.chat === "function" ? scope.chat : this.chat;
     let reply;
     try {
-      reply = await this.chat({ ...request, imageUrls });
+      reply = await judgeChat({ ...request, imageUrls });
     } catch (error) {
       if (signal?.aborted || error?.code === "CANCELLED") throw error;
       if (imageUrls.length) {
         try {
-          reply = await this.chat({ ...request, imageUrls: [] });
+          reply = await judgeChat({ ...request, imageUrls: [] });
         } catch (retryError) {
           if (signal?.aborted || retryError?.code === "CANCELLED") throw retryError;
           this._warn("聊天结束判断失败，按继续聊天处理", retryError);
@@ -871,10 +962,37 @@ export class ChatExitManager {
       config,
       decision,
       text: text || (info ? `[表情包] ${stickerLabel(info) || "表情包"}` : ""),
+      scope,
     });
   }
 
-  async #commitTermination({ event, history, config, decision, text }) {
+  async #commitTermination({ event, history, config, decision, text, scope = null }) {
+    if (scope) {
+      let learningAllowed = true;
+      try {
+        if (typeof scope.canLearn === "function") {
+          learningAllowed = await scope.canLearn();
+        }
+        if (learningAllowed && typeof scope.beforeCommit === "function") {
+          await scope.beforeCommit();
+        }
+      } catch {
+        learningAllowed = false;
+      }
+      if (!learningAllowed) {
+        // 终止事实仍可生效（告别/表情照发），但不写正常学习/回访状态。
+        return {
+          terminate: true,
+          ...decision,
+          terminatedAt: null,
+          followUpAt: null,
+          followUpMinutes: null,
+          followUpStatus: "skipped",
+          persisted: false,
+          learningSkipped: "stage3",
+        };
+      }
+    }
     const followUp = {
       ...followUpDefaults,
       ...(config.followUp ?? {}),

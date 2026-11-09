@@ -105,6 +105,18 @@ function isPlainObject(value) {
   );
 }
 
+const STAGE3_SKIP_CODES = new Set([
+  "STAGE3_BLOCKED",
+  "STAGE3_SLEEP",
+  "STAGE3_STALE",
+  "STAGE3_CANCELLED",
+  "STAGE3_NO_ROUTE",
+]);
+
+function isStage3Skip(error) {
+  return Boolean(error && STAGE3_SKIP_CODES.has(error.code));
+}
+
 function finiteInteger(value, fallback, min, max) {
   const number = Number(value);
   if (!Number.isInteger(number)) return fallback;
@@ -474,6 +486,7 @@ export class UserUnderstanding {
     now = () => Date.now(),
     setIntervalImpl = (callback, delay) => setInterval(callback, delay),
     clearIntervalImpl = (timer) => clearInterval(timer),
+    stage3 = null,
   } = {}) {
     if (typeof root !== "string" || !root.trim()) {
       throw new TypeError("root 不能为空");
@@ -484,10 +497,20 @@ export class UserUnderstanding {
     if (typeof chat !== "function") {
       throw new TypeError("chat 必须是函数");
     }
+    if (
+      stage3 !== null &&
+      stage3 !== undefined &&
+      (typeof stage3.captureWork !== "function" ||
+        typeof stage3.runWork !== "function" ||
+        typeof stage3.canLearn !== "function")
+    ) {
+      throw new TypeError("stage3 必须提供 captureWork/runWork/canLearn");
+    }
     this.root = path.resolve(root);
     this.file = path.join(this.root, "data", "user-understanding.json");
     this.getConfig = getConfig;
     this.chat = chat;
+    this.stage3 = stage3 ?? null;
     this.sources = sources;
     this.logger = logger;
     this.now = now;
@@ -502,6 +525,74 @@ export class UserUnderstanding {
     this._stopped = false;
     this._lastPruneDay = null;
     this._userEpochs = new Map();
+    // 调度点捕获的 origin 只放内存：JSON 绝不持久化调试归属。
+    this._workOrigins = new Map();
+  }
+
+  _workOriginKey(userKey, day) {
+    return `${userKey}\u0000${day}`;
+  }
+
+  _rememberWorkOrigin(userKey, day, origin) {
+    if (!origin) return;
+    const key = this._workOriginKey(userKey, day);
+    this._workOrigins.delete(key);
+    this._workOrigins.set(key, origin);
+    while (this._workOrigins.size > 2048) {
+      const oldest = this._workOrigins.keys().next().value;
+      this._workOrigins.delete(oldest);
+    }
+  }
+
+  _forgetWorkOrigin(userKey, day) {
+    this._workOrigins.delete(this._workOriginKey(userKey, day));
+  }
+
+  _stage3Options(type, origin, fields = {}) {
+    const options = { type, joinExisting: false, origin };
+    if (fields.event) options.event = fields.event;
+    if (fields.route) options.route = fields.route;
+    if (fields.access) options.access = fields.access;
+    if (fields.sourceSnapshot) options.sourceSnapshot = fields.sourceSnapshot;
+    return options;
+  }
+
+  async _canLearnInStage3(origin) {
+    if (!this.stage3 || !origin) return true;
+    try {
+      return (await this.stage3.canLearn(origin)) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _stage3Commit(scope, origin) {
+    if (!this.stage3 || !origin) return true;
+    if (!(await this._canLearnInStage3(origin))) return false;
+    if (!scope || typeof scope.beforeCommit !== "function") return true;
+    try {
+      await scope.beforeCommit();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _runStage3Work({ type, origin, fields, work }) {
+    if (!this.stage3) return work(null);
+    if (!origin) return false;
+    try {
+      return await this.stage3.runWork(
+        this._stage3Options(type, origin, fields),
+        work,
+      );
+    } catch (error) {
+      if (isStage3Skip(error)) {
+        this._log(type === "understanding" ? "WEEKLY_STAGE3_SKIPPED" : "DAILY_STAGE3_SKIPPED");
+        return false;
+      }
+      throw error;
+    }
   }
 
   async init() {
@@ -747,6 +838,23 @@ export class UserUnderstanding {
     ) {
       return false;
     }
+    let origin = null;
+    if (this.stage3) {
+      try {
+        // 在素材落盘前捕获调试/来源归属，后续每日摘要沿用同一 origin。
+        origin = this.stage3.captureWork({
+          type: "summary",
+          event,
+          ...(event?.fact?.route ? { route: event.fact.route } : {}),
+          ...(access ? { access } : {}),
+          ...(sourceSnapshot ? { sourceSnapshot } : {}),
+        });
+      } catch {
+        this._log("SUMMARY_SOURCE_CAPTURE_FAILED");
+        return false;
+      }
+      if (!(await this._canLearnInStage3(origin))) return false;
+    }
     if (verifySnapshot) {
       try {
         if (!(await verifySnapshot())) return false;
@@ -809,6 +917,7 @@ export class UserUnderstanding {
         this._boundRaw(target);
         this._prune(state, dayAt(this.now(), conf.timezone), config);
       });
+      this._rememberWorkOrigin(userKey, day, origin);
       return true;
     } catch {
       this._log("RECORD_WRITE_FAILED");
@@ -974,14 +1083,14 @@ export class UserUnderstanding {
     };
   }
 
-  async _callAI({ system, user, conf, config }) {
+  async _callAI({ system, user, conf, config, scope = null }) {
     const aiConfig = this._aiConfig(conf, config);
     if (!aiConfig) {
       const error = new Error("AI disabled");
       error.code = "AI_DISABLED";
       throw error;
     }
-    return this.chat({
+    const request = {
       config: aiConfig,
       messages: [
         { role: "system", content: system },
@@ -991,7 +1100,9 @@ export class UserUnderstanding {
       maxTokens: DEFAULT_MAX_TOKENS,
       temperature: 0.1,
       thinking: "disabled",
-    });
+    };
+    // stage3 注入后绝不回落无预算/无来源门禁的 this.chat。
+    return scope ? scope.chat(request) : this.chat(request);
   }
 
   _dailyPayload(entry) {
@@ -1014,6 +1125,31 @@ export class UserUnderstanding {
   }
 
   async _processDaily(userKey, day, config) {
+    if (!this.stage3) return this._processDailyUnscoped(userKey, day, config);
+    let origin = this._workOrigins.get(this._workOriginKey(userKey, day)) ?? null;
+    if (!origin) {
+      // 进程重启后内存 origin 丢失；此时调试 overlay 也已不存在，
+      // 允许在 tick 点补捕正常归属；捕不到就跳过，绝不无门调用 AI。
+      try {
+        origin = this.stage3.captureWork({ type: "summary" });
+      } catch {
+        this._log("DAILY_SOURCE_CAPTURE_FAILED");
+        return false;
+      }
+    }
+    if (!(await this._canLearnInStage3(origin))) {
+      this._forgetWorkOrigin(userKey, day);
+      return false;
+    }
+    return this._runStage3Work({
+      type: "summary",
+      origin,
+      work: (scope) =>
+        this._processDailyUnscoped(userKey, day, config, scope, origin),
+    });
+  }
+
+  async _processDailyUnscoped(userKey, day, config, scope = null, origin = null) {
     const conf = settings(config);
     const captured = this._epochs(userKey);
     const user = this._state.users[userKey];
@@ -1050,6 +1186,7 @@ export class UserUnderstanding {
           target.rawMessages = [];
         }
       });
+      this._forgetWorkOrigin(userKey, day);
       return false;
     }
     if (!this._aiConfig(conf, config)) return false;
@@ -1063,6 +1200,7 @@ export class UserUnderstanding {
         user: payload,
         conf,
         config,
+        scope,
       });
     } catch {
       if (this._epochStillValid(userKey, captured)) {
@@ -1086,6 +1224,8 @@ export class UserUnderstanding {
       this._log("DAILY_OUTPUT_INVALID");
       return false;
     }
+    // AI 已付费产出但不允许学习（调试归属或来源失效）时丢弃结果，不写正常画像。
+    if (!(await this._stage3Commit(scope, origin))) return false;
     if (this.sources) {
       if (!(await this._sourcesCurrent([refs]))) return false;
       const registered = await this.sources.updateDerived({
@@ -1097,7 +1237,7 @@ export class UserUnderstanding {
       profile.sources = structuredClone(refs);
     }
     try {
-      return await this._mutate((state) => {
+      const written = await this._mutate((state) => {
         if (!this._epochStillValid(userKey, captured)) return false;
         const target = state.users[userKey]?.days?.[day];
         if (!target || target.daily) return false;
@@ -1106,6 +1246,8 @@ export class UserUnderstanding {
         target.failure = null;
         return true;
       });
+      if (written) this._forgetWorkOrigin(userKey, day);
+      return written;
     } catch {
       this._log("DAILY_SUCCESS_WRITE_FAILED");
       return false;
@@ -1174,7 +1316,43 @@ export class UserUnderstanding {
     }).catch(() => this._log("WEEKLY_FAILURE_WRITE_FAILED"));
   }
 
-  async _processWeekly(userKey, window, profiles, config, coverage) {
+  async _processWeekly(userKey, window, profiles, config, coverage, origin = null) {
+    if (!this.stage3) {
+      return this._processWeeklyUnscoped(
+        userKey,
+        window,
+        profiles,
+        config,
+        coverage,
+      );
+    }
+    if (!origin) return false;
+    if (!(await this._canLearnInStage3(origin))) return false;
+    return this._runStage3Work({
+      type: "understanding",
+      origin,
+      work: (scope) =>
+        this._processWeeklyUnscoped(
+          userKey,
+          window,
+          profiles,
+          config,
+          coverage,
+          scope,
+          origin,
+        ),
+    });
+  }
+
+  async _processWeeklyUnscoped(
+    userKey,
+    window,
+    profiles,
+    config,
+    coverage,
+    scope = null,
+    origin = null,
+  ) {
     const conf = settings(config);
     const captured = this._epochs(userKey);
     if (!this._aiConfig(conf, config) || profiles.length < 1) return false;
@@ -1193,6 +1371,7 @@ export class UserUnderstanding {
         user: this._weeklyPayload(window, usableProfiles, coverage),
         conf,
         config,
+        scope,
       });
     } catch {
       if (this._epochStillValid(userKey, captured)) {
@@ -1208,6 +1387,8 @@ export class UserUnderstanding {
       this._log("WEEKLY_OUTPUT_INVALID");
       return false;
     }
+    // 周汇总同样在正常长期状态写入前复核调试归属/来源与提交门。
+    if (!(await this._stage3Commit(scope, origin))) return false;
     if (this.sources) {
       const merged = new Map();
       for (const entry of usableProfiles) {
@@ -1427,11 +1608,22 @@ export class UserUnderstanding {
             Number(entry.failure?.count || 0) >= MAX_RETRIES,
         ).length;
         if (profiles.length) {
+          let origin = null;
+          if (this.stage3) {
+            try {
+              // 周汇总在入队点捕获归属，处理期间即使调试开关变化也不洗白。
+              origin = this.stage3.captureWork({ type: "understanding" });
+            } catch {
+              this._log("WEEKLY_SOURCE_CAPTURE_FAILED");
+              continue;
+            }
+          }
           weeklyQueue.push({
             userKey,
             window,
             profiles,
             coverage: { failedDailyDays },
+            origin,
           });
         }
       }
@@ -1454,6 +1646,7 @@ export class UserUnderstanding {
         item.profiles,
         latestConfig,
         item.coverage,
+        item.origin ?? null,
       );
     }
   }
@@ -1499,6 +1692,9 @@ export class UserUnderstanding {
     }
     const key = identityKey(event, this.getConfig());
     this._userEpochs.set(key, (this._userEpochs.get(key) ?? 0) + 1);
+    for (const workKey of [...this._workOrigins.keys()]) {
+      if (workKey.startsWith(`${key}\u0000`)) this._workOrigins.delete(workKey);
+    }
     try {
       return await this._mutate((state) => {
         const existed = Boolean(state.users[key]);
@@ -1518,6 +1714,7 @@ export class UserUnderstanding {
     await this.init();
     this._epoch += 1;
     this._userEpochs.clear();
+    this._workOrigins.clear();
     try {
       await this._mutate((state) => {
         state.version = STATE_VERSION;

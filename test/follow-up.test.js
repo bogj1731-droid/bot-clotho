@@ -226,7 +226,7 @@ test("chat exit schedules valid times and marks invalid times for retry", async 
   );
 });
 
-test("invalid times are re-asked immediately with 20-message context until valid", async (t) => {
+test("invalid times are abandoned locally without re-asking", async (t) => {
   const { state, store } = await setup(t);
   const target = event();
   await state.markTerminated(target, {
@@ -276,9 +276,7 @@ test("invalid times are re-asked immediately with 20-message context until valid
     logger: noopLogger,
     chat: async (request) => {
       calls.push(request);
-      return calls.length === 1
-        ? { content: '{"followup_minutes":2}', reasoningContent: "", toolCalls: [], rawMessage: {} }
-        : { content: '{"followup_minutes":30}', reasoningContent: "", toolCalls: [], rawMessage: {} };
+      return { content: '{"followup_minutes":2}', reasoningContent: "", toolCalls: [], rawMessage: {} };
     },
     deliver: async () => ({ status: "sent" }),
   });
@@ -289,9 +287,9 @@ test("invalid times are re-asked immediately with 20-message context until valid
     text: "晚安",
     config,
   });
-  assert.equal(result.status, "scheduled");
-  assert.equal(result.minutes, 30);
-  assert.equal(calls.length, 2);
+  assert.equal(result.status, "skipped");
+  assert.equal(result.reason, "invalid_time_decision");
+  assert.equal(calls.length, 1);
   assert.deepEqual(visibleEvents, [
     {
       channel: "onebot",
@@ -309,12 +307,9 @@ test("invalid times are re-asked immediately with 20-message context until valid
   assert.match(calls[0].messages[1].content, /焦虑/);
   assert.doesNotMatch(calls[0].messages[1].content, /已经完成的旧事项/);
   assert.doesNotMatch(calls[0].messages[1].content, /GLOBAL-MARKER/);
-  assert.match(calls[1].messages[1].content, /上次输出不合法/);
-  assert.match(calls[1].messages[1].content, /2/);
   const entry = await state.getEntry(target);
-  assert.equal(entry.followUpStatus, "scheduled");
-  assert.equal(entry.followUpMinutes, 30);
-  assert.equal(entry.followUpAt, "2026-10-19T12:30:00.000Z");
+  assert.equal(entry.followUpStatus, "skipped");
+  assert.match(entry.lastError, /invalid_time_decision/);
 });
 
 test("a failed time-resolution request skips this follow-up", async (t) => {

@@ -442,6 +442,10 @@ export class Engine {
     this.readGate = services.readGate ?? null;
     this.perception = services.perception ?? null;
     this.sources = services.sources ?? null;
+    // 阶段3执行面（运行时/预算/支持/debug）。未注入时下面所有旁路都不启用。
+    this.stage3 = services.stage3 ?? null;
+    this._stage3Turns = new Map();
+    this._stage3Seq = 0;
     this._conversationQueues = new Map();
     this._dedupe = new Map();
     this._inflight = new Map();
@@ -576,9 +580,12 @@ export class Engine {
     );
   }
 
-  async _reviewReply({ event, config, draftText, signal, styleFlags }) {
+  async _reviewReply({ event, config, draftText, signal, styleFlags, scope = null }) {
+    const hasReviewer =
+      Boolean(this.reviewChat) ||
+      Boolean(scope && typeof scope.chat === "function");
     if (
-      !this.reviewChat ||
+      !hasReviewer ||
       !this.conversationState ||
       config.conversationState?.enabled === false ||
       config.conversationState?.reviewEnabled === false ||
@@ -586,6 +593,9 @@ export class Engine {
     ) {
       return null;
     }
+    if (scope?.support?.style?.noReview === true) return null;
+    const reviewer =
+      scope && typeof scope.chat === "function" ? scope.chat : this.reviewChat;
     const model =
       typeof config.conversationState?.judgeModel === "string" &&
       config.conversationState.judgeModel.trim()
@@ -597,7 +607,7 @@ export class Engine {
       style_flags: styleFlags,
     };
     try {
-      const reviewed = await this.reviewChat({
+      const reviewed = await reviewer({
         config: { ...config.ai, model },
         messages: [
           { role: "system", content: CONVERSATION_REVIEW_CONTRACT },
@@ -658,9 +668,254 @@ export class Engine {
   }
 
   async _handleOnce(event, options = {}) {
+    if (!this.stage3) return this._handleOnceCore(event, options);
+    return this._stage3Run(event, options);
+  }
+
+  async _stage3Run(event, options = {}) {
     const signal = options.signal ?? null;
     if (signal?.aborted) throw cancelledError();
     const config = await this.getConfig();
+    const trimmedText = event.text.trim();
+    const localCommand = event.channel === "local" && trimmedText.startsWith("/");
+    const remoteProfileCommand =
+      ["onebot", "qq"].includes(event.channel) &&
+      trimmedText.toLocaleLowerCase("en-US") === "/profile reset";
+    // 本地命令与画像清零不是可计费的对话往来，保持旧路径，避免创建被动动作。
+    if (localCommand || remoteProfileCommand) {
+      return this._handleOnceCore(event, options);
+    }
+    let result;
+    try {
+      result = await this.stage3.runWork(
+        {
+          type: "passive",
+          event,
+          route: routeForEvent(event),
+          sourceEventIds: eventSourceIds(event),
+          joinExisting: true,
+        },
+        async (scope) => this._stage3HandleScope(event, config, options, scope),
+      );
+    } catch (error) {
+      if (isCancelled(error, signal)) throw error;
+      if (error?.code === "STAGE3_CANCELLED") throw cancelledError();
+      this._logWarning("阶段3运行时未执行本次被动回复", error);
+      return {
+        text: "",
+        faces: [],
+        images: [],
+        suppressed: true,
+        reason: error?.code ?? "stage3_blocked",
+      };
+    }
+    return result;
+  }
+
+  async _stage3HandleScope(event, config, options, scope) {
+    if (!scope || typeof scope !== "object") {
+      throw new TypeError("阶段3没有提供执行作用域");
+    }
+    const support = scope.support ?? {};
+    const runOptions = {
+      ...options,
+      stage3Scope: scope,
+      stage3Config: scope.config ?? config,
+    };
+    if (support.mode === "suppressed") {
+      return {
+        text: "",
+        faces: [],
+        images: [],
+        suppressed: true,
+        reason: support.reason ?? scope.reason ?? "stage3_suppressed",
+      };
+    }
+    if (support.mode === "local_support") {
+      return this._stage3LocalSupport(event, runOptions.stage3Config, scope);
+    }
+    if (typeof scope.chat !== "function") {
+      throw new TypeError("阶段3作用域缺少 chat 方法");
+    }
+    const result = await this._handleOnceCore(event, runOptions);
+    if (result?.turn) {
+      this._registerStage3Turn(result.turn, scope, {
+        supportLocal: result.stage3Support === "local_fallback",
+      });
+    }
+    return result;
+  }
+
+  _stage3LocalSupport(event, config, scope) {
+    const fallbackText =
+      typeof scope.support?.fallbackText === "string"
+        ? scope.support.fallbackText.trim()
+        : "";
+    if (!fallbackText) {
+      return {
+        text: "",
+        faces: [],
+        images: [],
+        suppressed: true,
+        reason: "stage3_local_support_empty",
+      };
+    }
+    const turn = this._turnFor({
+      conversationKey: this._conversationKey(event),
+      stateKey: conversationStateKey(event),
+      userText: event.text,
+      assistantText: fallbackText,
+      memoryKey: this._memoryKey(event, config),
+      history: [],
+      config,
+      event,
+      explicitRemembered: false,
+      access: null,
+      sourceSnapshot: null,
+      evidenceSnapshot: null,
+      evidenceKeys: [],
+    });
+    this._registerStage3Turn(turn, scope, { supportLocal: true });
+    return {
+      text: fallbackText,
+      faces: [],
+      images: [],
+      stage3Support: "local",
+      turn,
+    };
+  }
+
+  _registerStage3Turn(turn, scope, { supportLocal = false } = {}) {
+    if (!turn || !scope) return;
+    const token = `stage3:${++this._stage3Seq}`;
+    turn.stage3Token = token;
+    this._stage3Turns.set(token, {
+      scope,
+      origin: scope.origin ?? null,
+      support: supportLocal ? null : scope.support ?? null,
+      supportLocal,
+    });
+    while (this._stage3Turns.size > 512) {
+      this._stage3Turns.delete(this._stage3Turns.keys().next().value);
+    }
+  }
+
+  _stage3TurnEntry(turn) {
+    const token = turn?.stage3Token;
+    if (typeof token !== "string" || !token) return null;
+    return this._stage3Turns.get(token) ?? null;
+  }
+
+  async _stage3CanLearn(entry) {
+    if (!entry) return true;
+    if (entry.supportLocal) return false;
+    const scope = entry.scope;
+    try {
+      if (scope && typeof scope.canLearn === "function") {
+        if (!(await scope.canLearn())) return false;
+      } else if (this.stage3 && typeof this.stage3.canLearn === "function") {
+        if (!(await this.stage3.canLearn(entry.origin))) return false;
+      }
+      if (scope && typeof scope.beforeCommit === "function") {
+        await scope.beforeCommit();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _stage3MayLearn(entry) {
+    return this._stage3CanLearn(entry);
+  }
+
+  /**
+   * 最终组装层在真正发送前调用；阶段3关闭/来源失效时抛错，调用方应放弃发送。
+   */
+  async beforeDelivery(reply) {
+    const entry = this._stage3TurnEntry(reply?.turn);
+    if (!entry) return true;
+    const scope = entry.scope;
+    if (scope && typeof scope.beforeSend === "function") {
+      await scope.beforeSend();
+    }
+    return true;
+  }
+
+  async _applyRelationshipTurn(turn, { entry, learningAllowed } = {}) {
+    const relationships = this.stage3?.relationships;
+    if (
+      !turn ||
+      !entry ||
+      !relationships ||
+      typeof relationships.apply !== "function"
+    ) {
+      return { applied: false, reason: "relationships_unavailable" };
+    }
+    if (turn.stage3RelationshipApplied) return turn.stage3Relationship;
+    turn.stage3RelationshipApplied = true;
+    const result = { applied: false, reason: "skipped" };
+    try {
+      if (!learningAllowed) {
+        result.reason = "learning_blocked";
+      } else if ((entry.support?.level ?? "ordinary") !== "ordinary") {
+        result.reason = "support_level";
+      } else if (!turn.access || turn.access.route?.platform === "local") {
+        result.reason = "untrusted_route";
+      } else {
+        let sourceKey = null;
+        if (this.readGate && typeof this.readGate.sourceKeysForEventIds === "function") {
+          try {
+            const keys = await this.readGate.sourceKeysForEventIds(
+              eventSourceIds(turn.event),
+            );
+            sourceKey =
+              Array.isArray(keys) && keys.length ? [...keys].sort()[0] : null;
+          } catch {
+            sourceKey = null;
+          }
+        }
+        if (!sourceKey && Array.isArray(turn.evidenceKeys) && turn.evidenceKeys.length) {
+          sourceKey = [...turn.evidenceKeys].sort()[0];
+        }
+        const subject =
+          turn.access.route?.conversationType === "group"
+            ? { type: "group", id: turn.access.routeId }
+            : { type: "user", id: turn.access.actor?.identityId };
+        if (!sourceKey) {
+          result.reason = "no_verifiable_source";
+        } else if (!subject.id) {
+          result.reason = "untrusted_identity";
+        } else {
+          const applied = await relationships.apply({
+            subject,
+            sourceKey,
+            reason: "effective_conversation_turn",
+            delta: 0,
+            heatDelta: 0,
+            impressionDelta: 0,
+            validTurn: true,
+          });
+          if (applied?.ok) {
+            result.applied = true;
+            result.reason = "applied";
+          } else {
+            result.reason = applied?.code ?? "relationship_rejected";
+          }
+        }
+      }
+    } catch (error) {
+      result.reason = error?.code ?? "relationship_error";
+    }
+    turn.stage3Relationship = result;
+    return result;
+  }
+
+  async _handleOnceCore(event, options = {}) {
+    const stage3Scope = options.stage3Scope ?? null;
+    const config = options.stage3Config ?? (await this.getConfig());
+    const signal = options.signal ?? stage3Scope?.signal ?? null;
+    if (signal?.aborted) throw cancelledError();
     const trimmedText = event.text.trim();
     const remoteProfileCommand =
       ["onebot", "qq"].includes(event.channel) &&
@@ -677,10 +932,20 @@ export class Engine {
     const exitEligible =
       event.scope === "private" && ["onebot", "qq"].includes(event.channel);
     if (exitEligible && this.chatExit) {
-      try {
-        await this.chatExit.clear(event);
-      } catch (error) {
-        this._logWarning("清除聊天终止状态失败", error);
+      let canClear = true;
+      if (stage3Scope && typeof stage3Scope.canLearn === "function") {
+        try {
+          canClear = await stage3Scope.canLearn();
+        } catch {
+          canClear = false;
+        }
+      }
+      if (canClear) {
+        try {
+          await this.chatExit.clear(event);
+        } catch (error) {
+          this._logWarning("清除聊天终止状态失败", error);
+        }
       }
     }
     if (this.stickers) {
@@ -782,6 +1047,9 @@ export class Engine {
           stickerTags,
           sticker,
           signal,
+          scope: stage3Scope,
+          route: routeForEvent(event),
+          origin: stage3Scope?.origin ?? null,
         });
       } catch (error) {
         if (isCancelled(error, signal)) throw error;
@@ -1126,9 +1394,10 @@ export class Engine {
     }
   }
 
-  _toolsFor(event, config) {
+  _toolsFor(event, config, scope = null) {
+    const webSearchProvider = scope?.webSearch ?? this.webSearch;
     const webSearchEnabled =
-      Boolean(this.webSearch) && config?.webSearch?.enabled !== false;
+      Boolean(webSearchProvider) && config?.webSearch?.enabled !== false;
     const tools = TOOL_DEFINITIONS.filter((tool) => {
       if (["send_face", "send_image"].includes(tool.function.name)) {
         return event.channel === "local" || event.channel === "onebot";
@@ -1156,6 +1425,9 @@ export class Engine {
   async _runAI(event, config, historyOverride, options = {}) {
     const signal = options.signal ?? null;
     if (signal?.aborted) throw cancelledError();
+    const scope = options.stage3Scope ?? null;
+    const support = scope?.support ?? null;
+    const webSearch = scope?.webSearch ?? this.webSearch;
     const conversationKey = this._conversationKey(event);
     const stateKey = conversationStateKey(event);
     const memoryKey = this._memoryKey(event, config);
@@ -1530,17 +1802,70 @@ export class Engine {
       if (signal?.aborted) throw cancelledError();
       let reply;
       try {
-        reply = await this.chat({
+        const chatFn =
+          scope && typeof scope.chat === "function" ? scope.chat : this.chat;
+        reply = await chatFn({
           config: config.ai,
           messages,
           imageUrls: round === 0 ? inputImages : [],
-          tools: this._toolsFor(event, config),
+          tools:
+            support?.allowTools === false
+              ? []
+              : this._toolsFor(event, config, scope),
           timeoutMs: 30000,
           fetchImpl: this.services.fetchImpl,
           signal,
         });
       } catch (error) {
         if (isCancelled(error, signal)) throw error;
+        const blockedCode =
+          typeof error?.code === "string" &&
+          (error.code.startsWith("STAGE3_") ||
+            error.code === "DEBUG_SESSION_INVALID");
+        if (blockedCode) {
+          // 暂停/接管/恢复/调试失效等门禁错误不得用本地文案偷发。
+          return {
+            text: "",
+            faces,
+            images: replyImages,
+            suppressed: true,
+            reason: error.code,
+          };
+        }
+        const dangerFallback =
+          !execution.attempted &&
+          support &&
+          (support.level === "ambiguous_danger" ||
+            support.level === "direct_danger") &&
+          typeof support.fallbackText === "string" &&
+          support.fallbackText.trim();
+        if (dangerFallback) {
+          const text = support.fallbackText.trim();
+          return {
+            text,
+            faces,
+            images: replyImages,
+            stickerOnly: false,
+            stage3Support: "local_fallback",
+            turn: this._turnFor({
+              conversationKey,
+              stateKey,
+              userText: event.text,
+              assistantText: text,
+              memoryKey,
+              history,
+              config,
+              event,
+              explicitRemembered: rememberedThisTurn,
+              stateReview: null,
+              styleFlags: null,
+              access,
+              sourceSnapshot,
+              evidenceSnapshot,
+              evidenceKeys,
+            }),
+          };
+        }
         const vision =
           inputImages.length > 0 && [400, 404, 415, 422].includes(error?.status);
         const result = {
@@ -1568,7 +1893,10 @@ export class Engine {
           modelText || actionResults.join("\n") || "我暂时没有可回复的内容。";
         const actionExecuted =
           toolCalls > 0 || execution.attempted || Boolean(event.qzoneCommentResult);
-        const silenceAllowed = !actionExecuted && this._silenceAllowed(event);
+        const silenceAllowed =
+          !actionExecuted &&
+          support?.style?.noDeliberateSilence !== true &&
+          this._silenceAllowed(event);
         const previousStyle = shortState?.styleMetrics ?? {};
         const pendingStickerRepeat =
           previousStyle.recent_sticker_repeat === true &&
@@ -1590,6 +1918,7 @@ export class Engine {
               draftText,
               signal,
               styleFlags,
+              scope,
             });
         const reviewed = this._reviewedReply(
           stateReview,
@@ -1659,7 +1988,7 @@ export class Engine {
               throw new Error(`本轮联网调用次数已达上限（${maxWebCalls}）`);
             }
             webCalls += 1;
-            if (!this.webSearch || config.webSearch?.enabled === false) {
+            if (!webSearch || config.webSearch?.enabled === false) {
               throw new Error("联网搜索未启用或不可用");
             }
             if (call.name === "web_search" && config.webSearch?.searchEnabled === false) {
@@ -1678,7 +2007,7 @@ export class Engine {
               const configuredMax = Number.isInteger(config.webSearch?.maxResults)
                 ? config.webSearch.maxResults
                 : 5;
-              const result = await this.webSearch.search({
+              const result = await webSearch.search({
                 query: args.query,
                 count: Math.min(args.count, configuredMax),
                 oriQuestion: event.text,
@@ -1691,7 +2020,7 @@ export class Engine {
                     hint: "没有搜到相关结果。请如实说没查到，不要猜测或编造。",
                   };
             } else {
-              content = await this.webSearch.fetch({ url: args.url, signal });
+              content = await webSearch.fetch({ url: args.url, signal });
             }
           } else if (call.name === "recall") {
             recallUsed = true;
@@ -1710,7 +2039,15 @@ export class Engine {
               );
             }
           } else if (call.name === "remember") {
-            if (!readAllowed) {
+            const stage3LearnAllowed = !scope
+              ? true
+              : await this._stage3CanLearn({ scope, supportLocal: false });
+            if (!stage3LearnAllowed) {
+              content = {
+                ok: false,
+                error: "当前处于调试或来源已失效，本次不写入长期记忆。",
+              };
+            } else if (!readAllowed) {
               content = { ok: false, error: "当前没有写入记忆的权限。" };
             } else {
               const audience = this.readGate
@@ -1731,7 +2068,9 @@ export class Engine {
                 ? { ok: true, id: memory.id, status: memory.status ?? "confirmed" }
                 : { ok: false, error: "没有可核验的来源，未保存这条记忆。" };
             }
-            actionResults.push("已写入一条长期记忆。");
+            if (stage3LearnAllowed) {
+              actionResults.push("已写入一条长期记忆。");
+            }
           } else if (call.name === "send_face") {
             if (event.channel !== "local" && event.channel !== "onebot") {
               throw new Error("当前通道不支持发送表情");
@@ -1820,6 +2159,7 @@ export class Engine {
               () => this.services.like(args.userId, args.times),
               execution,
               { targetUserId: args.userId },
+              scope,
             );
             actionResults.push("已提交点赞操作。");
           } else if (call.name === "publish_qzone") {
@@ -1835,6 +2175,7 @@ export class Engine {
                 }),
               execution,
               { text: args.text },
+              scope,
             );
             actionResults.push("已提交空间动态。");
           }
@@ -1921,8 +2262,8 @@ export class Engine {
     };
   }
 
-  async _runExternalAction(event, action, invoke, execution, details = {}) {
-    const config = await this.getConfig();
+  async _runExternalAction(event, action, invoke, execution, details = {}, scope = null) {
+    const config = scope?.config ?? (await this.getConfig());
     if (!this._allowedConversation(event, config.policy)) {
       throw new Error("当前用户或会话不在允许名单内");
     }
@@ -1963,6 +2304,9 @@ export class Engine {
       throw new Error("点赞目标不在允许用户名单内");
     }
 
+    if (scope && typeof scope.beforeSideEffect === "function") {
+      await scope.beforeSideEffect();
+    }
     const actor = safeKey([event.channel, event.userId]);
     const now = Date.now();
     const last = this._lastActionAt.get(actor) ?? 0;
@@ -2054,6 +2398,8 @@ export class Engine {
       ? await this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
       : true;
     turn.stale = !accessOk;
+    const stage3Entry = this._stage3TurnEntry(turn);
+    const learningAllowed = await this._stage3CanLearn(stage3Entry);
     const messages = [];
     const sourceEventIds = eventSourceIds(turn.event);
     if (sourceEventIds.length) {
@@ -2072,22 +2418,36 @@ export class Engine {
     }
     if (messages.length) {
       await this.store.append(turn.conversationKey, messages);
-      await this._recordUnderstanding(
-        turn.event,
-        messages.map((message) => ({ role: message.role, content: message.content })),
-        {
-          access: turn.access,
-          sourceSnapshot: turn.evidenceSnapshot ?? turn.sourceSnapshot,
-          verifySnapshot: turn.sourceSnapshot
-            ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
-            : null,
-        },
-      );
+      if (learningAllowed) {
+        await this._recordUnderstanding(
+          turn.event,
+          messages.map((message) => ({ role: message.role, content: message.content })),
+          {
+            access: turn.access,
+            sourceSnapshot: turn.evidenceSnapshot ?? turn.sourceSnapshot,
+            verifySnapshot: turn.sourceSnapshot
+              ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
+              : null,
+          },
+        );
+      }
+    }
+
+    if (hasAssistant && accessOk) {
+      await this._applyRelationshipTurn(turn, {
+        entry: stage3Entry,
+        learningAllowed,
+      });
     }
     turn.committed = true;
     const cached = this._dedupe.get(this._requestKey(turn.event));
     if (cached?.turn) cached.turn.committed = true;
-    if (accessOk && (turn.stateReview || turn.styleFlags) && this.conversationState) {
+    if (
+      accessOk &&
+      learningAllowed &&
+      (turn.stateReview || turn.styleFlags) &&
+      this.conversationState
+    ) {
       try {
         await this.conversationState.updateTurn({
           conversationKey: turn.stateKey,
@@ -2106,7 +2466,7 @@ export class Engine {
         this._logWarning("保存会话短期状态失败");
       }
     }
-    if (hasAssistant && accessOk) {
+    if (hasAssistant && accessOk && learningAllowed) {
       const evidenceKeys =
         Array.isArray(turn.evidenceKeys) && turn.evidenceKeys.length
           ? turn.evidenceKeys
@@ -2167,6 +2527,8 @@ export class Engine {
         ? await this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
         : true;
       turn.stale = !accessOk;
+      const stage3Entry = this._stage3TurnEntry(turn);
+      const learningAllowed = await this._stage3CanLearn(stage3Entry);
       const messages = [];
       const firstCommit = !turn.committed;
       if (firstCommit) {
@@ -2195,17 +2557,19 @@ export class Engine {
       }
       if (messages.length) {
         await this.store.append(turn.conversationKey, messages);
-        await this._recordUnderstanding(
-          turn.event,
-          messages.map((message) => ({ role: message.role, content: message.content })),
-          {
-            access: turn.access,
-            sourceSnapshot: turn.evidenceSnapshot ?? turn.sourceSnapshot,
-            verifySnapshot: turn.sourceSnapshot
-              ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
-              : null,
-          },
-        );
+        if (learningAllowed) {
+          await this._recordUnderstanding(
+            turn.event,
+            messages.map((message) => ({ role: message.role, content: message.content })),
+            {
+              access: turn.access,
+              sourceSnapshot: turn.evidenceSnapshot ?? turn.sourceSnapshot,
+              verifySnapshot: turn.sourceSnapshot
+                ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
+                : null,
+            },
+          );
+        }
       }
       if (firstCommit) turn.committed = true;
       if (assistant && accessOk) {
@@ -2221,8 +2585,19 @@ export class Engine {
         cached.turn.deliveredAssistantCount = turn.deliveredAssistantCount;
         cached.turn.deliveredUserSupplementCount = turn.deliveredUserSupplementCount;
       }
+      if (assistant && accessOk) {
+        await this._applyRelationshipTurn(turn, {
+          entry: stage3Entry,
+          learningAllowed,
+        });
+      }
       if (!final) return true;
-      if (accessOk && (turn.stateReview || turn.styleFlags) && this.conversationState) {
+      if (
+        accessOk &&
+        learningAllowed &&
+        (turn.stateReview || turn.styleFlags) &&
+        this.conversationState
+      ) {
         try {
           await this.conversationState.updateTurn({
             conversationKey: turn.stateKey,
@@ -2241,7 +2616,7 @@ export class Engine {
           this._logWarning("保存会话短期状态失败");
         }
       }
-      if (accessOk && (turn.deliveredAssistantCount ?? 0) > 0) {
+      if (accessOk && learningAllowed && (turn.deliveredAssistantCount ?? 0) > 0) {
         const evidenceKeys =
           Array.isArray(turn.evidenceKeys) && turn.evidenceKeys.length
             ? turn.evidenceKeys

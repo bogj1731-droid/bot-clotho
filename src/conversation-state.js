@@ -281,7 +281,7 @@ function normalizeConversation(raw) {
 function normalizeProfile(raw) {
   if (!isPlainObject(raw)) return null;
   const relationship = isPlainObject(raw.relationship) ? raw.relationship : {};
-  return {
+  const normalized = {
     relationship: {
       level: clamp(finite(relationship.level, 0), 0, 1),
       lastInteractionAt: isoTime(relationship.lastInteractionAt),
@@ -297,6 +297,18 @@ function normalizeProfile(raw) {
     updatedAt: isoTime(raw.updatedAt),
     expiresAt: isoTime(raw.expiresAt),
   };
+  // stage3 投影/迁移留痕；只保留合法数值，不回写身份明文。
+  if (Number.isFinite(relationship.legacyLevel)) {
+    normalized.relationship.legacyLevel = clamp(relationship.legacyLevel, 0, 1);
+  }
+  if (Number.isFinite(relationship.canonicalCloseness)) {
+    normalized.relationship.canonicalCloseness = clamp(
+      relationship.canonicalCloseness,
+      0,
+      100,
+    );
+  }
+  return normalized;
 }
 
 function normalizeGlobal(raw) {
@@ -638,6 +650,21 @@ export function personStateKey(event, config = {}) {
   return hashedId(["person-profile-v1", ...identity]);
 }
 
+/**
+ * 关系服务使用的可信身份主体；与 personStateKey 使用同一 identityLinks 语义。
+ * 返回 null 表示当前事件没有可登记的关系主体。
+ */
+export function relationshipSubject(event, config = {}) {
+  if (!event || typeof event.channel !== "string") return null;
+  const mapped = config?.identityLinks?.[`${event.channel}:${event.userId}`];
+  const id =
+    typeof mapped === "string" && mapped.trim()
+      ? mapped.trim()
+      : String(event.userId ?? "").trim();
+  if (!id) return null;
+  return { type: "user", id };
+}
+
 function contextVisibilityKey(event) {
   return event.scope === "group"
     ? hashedId(["conversation-visibility-v1", event.channel, "group", event.groupId])
@@ -749,17 +776,138 @@ export function normalizeConversationReview(raw, currentUser = "") {
 }
 
 export class ConversationState {
-  constructor({ root, logger = console, sources = null }) {
+  constructor({ root, logger = console, sources = null, stage3 = null }) {
     if (typeof root !== "string" || !root.trim()) {
       throw new TypeError("root 必须是非空路径");
+    }
+    if (
+      stage3 !== null &&
+      stage3 !== undefined &&
+      (typeof stage3.captureWork !== "function" ||
+        typeof stage3.canLearn !== "function")
+    ) {
+      throw new TypeError("stage3 必须提供 captureWork/canLearn");
     }
     this.root = path.resolve(root);
     this.file = path.join(this.root, FILE);
     this.logger = logger;
     this.sources = sources;
+    this.stage3 = stage3 ?? null;
     this.data = emptyData();
     this._queue = Promise.resolve();
     this._initialized = null;
+  }
+
+  _turnOrigin({ event = null, access = null, origin = null } = {}) {
+    if (origin) return origin;
+    if (!this.stage3) return null;
+    const current =
+      typeof this.stage3.currentWork === "function"
+        ? this.stage3.currentWork()
+        : null;
+    if (current?.origin) return current.origin;
+    return this.stage3.captureWork({
+      type: "passive",
+      ...(event ? { event } : {}),
+      ...(access ? { access } : {}),
+    });
+  }
+
+  async _canLearnTurn(origin) {
+    if (!this.stage3 || !origin) return true;
+    try {
+      return (await this.stage3.canLearn(origin)) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 新关系服务为权威来源；这里只读投影，不写回关系库。
+   * known 表示该 ownerKey 注入前已有实质交往，迁移时据此避免重开初见印象。
+   */
+  async _canonicalRelationship(event, config, existingProfile) {
+    const relationships = this.stage3?.relationships;
+    if (!relationships || typeof relationships.get !== "function") return null;
+    const subject = relationshipSubject(event, config);
+    if (!subject) return null;
+    const known = Boolean(
+      existingProfile &&
+        (Number(existingProfile.relationship?.lastInteractionAt) > 0 ||
+          (Array.isArray(existingProfile.sourceKeys) &&
+            existingProfile.sourceKeys.length > 0)),
+    );
+    try {
+      const result = await relationships.get(subject, { known });
+      return result?.ok ? result.value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 把旧 JSON 里已有实质交往的联系人接续为新关系服务的 known 主体。
+   * 纯业务幂等：不改分数、不写 relationship_changes、不重开已关闭的印象窗口。
+   * 默认不能从 ownerKey 反推身份，需组装侧提供 resolveSubject 或 subjects 映射。
+   */
+  async migrateKnownContacts({
+    relationships = this.stage3?.relationships ?? null,
+    resolveSubject = null,
+    subjects = null,
+    limit = 200,
+  } = {}) {
+    await this.init();
+    if (!relationships || typeof relationships.get !== "function") {
+      return {
+        ok: false,
+        code: "NO_RELATIONSHIP_SERVICE",
+        checked: 0,
+        known: 0,
+        skipped: 0,
+        errors: 0,
+      };
+    }
+    const entries = Object.entries(this.data.profiles).slice(
+      0,
+      Number.isInteger(limit) && limit > 0 ? limit : 200,
+    );
+    let checked = 0;
+    let known = 0;
+    let skipped = 0;
+    let errors = 0;
+    for (const [ownerKey, profile] of entries) {
+      if (
+        !profile ||
+        !(
+          Number(profile.relationship?.lastInteractionAt) > 0 ||
+          (Array.isArray(profile.sourceKeys) && profile.sourceKeys.length > 0)
+        )
+      ) {
+        skipped += 1;
+        continue;
+      }
+      let subject = subjects?.[ownerKey] ?? null;
+      if (!subject && typeof resolveSubject === "function") {
+        try {
+          subject = await resolveSubject({ ownerKey, profile });
+        } catch {
+          subject = null;
+        }
+      }
+      if (!subject || subject.type !== "user" || !subject.id) {
+        skipped += 1;
+        continue;
+      }
+      checked += 1;
+      try {
+        const result = await relationships.get(subject, { known: true });
+        if (result?.ok) known += 1;
+        else errors += 1;
+      } catch {
+        errors += 1;
+      }
+    }
+    return { ok: true, checked, known, skipped, errors };
   }
 
   async _artifactCurrent(artifactId) {
@@ -998,12 +1146,23 @@ export class ConversationState {
     sourceSnapshot = null,
     sources = this.sources,
     verify = null,
+    origin = null,
   }) {
     await this.init();
     if (!HASHED_KEY.test(conversationKey)) {
       throw new TypeError("conversationKey 无效");
     }
     if (!review && !styleFlags) return false;
+    let turnOrigin = null;
+    if (this.stage3) {
+      try {
+        // 优先用调用方在调度点捕获的 origin；否则取当前轮作用域/即时捕获。
+        turnOrigin = this._turnOrigin({ event, access, origin });
+      } catch {
+        return false;
+      }
+      if (!(await this._canLearnTurn(turnOrigin))) return false;
+    }
     if (verify) {
       try {
         if (!(await verify())) return false;
@@ -1233,8 +1392,9 @@ export class ConversationState {
         const eventWarmth = explicitWarmth(currentUserText);
         const eventNicknameAccepted = explicitNicknameAccepted(currentUserText);
         const reviewProfile = review?.profile ?? {};
+        const existingProfile = this.data.profiles[ownerKey] ?? null;
         const profile = structuredClone(
-          this.data.profiles[ownerKey] ?? {
+          existingProfile ?? {
             relationship: {
               level: 0,
               lastInteractionAt: 0,
@@ -1247,17 +1407,42 @@ export class ConversationState {
             expiresAt: now + bounds.profileTtlMs,
           },
         );
-        const today = dayKey(now);
-        if (profile.relationship.lastInteractionDay !== today) {
-          profile.relationship.level = clamp(profile.relationship.level + 0.02, 0, 1);
-          profile.relationship.lastInteractionDay = today;
-        }
-        if (
-          eventWarmth &&
-          now - profile.relationship.lastWarmthAt >= 6 * 60 * 60 * 1000
-        ) {
-          profile.relationship.level = clamp(profile.relationship.level + 0.015, 0, 1);
-          profile.relationship.lastWarmthAt = now;
+        if (this.stage3) {
+          // 注入新关系服务后旧 JSON 不再独立每日/warmth 增分；
+          // 只把关系服务视图投影成旧的 level/label 只读兼容字段。
+          const canonical = await this._canonicalRelationship(
+            event,
+            config,
+            existingProfile,
+          );
+          if (canonical && Number.isFinite(Number(canonical.closeness))) {
+            if (!Number.isFinite(profile.relationship.legacyLevel)) {
+              profile.relationship.legacyLevel = profile.relationship.level;
+            }
+            profile.relationship.canonicalCloseness = clamp(
+              Number(canonical.closeness),
+              0,
+              100,
+            );
+            profile.relationship.level = clamp(
+              Number(canonical.closeness) / 100,
+              0,
+              1,
+            );
+          }
+        } else {
+          const today = dayKey(now);
+          if (profile.relationship.lastInteractionDay !== today) {
+            profile.relationship.level = clamp(profile.relationship.level + 0.02, 0, 1);
+            profile.relationship.lastInteractionDay = today;
+          }
+          if (
+            eventWarmth &&
+            now - profile.relationship.lastWarmthAt >= 6 * 60 * 60 * 1000
+          ) {
+            profile.relationship.level = clamp(profile.relationship.level + 0.015, 0, 1);
+            profile.relationship.lastWarmthAt = now;
+          }
         }
         if (eventNicknameAccepted) {
           profile.preferences = [...new Set([...profile.preferences, "gentle_tone"])];
