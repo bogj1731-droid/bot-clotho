@@ -121,6 +121,30 @@ export const defaultConfig = deepFreeze({
     reasoningEffort: "high",
     historyMessages: 30,
   },
+  generation: {
+    maxConcurrent: 2,
+    maxOutputTokens: 1024,
+  },
+  budget: {
+    currency: null,
+    dailyLimitMicros: null,
+    supportReserveMicros: 0,
+    maxRequestsPerDay: null,
+    maxTokensPerDay: null,
+    prices: {
+      chat: {
+        inputMicrosPerMillionTokens: null,
+        outputMicrosPerMillionTokens: null,
+        imageMicrosPerCall: null,
+        imageTokensPerCall: null,
+      },
+      webSearch: {
+        searchMicrosPerCall: null,
+        fetchMicrosPerCall: null,
+      },
+      models: {},
+    },
+  },
   qq: {
     enabled: false,
     appId: "",
@@ -299,11 +323,164 @@ function validateCollection(collection) {
   collection.routes.forEach(assertCollectionRoute);
 }
 
+const BUDGET_PRICE_FIELDS = Object.freeze([
+  "inputMicrosPerMillionTokens",
+  "outputMicrosPerMillionTokens",
+  "imageMicrosPerCall",
+  "imageTokensPerCall",
+]);
+
+function assertOptionalNonNegativeInteger(value, label) {
+  if (value === null) return;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`${label} 必须是非负安全整数或 null`);
+  }
+}
+
+function assertOptionalPrice(value, label) {
+  if (value === null) return;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new TypeError(`${label} 必须是非负有限数字或 null`);
+  }
+}
+
+function assertPriceShape(price, label, { allowPartial = false } = {}) {
+  if (!isPlainObject(price)) throw new TypeError(`${label} 必须是对象`);
+  for (const key of Object.keys(price)) {
+    if (!BUDGET_PRICE_FIELDS.includes(key)) {
+      throw new TypeError(`${label} 不支持字段 ${key}`);
+    }
+  }
+  if (!allowPartial) {
+    for (const key of BUDGET_PRICE_FIELDS) {
+      if (!(key in price)) throw new TypeError(`${label}.${key} 缺失`);
+    }
+  }
+  for (const key of BUDGET_PRICE_FIELDS) {
+    if (!(key in price)) continue;
+    if (key === "imageTokensPerCall") {
+      assertOptionalNonNegativeInteger(price[key], `${label}.${key}`);
+    } else {
+      assertOptionalPrice(price[key], `${label}.${key}`);
+    }
+  }
+}
+
+function validateGenerationAndBudget(config) {
+  const generation = config.generation;
+  if (!isPlainObject(generation)) throw new TypeError("generation 必须是对象");
+  for (const key of Object.keys(generation)) {
+    if (key !== "maxConcurrent" && key !== "maxOutputTokens") {
+      throw new TypeError(`generation 不支持字段 ${key}`);
+    }
+  }
+  if (
+    !Number.isInteger(generation.maxConcurrent) ||
+    generation.maxConcurrent < 1 ||
+    generation.maxConcurrent > 8
+  ) {
+    throw new TypeError("generation.maxConcurrent 必须是 1..8 的整数");
+  }
+  if (
+    !Number.isInteger(generation.maxOutputTokens) ||
+    generation.maxOutputTokens < 128 ||
+    generation.maxOutputTokens > 8192
+  ) {
+    throw new TypeError("generation.maxOutputTokens 必须是 128..8192 的整数");
+  }
+
+  const budget = config.budget;
+  if (!isPlainObject(budget)) throw new TypeError("budget 必须是对象");
+  for (const key of Object.keys(budget)) {
+    if (
+      ![
+        "currency",
+        "dailyLimitMicros",
+        "supportReserveMicros",
+        "maxRequestsPerDay",
+        "maxTokensPerDay",
+        "prices",
+      ].includes(key)
+    ) {
+      throw new TypeError(`budget 不支持字段 ${key}`);
+    }
+  }
+  if (budget.currency !== null && !/^[A-Z]{3,10}$/.test(String(budget.currency))) {
+    throw new TypeError("budget.currency 必须是 3..10 位大写字母或 null");
+  }
+  for (const key of ["dailyLimitMicros", "supportReserveMicros"]) {
+    assertOptionalNonNegativeInteger(budget[key], `budget.${key}`);
+  }
+  for (const key of ["maxRequestsPerDay", "maxTokensPerDay"]) {
+    assertOptionalNonNegativeInteger(budget[key], `budget.${key}`);
+  }
+  if (
+    budget.dailyLimitMicros !== null &&
+    budget.supportReserveMicros > budget.dailyLimitMicros
+  ) {
+    throw new TypeError("budget.supportReserveMicros 不能大于 dailyLimitMicros");
+  }
+  if (!isPlainObject(budget.prices)) throw new TypeError("budget.prices 必须是对象");
+  for (const key of Object.keys(budget.prices)) {
+    if (!["chat", "webSearch", "models"].includes(key)) {
+      throw new TypeError(`budget.prices 不支持字段 ${key}`);
+    }
+  }
+  assertPriceShape(budget.prices.chat, "budget.prices.chat");
+  if (!isPlainObject(budget.prices.webSearch)) {
+    throw new TypeError("budget.prices.webSearch 必须是对象");
+  }
+  for (const key of Object.keys(budget.prices.webSearch)) {
+    if (key !== "searchMicrosPerCall" && key !== "fetchMicrosPerCall") {
+      throw new TypeError(`budget.prices.webSearch 不支持字段 ${key}`);
+    }
+  }
+  for (const key of ["searchMicrosPerCall", "fetchMicrosPerCall"]) {
+    assertOptionalPrice(budget.prices.webSearch[key], `budget.prices.webSearch.${key}`);
+  }
+  if (!isPlainObject(budget.prices.models)) {
+    throw new TypeError("budget.prices.models 必须是对象");
+  }
+  for (const [model, price] of Object.entries(budget.prices.models)) {
+    if (!model.trim() || model.length > 200) {
+      throw new TypeError("budget.prices.models 的模型名必须是 1..200 字符");
+    }
+    assertPriceShape(price, `budget.prices.models.${model}`, { allowPartial: true });
+  }
+
+  const chat = budget.prices.chat;
+  const hasChatPrice =
+    chat.inputMicrosPerMillionTokens !== null ||
+    chat.outputMicrosPerMillionTokens !== null ||
+    chat.imageMicrosPerCall !== null;
+  const hasWebPrice =
+    budget.prices.webSearch.searchMicrosPerCall !== null ||
+    budget.prices.webSearch.fetchMicrosPerCall !== null;
+  const hasModelPrice = Object.values(budget.prices.models).some((price) =>
+    BUDGET_PRICE_FIELDS.some((field) => price[field] !== null && price[field] !== undefined),
+  );
+  if ((hasChatPrice || hasWebPrice || hasModelPrice) && budget.currency === null) {
+    throw new TypeError("配置了价格时必须设置 budget.currency，否则无法结算未知费用");
+  }
+  if (budget.dailyLimitMicros !== null) {
+    if (budget.currency === null) {
+      throw new TypeError("配置了 budget.dailyLimitMicros 时必须设置 budget.currency");
+    }
+    if (chat.inputMicrosPerMillionTokens === null || chat.outputMicrosPerMillionTokens === null) {
+      throw new TypeError(
+        "配置了 budget.dailyLimitMicros 时必须配置输入/输出 token 价格，否则所有请求都会 PRICE_UNKNOWN",
+      );
+    }
+  }
+}
+
 function validateConfig(config) {
   for (const key of [
     "port",
     "inputDelayMs",
     "maxToolCallsPerTurn",
+    "generation",
+    "budget",
     "ai",
     "qq",
     "onebot",
@@ -794,6 +971,7 @@ function validateConfig(config) {
   if (!["ignore", "reject"].includes(config.friendRequests.denyAction)) {
     throw new TypeError("friendRequests.denyAction 必须是 ignore 或 reject");
   }
+  validateGenerationAndBudget(config);
   if (typeof config.demo !== "boolean") {
     throw new TypeError("demo 必须是布尔值");
   }

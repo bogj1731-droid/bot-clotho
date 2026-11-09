@@ -22,6 +22,18 @@ import {
   mainSql as listsMainSql,
   yearSql as listsYearSql,
 } from "./migrations/005-lists.js";
+import {
+  mainSql as budgetMainSql,
+  yearSql as budgetYearSql,
+} from "./migrations/006-budget.js";
+import {
+  mainSql as rhythmMainSql,
+  yearSql as rhythmYearSql,
+} from "./migrations/007-rhythm-relationships.js";
+import {
+  mainSql as actionsMainSql,
+  yearSql as actionsYearSql,
+} from "./migrations/008-actions.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -48,6 +60,21 @@ const MIGRATIONS = Object.freeze([
     version: 5,
     mainSql: listsMainSql,
     yearSql: listsYearSql,
+  }),
+  Object.freeze({
+    version: 6,
+    mainSql: budgetMainSql,
+    yearSql: budgetYearSql,
+  }),
+  Object.freeze({
+    version: 7,
+    mainSql: rhythmMainSql,
+    yearSql: rhythmYearSql,
+  }),
+  Object.freeze({
+    version: 8,
+    mainSql: actionsMainSql,
+    yearSql: actionsYearSql,
   }),
 ]);
 

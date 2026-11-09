@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 
 import { publicConfig } from "./config.js";
 import { redactSecrets } from "./adapters/shared.js";
+import { assertRoute } from "./core/contracts.js";
+import { routeKey } from "./core/keys.js";
 import { MEMORY_TYPES } from "./store.js";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -171,6 +173,15 @@ async function readJsonBody(req, limit = MAX_JSON_BYTES) {
     return JSON.parse(text);
   } catch {
     throw new RequestError(400, "JSON 格式错误", "BAD_JSON");
+  }
+}
+
+async function readOptionalJsonBody(req, limit = MAX_JSON_BYTES) {
+  try {
+    return await readJsonBody(req, limit);
+  } catch (error) {
+    if (error instanceof RequestError && error.code === "EMPTY_BODY") return {};
+    throw error;
   }
 }
 
@@ -496,6 +507,7 @@ export function createWebServer({
   reconnect,
   configChanged,
   governance = null,
+  debugSessions = null,
   logger = console,
 } = {}) {
   if (typeof root !== "string" || !root) throw new TypeError("root is required");
@@ -512,6 +524,14 @@ export function createWebServer({
     (!governance || typeof governance !== "object" || !governance.hub || !governance.identity || !governance.lists)
   ) {
     throw new TypeError("governance must provide hub, identity and lists");
+  }
+  if (
+    debugSessions !== null &&
+    (typeof debugSessions !== "object" ||
+      typeof debugSessions.start !== "function" ||
+      typeof debugSessions.status !== "function")
+  ) {
+    throw new TypeError("debugSessions must provide start/status");
   }
 
   async function handleGovernanceApi(req, res, route, requestUrl) {
@@ -757,6 +777,56 @@ export function createWebServer({
     return false;
   }
 
+  const debugErrorStatus = (code) => {
+    if (code === "SESSION_NOT_FOUND") return 404;
+    if (["SESSION_ACTIVE", "SESSION_BUSY", "SESSION_EXPIRED", "INVALIDATION_FAILED"].includes(code)) {
+      return 409;
+    }
+    return 400;
+  };
+
+  const debugRespond = (res, result, status = 200) => {
+    if (!result || result.ok !== true) {
+      throw new RequestError(
+        debugErrorStatus(result?.code),
+        result?.message ?? "debug 操作失败",
+        result?.code ?? "DEBUG_FAILED",
+      );
+    }
+    const value = result.value ?? null;
+    sendJson(res, status, plainObject(value) ? { ok: true, ...value } : { ok: true, value });
+    return true;
+  };
+
+  const requireDebugSessions = () => {
+    if (!debugSessions) {
+      throw new RequestError(503, "debug 模块不可用", "DEBUG_UNAVAILABLE");
+    }
+    return debugSessions;
+  };
+
+  const debugScopeFrom = (body) => {
+    if (body.scope !== undefined) return body.scope;
+    if (body.route !== undefined) {
+      assertRoute(body.route);
+      return { type: "route", routeIds: [routeKey(body.route)] };
+    }
+    if (typeof body.routeId === "string" && body.routeId.trim()) {
+      return { type: "route", routeIds: [body.routeId.trim()] };
+    }
+    return undefined;
+  };
+
+  const debugIsActive = async () => {
+    if (!debugSessions) return false;
+    try {
+      const result = await debugSessions.status();
+      return Boolean(result?.ok && (result.value?.active || result.value?.closing));
+    } catch {
+      return false;
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
       const requestUrl = new URL(req.url, "http://127.0.0.1");
@@ -782,6 +852,9 @@ export function createWebServer({
           safeStatus(qzone),
           safeStatus(autonomy),
         ]);
+        const debugStatus = debugSessions
+          ? ((await debugSessions.status())?.value ?? null)
+          : null;
         sendJson(res, 200, {
           server: {
             state: "running",
@@ -806,6 +879,7 @@ export function createWebServer({
           qzone: statuses[3],
           autonomy: statuses[4],
           engine: statuses[0],
+          debug: debugStatus,
           note: "仅监听 127.0.0.1；连接与发布状态均来自实际适配器。",
         });
         return;
@@ -952,12 +1026,79 @@ export function createWebServer({
         return;
       }
 
+      if (route === "/api/debug/status" && req.method === "GET") {
+        debugRespond(res, await requireDebugSessions().status());
+        return;
+      }
+
+      if (route === "/api/debug/start" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (!plainObject(body)) {
+          throw new RequestError(400, "debug 启动请求必须是对象", "VALIDATION_ERROR");
+        }
+        const result = await requireDebugSessions().start({
+          scope: debugScopeFrom(body),
+          durationMinutes: body.durationMinutes,
+          ignoreCost: body.ignoreCost,
+          overrides: body.overrides,
+        });
+        debugRespond(res, result, 201);
+        return;
+      }
+
+      const debugStopMatch = /^\/api\/debug\/([^/]+)\/stop$/u.exec(route);
+      if (debugStopMatch && req.method === "POST") {
+        let sessionId;
+        try {
+          sessionId = decodeURIComponent(debugStopMatch[1]);
+        } catch {
+          throw new RequestError(400, "debug 会话 ID 无效", "VALIDATION_ERROR");
+        }
+        const body = await readOptionalJsonBody(req);
+        if (!plainObject(body)) {
+          throw new RequestError(400, "debug 停止请求必须是对象", "VALIDATION_ERROR");
+        }
+        const result = await requireDebugSessions().stop(sessionId, {
+          reason: typeof body.reason === "string" ? body.reason : "manual",
+        });
+        debugRespond(res, result);
+        return;
+      }
+
+      const debugPatchMatch = /^\/api\/debug\/([^/]+)$/u.exec(route);
+      if (debugPatchMatch && req.method === "PATCH") {
+        let sessionId;
+        try {
+          sessionId = decodeURIComponent(debugPatchMatch[1]);
+        } catch {
+          throw new RequestError(400, "debug 会话 ID 无效", "VALIDATION_ERROR");
+        }
+        const body = await readJsonBody(req);
+        if (!plainObject(body)) {
+          throw new RequestError(400, "debug 更新请求必须是对象", "VALIDATION_ERROR");
+        }
+        const changes = {};
+        for (const key of ["overrides", "ignoreCost", "durationMinutes"]) {
+          if (Object.hasOwn(body, key)) changes[key] = body[key];
+        }
+        const result = await requireDebugSessions().update(sessionId, changes);
+        debugRespond(res, result);
+        return;
+      }
+
       if (route === "/api/config" && req.method === "GET") {
         sendJson(res, 200, publicConfig(await getConfig()));
         return;
       }
 
       if (route === "/api/config" && req.method === "POST") {
+        if (await debugIsActive()) {
+          throw new RequestError(
+            409,
+            "debug 会话期间正常配置只读；请先停止 debug",
+            "DEBUG_CONFIG_LOCKED",
+          );
+        }
         const patch = await readJsonBody(req);
         if (!plainObject(patch)) {
           throw new RequestError(400, "配置更新必须是对象", "VALIDATION_ERROR");

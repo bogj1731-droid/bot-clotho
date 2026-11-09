@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 
 import { fail, ok } from "../core/contracts.js";
+import { routeFromConversationKey } from "../core/conversation.js";
 
 const AUDIT_JOB_KIND = "delivery_audit";
 const AUDIT_STATUSES = new Set(["sent", "failed", "unknown"]);
@@ -29,6 +30,25 @@ function isRecord(value) {
 
 function isNonEmptyString(value) {
   return typeof value === "string" && value.trim() !== "";
+}
+
+function matchesScope(routeId, scope) {
+  if (scope === null || scope === undefined) return true;
+  if (!isRecord(scope)) return false;
+  if (scope.type === "global") return true;
+  if (scope.type === "route") {
+    return Array.isArray(scope.routeIds) && scope.routeIds.includes(routeId);
+  }
+  if (scope.type === "account") {
+    const route = routeFromConversationKey(routeId);
+    return (
+      route !== null &&
+      route.platform === scope.platform &&
+      route.namespace === scope.namespace &&
+      route.botAccountId === scope.botAccountId
+    );
+  }
+  return false;
 }
 
 function newId(prefix) {
@@ -656,6 +676,45 @@ export class DeliveryRepository {
           )
           .run(Date.now(), ...routes);
         return ok({ cancelled: Number(result.changes), routeIds: routes });
+      }),
+    );
+  }
+
+  /**
+   * debug 撤权/接管：只取消所选 scope 下尚未开始的单元。sent/sending/unknown
+   * 保持真实回执，绝不改写。scope 为 null/global 时匹配全部 route。
+   *
+   * @param {{type: "route", routeIds: string[]}|{type: "account", platform: string, namespace: string, botAccountId: string}|{type: "global"}|null} scope
+   * @returns {Promise<{ok: true, value: {cancelled: number, routeIds: string[]}}>}
+   */
+  async cancelPendingForScope(scope) {
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const plans = db
+          .prepare(
+            `SELECT DISTINCT p.id AS plan_id, p.route_id AS route_id
+               FROM delivery_plans p
+               JOIN delivery_units u ON u.plan_id = p.id
+              WHERE u.status = 'pending'`,
+          )
+          .all();
+        const matched = plans.filter((plan) => matchesScope(plan.route_id, scope));
+        const planIds = matched.map((plan) => plan.plan_id);
+        const routeIds = [...new Set(matched.map((plan) => plan.route_id))].sort();
+        let cancelled = 0;
+        for (let offset = 0; offset < planIds.length; offset += 400) {
+          const chunk = planIds.slice(offset, offset + 400);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const result = db
+            .prepare(
+              `UPDATE delivery_units
+                  SET status = 'cancelled', updated_at = ?
+                WHERE status = 'pending' AND plan_id IN (${placeholders})`,
+            )
+            .run(Date.now(), ...chunk);
+          cancelled += Number(result.changes);
+        }
+        return ok({ cancelled, routeIds });
       }),
     );
   }

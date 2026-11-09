@@ -34,8 +34,22 @@ import { StickerLibrary } from "./stickers.js";
 import { Store } from "./store.js";
 import {
   eventSourceIds,
+  routeForEvent,
+  routeFromConversationKey,
   routeIdForEvent,
 } from "./core/conversation.js";
+import { ActionService } from "./hub/actions.js";
+import { BudgetService } from "./hub/budget.js";
+import {
+  createBudgetedChat,
+  createBudgetedWebSearch,
+} from "./hub/budgeted-calls.js";
+import { DebugController } from "./hub/debug-controller.js";
+import {
+  createEventRuntimeContext,
+  currentRuntimeContext,
+  runWithRuntimeContext,
+} from "./hub/runtime-context.js";
 import { IngressService } from "./hub/ingress.js";
 import { LocalChatService } from "./hub/local-chat.js";
 import {
@@ -484,6 +498,41 @@ async function main() {
   const recovery = await journal.recover();
   await journal.flushAudit();
 
+  // debug 会话在本进程内只存在内存；budgeted 包装通过 facade 读取当前
+  // controller，避免初始化顺序把早期调用变成“免费”。
+  const debugState = { current: null };
+  const budget = new BudgetService(storage, {
+    getPolicy: () => {
+      const context = currentRuntimeContext();
+      const config =
+        debugState.current && context?.route
+          ? debugState.current.effectiveConfig(getConfig(), context.route)
+          : getConfig();
+      const policy = config?.budget ?? {};
+      return {
+        currency: policy.currency ?? null,
+        dailyLimitMicros: policy.dailyLimitMicros ?? null,
+        supportReserveMicros: policy.supportReserveMicros ?? 0,
+        maxRequestsPerDay: policy.maxRequestsPerDay ?? null,
+        maxTokensPerDay: policy.maxTokensPerDay ?? null,
+      };
+    },
+  });
+  await budget.recover();
+  const budgetDebugFacade = {
+    isCurrent: (token) => debugState.current?.isCurrent(token) === true,
+    ignoreCostFor: (sessionId) =>
+      debugState.current?.ignoreCostFor(sessionId) === true,
+    effectiveConfig: (config, route) =>
+      debugState.current?.effectiveConfig(config, route) ?? config,
+  };
+  const budgetedChat = createBudgetedChat({
+    chat: aiChat,
+    budget,
+    getConfig,
+    debug: budgetDebugFacade,
+  });
+
   const identity = new IdentityService(storage);
   const sources = new SourceService(storage);
   const sourcesInit = await sources.init();
@@ -512,7 +561,7 @@ async function main() {
   const userUnderstanding = new UserUnderstanding({
     root: stateRoot,
     getConfig,
-    chat: aiChat,
+    chat: budgetedChat,
     logger,
     sources,
   });
@@ -602,6 +651,85 @@ async function main() {
   hub.registerRouteCancel(({ routeIds }) => {
     for (const routeId of routeIds) delivery.cancel(routeId);
   });
+
+  // 恢复门之前的最后一步：动作候选与预算遗留必须已经收敛，debug 只存在
+  // 内存中。顺序不能放到 setReady 之后，否则启动窗口内可能重放旧执行。
+  const activityRef = { current: null };
+  let actions = null;
+  const debugSessions = new DebugController({
+    onInvalidate: async ({ sessionId, scope, reason }) => {
+      const routeIds = new Set();
+      if (actions) {
+        const result = await actions.cancelForDebug({ sessionId, scope, reason });
+        if (result.ok) {
+          for (const routeId of result.value.routeIds ?? []) routeIds.add(routeId);
+        }
+      }
+      const pending = await journal.cancelPendingForScope(scope);
+      if (pending.ok) {
+        for (const routeId of pending.value.routeIds ?? []) routeIds.add(routeId);
+      }
+      for (const routeId of routeIds) delivery.cancel(routeId);
+      if (scope?.type === "global") {
+        for (const key of delivery._cancellations?.keys?.() ?? []) delivery.cancel(key);
+      }
+    },
+  });
+  debugState.current = debugSessions;
+  actions = new ActionService({
+    storage,
+    getConfig,
+    debug: debugSessions,
+    logger,
+    verifySources: async ({ sourceKeys }) => {
+      const result = await sources.sourceRecords(sourceKeys);
+      if (!result?.ok) {
+        return { ok: false, code: "SOURCE_INVALID", message: "来源查询失败" };
+      }
+      const active = new Set(
+        (Array.isArray(result.value?.sources) ? result.value.sources : [])
+          .filter((row) => row?.status === "active")
+          .map((row) => row.key),
+      );
+      const missing = sourceKeys.filter((key) => !active.has(key));
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          code: "SOURCE_INVALID",
+          message: `来源已删除或撤权：${missing[0]}`,
+        };
+      }
+      return { ok: true };
+    },
+    verifyAccess: async ({ routeId }) => {
+      const config = getConfig();
+      if (config?.policy?.paused === true) {
+        return { allowed: false, code: "ACCESS_DENIED", message: "全局已暂停" };
+      }
+      if (hub.isRouteBlocked(routeId)) {
+        return { allowed: false, code: "ACCESS_DENIED", message: "route 已阻断" };
+      }
+      return { allowed: true };
+    },
+    verifyTakeover: async ({ routeId }) => {
+      const tracker = activityRef.current;
+      if (!tracker) return { allowed: false, code: "TAKEOVER_UNKNOWN" };
+      const state = await tracker.get(routeId);
+      if (!state?.ok) return { allowed: false, code: "TAKEOVER_UNKNOWN" };
+      if (state.value?.mode === "takeover") {
+        return {
+          allowed: false,
+          code: "TAKEOVER_ACTIVE",
+          message: "该 route 已被人工接管",
+        };
+      }
+      return { allowed: true };
+    },
+  });
+  const actionsRecovery = await actions.recover();
+  if (!actionsRecovery.ok) {
+    throw new Error(`动作候选恢复失败：${actionsRecovery.message ?? actionsRecovery.code}`);
+  }
   gate.setReady(true);
   const ingress = new IngressService({
     ledger: store.ledger,
@@ -611,11 +739,18 @@ async function main() {
       return canCollectEvent(getConfig(), event);
     },
   });
-  const webSearch = new WebSearchClient({ getConfig, logger });
+  const webSearchClient = new WebSearchClient({ getConfig, logger });
+  const webSearch = createBudgetedWebSearch({
+    client: webSearchClient,
+    budget,
+    getConfig,
+    debug: debugSessions,
+  });
   const chatExit = new ChatExitManager({ root: stateRoot, logger });
   await chatExit.init();
   const activity = new ChatActivityTracker({ root: stateRoot, logger });
   await activity.init();
+  activityRef.current = activity;
   const stickers = new StickerLibrary({
     root: stateRoot,
     getConfig,
@@ -749,7 +884,12 @@ async function main() {
       safeLog(logger, "warn", `启动期空间草稿删除投影失败：${error?.message ?? error}`);
     }
   }
-  const memory = new MemoryManager({ getConfig, store, logger });
+  const memory = new MemoryManager({
+    getConfig,
+    store,
+    logger,
+    chat: budgetedChat,
+  });
   let autonomy = null;
   let idleExit = null;
   let replyFlow = null;
@@ -787,6 +927,8 @@ async function main() {
     getConfig,
     store,
     services: {
+      chat: budgetedChat,
+      reviewChat: budgetedChat,
       like: async (userId, times) => {
         const decision = await actionGuard("send_like", { user_id: userId });
         if (!decision.allowed) {
@@ -836,9 +978,34 @@ async function main() {
       logger,
     },
   });
+
+  // Engine 自己看不到“这个请求属于哪条 route”。只有在本机进程入口包一层
+  // AsyncLocalStorage，预算与 debug 才能在不改 Engine 的前提下拿到可信
+  // 上下文；其余方法按原对象绑定，避免行为漂移。
+  const runtimeEngine = new Proxy(engine, {
+    get(target, property) {
+      if (property === "handle") {
+        return (event, options) => {
+          const route = routeForEvent(event);
+          const debugToken = route ? debugSessions.capture(route) : null;
+          const context = createEventRuntimeContext(event, {
+            bucket: "passive",
+            source: event?.channel === "local" ? "local" : "event",
+            debugToken,
+            ignoreCost: debugToken?.ignoreCost === true,
+          });
+          return runWithRuntimeContext(context, () =>
+            target.handle(event, options),
+          );
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
   replyFlow = createReplyFlow({
     getConfig,
-    engine,
+    engine: runtimeEngine,
     delivery,
     typing,
     activity,
@@ -856,7 +1023,7 @@ async function main() {
     logger,
   });
   const chatService = new LocalChatService({
-    engine,
+    engine: runtimeEngine,
     journal,
     ingress,
     ledger: store.ledger,
@@ -1119,7 +1286,7 @@ async function main() {
       getConfig,
       saveConfig: persistConfig,
       store,
-      engine,
+      engine: runtimeEngine,
       chatService,
       adapters: { qq, onebot },
       qzone,
@@ -1131,6 +1298,7 @@ async function main() {
       reconnect,
       configChanged: onConfigChanged,
       governance: { hub, identity, lists, binding, friendRequests, sources, gate },
+      debugSessions,
       logger,
     });
 
@@ -1193,6 +1361,8 @@ async function main() {
       qzone.stop(),
     ]);
     await Promise.allSettled([...inflightEvents.values()]);
+    await debugSessions.close();
+    if (actions) await actions.close();
     await Promise.allSettled([
       engine.flushMemory({ timeoutMs: 2000 }),
       conversationState.flush(),
