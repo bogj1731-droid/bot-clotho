@@ -18,6 +18,29 @@ function hasProtocol(value, protocols) {
 const DATA_IMAGE_URL = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_INLINE_IMAGE_LENGTH = 12_000_000;
 
+// 供应商 usage 只提取必要的顶层数字计数；缺失或非法一律视为未知（null），
+// 不把未知成本当作 0，也不把整个 usage 对象塞进 rawMessage。
+const USAGE_NUMBER_FIELDS = [
+  "prompt_tokens",
+  "completion_tokens",
+  "total_tokens",
+  "prompt_cache_hit_tokens",
+  "prompt_cache_miss_tokens",
+  "reasoning_tokens",
+  "input_tokens",
+  "output_tokens",
+];
+
+function normalizeUsage(usage) {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
+  const filtered = {};
+  for (const field of USAGE_NUMBER_FIELDS) {
+    const value = usage[field];
+    if (Number.isSafeInteger(value) && value >= 0) filtered[field] = value;
+  }
+  return Object.keys(filtered).length ? filtered : null;
+}
+
 function validImageInput(value) {
   if (typeof value !== "string" || !value) return false;
   if (value.startsWith("data:")) {
@@ -237,6 +260,7 @@ export async function chat({
     content: typeof message.content === "string" ? message.content : "",
     reasoningContent,
     toolCalls,
+    usage: normalizeUsage(payload.usage),
     rawMessage: {
       role: "assistant",
       content: typeof message.content === "string" ? message.content : null,
