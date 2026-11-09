@@ -337,6 +337,7 @@ export async function deliverPlannedReply({
   signal = null,
   send,
   isAllowed = () => true,
+  verifyAllowed = null,
   pauseBetween = null,
   beforeFirstSend = null,
   afterSegmentSent = null,
@@ -344,6 +345,9 @@ export async function deliverPlannedReply({
   journal = null,
   routeId = null,
   sourceEventIds = null,
+  inputVersion = 0,
+  accessVersion = 0,
+  planId = null,
 }) {
   if (!queue || typeof queue.enqueue !== "function") {
     throw new TypeError("queue 必须提供 enqueue");
@@ -389,6 +393,9 @@ export async function deliverPlannedReply({
         const created = await journal.createPlan({
           routeId: planRouteId,
           sourceEventIds: planSourceIds,
+          inputVersion,
+          accessVersion,
+          ...(planId ? { planId } : {}),
           units: segments.map((segment) => ({
             kind: "text",
             payload: { text: String(segment.text ?? "") },
@@ -412,6 +419,24 @@ export async function deliverPlannedReply({
               suppressedAtSegment: segment.index,
               ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
             };
+          }
+          if (verifyAllowed) {
+            let verified = false;
+            try {
+              verified = (await verifyAllowed(segment.index)) === true;
+            } catch {
+              verified = false;
+            }
+            if (!verified) {
+              notify("suppressed", { sentSegments, reason: "stale_access" });
+              await cancelPendingUnits();
+              return {
+                status: sentSegments.length ? "partial" : "suppressed",
+                sentSegments,
+                suppressedAtSegment: segment.index,
+                ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
+              };
+            }
           }
           if (!firstSendStarted) {
             await beforeFirstSend?.();

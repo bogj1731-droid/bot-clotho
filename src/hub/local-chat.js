@@ -132,6 +132,8 @@ export class LocalChatService {
       const created = await this.journal.createPlan({
         routeId: routeKey(LOCAL_ROUTE),
         sourceEventIds: [eventId],
+        inputVersion: 1,
+        accessVersion: reply?.turn?.access?.permissionVersion ?? 1,
         units: [{ kind: "text", payload: { text: assistantText } }],
       });
       if (!created.ok) {

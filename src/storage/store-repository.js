@@ -315,7 +315,71 @@ export class StoreRepository {
     return { role: "assistant", content: payload.text, at: isoFromInteger(row.at) };
   }
 
-  async history(conversationKey, { limit = 80 } = {}) {
+  /** 只取读取判定需要的列，不加载正文。 */
+  async historyMeta(conversationKey, { limit = 80 } = {}) {
+    return this.db
+      .prepare(
+        "SELECT id, role, kind, source_event_id, unit_id, route_id, at " +
+          "FROM store_history WHERE conversation_key = ? ORDER BY id DESC LIMIT ?",
+      )
+      .all(conversationKey, limit)
+      .reverse();
+  }
+
+  async _resolveHistoryMetaRows(rows) {
+    if (!rows.length) return [];
+    const legacyIds = rows
+      .filter((row) => row.kind === "legacy_history")
+      .map((row) => row.id);
+    let contents = new Map();
+    if (legacyIds.length) {
+      const placeholders = legacyIds.map(() => "?").join(",");
+      const legacy = this.db
+        .prepare(
+          `SELECT id, content FROM store_history WHERE id IN (${placeholders})`,
+        )
+        .all(...legacyIds);
+      contents = new Map(legacy.map((row) => [row.id, row.content]));
+    }
+    const resolved = [];
+    for (const row of rows) {
+      const item = this._resolveHistoryRow(
+        row.kind === "legacy_history"
+          ? { ...row, content: contents.get(row.id) ?? "" }
+          : row,
+      );
+      // 快照/交付校验需要的来源定位信息，作为非枚举属性携带，不污染历史正文
+      // 的 deepEqual 或模型输入。
+      const hidden = {
+        __routeId: row.route_id ?? null,
+        __sourceEventIds: row.kind === "event" && row.source_event_id
+          ? [row.source_event_id]
+          : [],
+        __unitId: row.kind === "delivery" ? row.unit_id ?? null : null,
+      };
+      for (const [key, value] of Object.entries(hidden)) {
+        Object.defineProperty(item, key, {
+          value,
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
+      }
+      resolved.push(item);
+    }
+    return resolved;
+  }
+
+  /**
+   * 读取历史。传入 access+gate 时先按来源元数据过滤（正文尚未解析），
+   * 只解析通过授权的行；未传时保持阶段 1 行为。
+   */
+  async history(conversationKey, { limit = 80, access = null, gate = null } = {}) {
+    if (access && gate) {
+      const meta = await this.historyMeta(conversationKey, { limit });
+      const allowed = await gate.filterHistoryRows(access, meta);
+      return this._resolveHistoryMetaRows(allowed);
+    }
     const rows = this.db
       .prepare(
         "SELECT id, role, kind, source_event_id, unit_id, content, at " +
@@ -339,18 +403,39 @@ export class StoreRepository {
     );
   }
 
-  async memories(
-    conversationKey,
-    { limit = null, touch = false, touchIntervalMs = 6 * 60 * 60 * 1000 } = {},
-  ) {
-    const db = this.db;
-    const rows = db
+  _memoryRows(keys) {
+    const list = [...new Set(keys.filter((key) => typeof key === "string" && key))];
+    if (!list.length) return [];
+    const placeholders = list.map(() => "?").join(",");
+    return this.db
       .prepare(
-        "SELECT id, text, type, importance, source, created_at, updated_at, last_accessed_at " +
-          "FROM store_memories WHERE key = ?",
+        "SELECT key, id, text, type, importance, source, created_at, updated_at, " +
+          "last_accessed_at, status, version, audience_json " +
+          `FROM store_memories WHERE key IN (${placeholders})`,
       )
-      .all(conversationKey);
-    let sorted = rows.map(memoryFromRow).sort(compareMemories);
+      .all(...list);
+  }
+
+  async memories(
+    conversationKeys,
+    {
+      limit = null,
+      touch = false,
+      touchIntervalMs = 6 * 60 * 60 * 1000,
+      access = null,
+      gate = null,
+      scopeKeys = [],
+    } = {},
+  ) {
+    const keys = Array.isArray(conversationKeys)
+      ? conversationKeys
+      : [conversationKeys];
+    const db = this.db;
+    let raw = this._memoryRows(keys);
+    if (access && gate) {
+      raw = await gate.filterMemoryRows(access, raw, { scopeKeys: keys });
+    }
+    let sorted = raw.map(memoryFromRow).sort(compareMemories);
     if (limit !== null) sorted = sorted.slice(0, limit);
     if (!touch || !sorted.length) return clone(sorted);
 
@@ -360,6 +445,7 @@ export class StoreRepository {
     );
     if (!stale.length) return clone(sorted);
 
+    const keyById = new Map(raw.map((row) => [row.id, row.key]));
     const updated = await this.storage.withWriteBarrier(() =>
       this.storage.transaction(() => {
         const writeDb = this.db;
@@ -368,7 +454,8 @@ export class StoreRepository {
           "UPDATE store_memories SET last_accessed_at = ? WHERE key = ? AND id = ?",
         );
         for (const memory of stale) {
-          statement.run(timestamp, conversationKey, memory.id);
+          const key = keyById.get(memory.id);
+          if (key) statement.run(timestamp, key, memory.id);
         }
         return timestamp;
       }),
@@ -386,19 +473,28 @@ export class StoreRepository {
       this.storage.transaction(() => {
         const db = this.db;
         this._ensureMemoryScope(db, conversationKey);
-        const rows = db
+        const rawRows = db
           .prepare(
-            "SELECT id, text, type, importance, source, created_at, updated_at, last_accessed_at " +
+            "SELECT id, text, type, importance, source, created_at, updated_at, " +
+              "last_accessed_at, status, audience_json " +
               "FROM store_memories WHERE key = ?",
           )
-          .all(conversationKey)
-          .map(memoryFromRow);
+          .all(conversationKey);
+        const rows = rawRows.map(memoryFromRow);
+        const currentById = new Map(rawRows.map((row) => [row.id, row]));
         const targetText = normalizeMemoryText(memory.text);
         const existing = rows.find(
           (row) => normalizeMemoryText(row.text) === targetText,
         );
 
         if (existing) {
+          const current = currentById.get(existing.id);
+          const upgrade =
+            memory.status === "confirmed" && current?.status !== "confirmed";
+          const nextStatus = upgrade ? "confirmed" : current?.status;
+          const nextAudience = upgrade
+            ? JSON.stringify(memory.audience ?? { kind: "none" })
+            : current?.audience_json;
           const merged = {
             ...existing,
             type: memory.importance >= existing.importance ? memory.type : existing.type,
@@ -409,13 +505,16 @@ export class StoreRepository {
           };
           db.prepare(
             "UPDATE store_memories SET type = ?, importance = ?, source = ?, " +
-              "updated_at = ?, last_accessed_at = ? WHERE key = ? AND id = ?",
+              "updated_at = ?, last_accessed_at = ?, status = ?, audience_json = ? " +
+              "WHERE key = ? AND id = ?",
           ).run(
             merged.type,
             merged.importance,
             merged.source,
             merged.updatedAt,
             merged.lastAccessedAt,
+            nextStatus,
+            nextAudience,
             conversationKey,
             merged.id,
           );
@@ -424,8 +523,9 @@ export class StoreRepository {
 
         db.prepare(
           "INSERT INTO store_memories " +
-            "(key, id, text, type, importance, source, created_at, updated_at, last_accessed_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(key, id, text, type, importance, source, created_at, updated_at, " +
+            "last_accessed_at, status, version, audience_json) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ).run(
           conversationKey,
           memory.id,
@@ -436,6 +536,9 @@ export class StoreRepository {
           memory.createdAt,
           memory.updatedAt,
           memory.lastAccessedAt,
+          memory.status ?? "confirmed",
+          Number.isSafeInteger(memory.version) ? memory.version : 1,
+          JSON.stringify(memory.audience ?? { kind: "none" }),
         );
 
         const next = [...rows, memory].sort(compareMemories);

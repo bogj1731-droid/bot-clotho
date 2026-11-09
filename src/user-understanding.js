@@ -470,6 +470,7 @@ export class UserUnderstanding {
     getConfig,
     chat = defaultChat,
     logger = console,
+    sources = null,
     now = () => Date.now(),
     setIntervalImpl = (callback, delay) => setInterval(callback, delay),
     clearIntervalImpl = (timer) => clearInterval(timer),
@@ -487,6 +488,7 @@ export class UserUnderstanding {
     this.file = path.join(this.root, "data", "user-understanding.json");
     this.getConfig = getConfig;
     this.chat = chat;
+    this.sources = sources;
     this.logger = logger;
     this.now = now;
     this.setIntervalImpl = setIntervalImpl;
@@ -682,7 +684,54 @@ export class UserUnderstanding {
     }
   }
 
-  async recordTurn({ event, messages, at } = {}) {
+  _sourceRefs(sourceSnapshot) {
+    if (!isPlainObject(sourceSnapshot) || !Array.isArray(sourceSnapshot.sources)) {
+      return [];
+    }
+    const merged = new Map();
+    for (const entry of sourceSnapshot.sources) {
+      if (!isPlainObject(entry) || typeof entry.key !== "string" || !entry.key) continue;
+      const version = Number.isInteger(entry.version) ? entry.version : 0;
+      const previous = merged.get(entry.key);
+      merged.set(entry.key, previous === undefined ? version : Math.min(previous, version));
+    }
+    return [...merged.entries()].map(([key, version]) => ({ key, version }));
+  }
+
+  _entrySources(entry) {
+    const sources =
+      entry?.daily?.sources ?? entry?.profile?.sources ?? entry?.sources;
+    return Array.isArray(sources) ? sources : null;
+  }
+
+  async _sourcesCurrent(entries) {
+    if (!this.sources) return true;
+    const merged = new Map();
+    for (const entry of entries) {
+      const sources = Array.isArray(entry) ? entry : this._entrySources(entry);
+      if (!Array.isArray(sources)) return false;
+      for (const source of sources) {
+        if (!isPlainObject(source) || typeof source.key !== "string") return false;
+        const version = Number.isInteger(source.version) ? source.version : 0;
+        const previous = merged.get(source.key);
+        merged.set(source.key, previous === undefined ? version : Math.min(previous, version));
+      }
+    }
+    if (!merged.size) return false;
+    const result = await this.sources.isCurrent({
+      sources: [...merged.entries()].map(([key, version]) => ({ key, version })),
+    });
+    return Boolean(result?.ok && result.value?.current === true);
+  }
+
+  async recordTurn({
+    event,
+    messages,
+    at,
+    access = null,
+    sourceSnapshot = null,
+    verifySnapshot = null,
+  } = {}) {
     await this.init();
     const config = this.getConfig();
     const conf = settings(config);
@@ -698,6 +747,18 @@ export class UserUnderstanding {
     ) {
       return false;
     }
+    if (verifySnapshot) {
+      try {
+        if (!(await verifySnapshot())) return false;
+      } catch {
+        return false;
+      }
+    }
+    const refs = this._sourceRefs(sourceSnapshot);
+    if (sourceSnapshot && this.sources) {
+      const current = await this.sources.isCurrent({ sources: refs });
+      if (!(current?.ok && current.value?.current === true)) return false;
+    }
     const atMs = parseTimestamp(at, this.now);
     const day = dayAt(atMs, conf.timezone);
     const userKey = identityKey(event, config);
@@ -711,6 +772,7 @@ export class UserUnderstanding {
       .map((message) => ({
         role: message.role,
         content: redactContent(message.content),
+        ...(refs.length ? { sources: structuredClone(refs) } : {}),
       }))
       .filter((message) => message.content);
     if (!accepted.length) return false;
@@ -758,7 +820,7 @@ export class UserUnderstanding {
     return profile?.traits?.length ? profile : null;
   }
 
-  async context(event, configOverride) {
+  async context(event, configOverride, options = {}) {
     await this.init();
     const config = configOverride ?? this.getConfig();
     const conf = settings(config);
@@ -779,7 +841,7 @@ export class UserUnderstanding {
     const rawWindows = isPlainObject(user.windows)
       ? Object.entries(user.windows)
       : [];
-    const windows = rawWindows
+    let windows = rawWindows
       .map(([start, window]) => {
         const evidenceDays = Number(window?.profile?.evidenceDays);
         if (
@@ -797,9 +859,16 @@ export class UserUnderstanding {
       })
       .filter(Boolean)
       .sort(([left], [right]) => left.localeCompare(right));
+    if (options.access && this.sources) {
+      const kept = [];
+      for (const item of windows) {
+        if (await this._sourcesCurrent([item[1]])) kept.push(item);
+      }
+      windows = kept;
+    }
     const latestWindow = windows.at(-1)?.[1];
     const rawDays = isPlainObject(user.days) ? Object.entries(user.days) : [];
-    const dailyEntries = rawDays
+    let dailyEntries = rawDays
       .map(([day, entry]) => {
         if (
           !validDay(day) ||
@@ -814,6 +883,13 @@ export class UserUnderstanding {
       })
       .filter(Boolean)
       .sort(([left], [right]) => left.localeCompare(right));
+    if (options.access && this.sources) {
+      const kept = [];
+      for (const item of dailyEntries) {
+        if (await this._sourcesCurrent([item[1]])) kept.push(item);
+      }
+      dailyEntries = kept;
+    }
 
     const selected = latestWindow ? dailyEntries : dailyEntries.slice(-7);
     const profiles = [
@@ -943,7 +1019,29 @@ export class UserUnderstanding {
     const user = this._state.users[userKey];
     const entry = user?.days?.[day];
     if (!isPlainObject(entry)) return false;
-    if (!entry.rawMessages.some((message) => message.role === "user")) {
+    let usable = entry.rawMessages;
+    let refs = [];
+    if (this.sources) {
+      usable = [];
+      for (const message of entry.rawMessages) {
+        if (!Array.isArray(message.sources) || !message.sources.length) continue;
+        if (await this._sourcesCurrent([message.sources])) usable.push(message);
+      }
+      const merged = new Map();
+      for (const message of usable) {
+        for (const source of message.sources) {
+          const previous = merged.get(source.key);
+          merged.set(
+            source.key,
+            previous === undefined
+              ? source.version
+              : Math.min(previous, source.version),
+          );
+        }
+      }
+      refs = [...merged.entries()].map(([key, version]) => ({ key, version }));
+    }
+    if (!usable.some((message) => message.role === "user")) {
       await this._mutate((state) => {
         if (!this._epochStillValid(userKey, captured)) return;
         const target = state.users[userKey]?.days?.[day];
@@ -955,7 +1053,9 @@ export class UserUnderstanding {
       return false;
     }
     if (!this._aiConfig(conf, config)) return false;
-    const payload = this._dailyPayload(structuredClone(entry));
+    const payload = this._dailyPayload(
+      structuredClone({ ...entry, rawMessages: usable }),
+    );
     let reply;
     try {
       reply = await this._callAI({
@@ -985,6 +1085,16 @@ export class UserUnderstanding {
       }).catch(() => this._log("DAILY_FAILURE_WRITE_FAILED"));
       this._log("DAILY_OUTPUT_INVALID");
       return false;
+    }
+    if (this.sources) {
+      if (!(await this._sourcesCurrent([refs]))) return false;
+      const registered = await this.sources.updateDerived({
+        artifactId: `user-understanding:daily:${userKey}:${day}`,
+        kind: "user_understanding_daily",
+        sourceKeys: refs.map((source) => source.key),
+      });
+      if (!registered?.ok || registered.value?.status !== "active") return false;
+      profile.sources = structuredClone(refs);
     }
     try {
       return await this._mutate((state) => {
@@ -1068,11 +1178,19 @@ export class UserUnderstanding {
     const conf = settings(config);
     const captured = this._epochs(userKey);
     if (!this._aiConfig(conf, config) || profiles.length < 1) return false;
+    let usableProfiles = profiles;
+    if (this.sources) {
+      usableProfiles = [];
+      for (const entry of profiles) {
+        if (await this._sourcesCurrent([entry])) usableProfiles.push(entry);
+      }
+      if (!usableProfiles.length) return false;
+    }
     let reply;
     try {
       reply = await this._callAI({
         system: USER_UNDERSTANDING_WEEKLY_PROMPT,
-        user: this._weeklyPayload(window, profiles, coverage),
+        user: this._weeklyPayload(window, usableProfiles, coverage),
         conf,
         config,
       });
@@ -1084,11 +1202,34 @@ export class UserUnderstanding {
       return false;
     }
     if (!this._epochStillValid(userKey, captured)) return false;
-    const profile = normalizeProfile(reply?.content, profiles.length);
+    const profile = normalizeProfile(reply?.content, usableProfiles.length);
     if (!profile) {
       await this._recordWeeklyFailure(userKey, window, captured);
       this._log("WEEKLY_OUTPUT_INVALID");
       return false;
+    }
+    if (this.sources) {
+      const merged = new Map();
+      for (const entry of usableProfiles) {
+        for (const source of entry.daily?.sources ?? []) {
+          const previous = merged.get(source.key);
+          merged.set(
+            source.key,
+            previous === undefined
+              ? source.version
+              : Math.min(previous, source.version),
+          );
+        }
+      }
+      const refs = [...merged.entries()].map(([key, version]) => ({ key, version }));
+      if (!refs.length || !(await this._sourcesCurrent([refs]))) return false;
+      const registered = await this.sources.updateDerived({
+        artifactId: `user-understanding:weekly:${userKey}:${window.startDay}`,
+        kind: "user_understanding_weekly",
+        sourceKeys: refs.map((source) => source.key),
+      });
+      if (!registered?.ok || registered.value?.status !== "active") return false;
+      profile.sources = structuredClone(refs);
     }
     try {
       return await this._mutate((state) => {
@@ -1109,6 +1250,95 @@ export class UserUnderstanding {
       });
     } catch {
       this._log("WEEKLY_SUCCESS_WRITE_FAILED");
+      return false;
+    }
+  }
+
+  /** 当前用户可注入画像的派生 artifact，供生成前来源快照使用。 */
+  artifactIdsFor(event, config) {
+    if (!isPlainObject(event)) return [];
+    const user = this._state.users[identityKey(event, config ?? this.getConfig())];
+    if (!isPlainObject(user)) return [];
+    const ids = [];
+    for (const [day, entry] of Object.entries(user.days ?? {})) {
+      if (Array.isArray(entry?.daily?.sources) && entry.daily.sources.length) {
+        ids.push(`user-understanding:daily:${identityKey(event, config ?? this.getConfig())}:${day}`);
+      }
+    }
+    for (const [start, slot] of Object.entries(user.windows ?? {})) {
+      if (Array.isArray(slot?.profile?.sources) && slot.profile.sources.length) {
+        ids.push(
+          `user-understanding:weekly:${identityKey(event, config ?? this.getConfig())}:${start}`,
+        );
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * 投影 hook 的派生清理：来源被撤回/删除/撤权后，命中来源的原始消息、
+   * 每日画像与周画像一并退出注入；不依赖 TTL，也不写回任何正文。
+   */
+  async invalidateDerived({ artifactIds = [], sourceKeys = [] } = {}) {
+    await this.init();
+    const keys = new Set(
+      (Array.isArray(sourceKeys) ? sourceKeys : []).filter(
+        (key) => typeof key === "string" && key,
+      ),
+    );
+    const artifacts = new Set(
+      (Array.isArray(artifactIds) ? artifactIds : []).filter(
+        (id) => typeof id === "string" && id,
+      ),
+    );
+    if (!keys.size && !artifacts.size) return false;
+    try {
+      return await this._mutate((state) => {
+        let changed = false;
+        for (const [userKey, user] of Object.entries(state.users ?? {})) {
+          if (!isPlainObject(user)) continue;
+          for (const [day, entry] of Object.entries(user.days ?? {})) {
+            if (!isPlainObject(entry)) continue;
+            const artifact = `user-understanding:daily:${userKey}:${day}`;
+            const artifactHit = artifacts.has(artifact);
+            const dailyHit =
+              artifactHit ||
+              (entry.daily?.sources ?? []).some((source) => keys.has(source?.key));
+            if (dailyHit && entry.daily) {
+              entry.daily = null;
+              changed = true;
+            }
+            const raw = Array.isArray(entry.rawMessages) ? entry.rawMessages : [];
+            const kept = artifactHit
+              ? []
+              : raw.filter(
+                  (message) =>
+                    !(message.sources ?? []).some((source) => keys.has(source?.key)),
+                );
+            if (kept.length !== raw.length) {
+              entry.rawMessages = kept;
+              changed = true;
+            }
+            if (!entry.daily && entry.rawMessages.length === 0) {
+              entry.dailySkipped = true;
+            }
+          }
+          for (const [start, slot] of Object.entries(user.windows ?? {})) {
+            if (!isPlainObject(slot) || !slot.profile) continue;
+            const artifact = `user-understanding:weekly:${userKey}:${start}`;
+            const hit =
+              artifacts.has(artifact) ||
+              (slot.profile.sources ?? []).some((source) => keys.has(source?.key));
+            if (hit) {
+              slot.profile = null;
+              changed = true;
+            }
+          }
+        }
+        return changed;
+      });
+    } catch {
+      this._log("INVALIDATE_FAILED");
       return false;
     }
   }

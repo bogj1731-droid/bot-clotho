@@ -294,7 +294,8 @@ releases/                    历史发布包
 | 文件 | 维护者 | 说明 |
 | --- | --- | --- |
 | `data/config.json` | `src/config.js` | 运行配置，含密钥。 |
-| `data/main.sqlite` | `src/storage/sqlite.js`、`src/store.js`、`src/storage/delivery.js` | 运行主库：路由、账本定位、Store 投影、投递计划/单元/attempt；schema 版本 2。 |
+| `data/main.sqlite` | `src/storage/sqlite.js`、`src/store.js`、`src/storage/delivery.js` | 运行主库：路由、账本定位、Store 投影、投递计划/单元/attempt、身份/绑定、来源状态/证据/派生、名单和撤权账本；schema 版本 5（001–005 迁移）。 |
+| `data/revocations.jsonl` | `src/sources/journal.js` | 阶段2独立撤权/删除日志，按 `operationId/seq` 追加；恢复时用 `--revocations` 指向最新完整独立日志。 |
 | `data/events/YYYY.sqlite` | `src/modules/ledger/repository.js` | 按 UTC 年份切分的入站事件与审计记录。 |
 | `data/store.json` | `src/storage/legacy-import.js` | v2 旧聊天历史/长期记忆；首次启动只读导入一次，之后不再写入，保留作回滚证据。 |
 | `data/restore-state.json` | `src/hub/runtime-policy.js` | 恢复产物禁发标记；`outboundDisabled=true` 时启动后仍禁发，需确认后修改并重启。 |
@@ -316,6 +317,16 @@ releases/                    历史发布包
 | `data/stickers/files/` | `src/stickers.js` | 实际图片文件，文件名由条目 ID 和扩展名组成。 |
 
 所有 JSON 写入应保持原子写入（临时文件 + rename）和最小权限。不要手工并发编辑这些文件。
+
+### 阶段2治理与读链维护
+
+- 可信读取统一走 `src/security/read-gate.js`；不要在 `engine.js`、`store.js` 或页面层另写一套受众判断。历史/记忆先过滤再排序限量，撤回/删除后即使底层行还在，也只能由管理员审计用途读取。
+- `store_memories.status` 只允许 `confirmed/candidate/retracted_pending/deleted`；`memory_evidence` 与 `source_status` 是证据权威，改了记忆正文/受众要同时复查来源版本。`/forget` 只删长期记忆，不删账本、入站事件或原 route。
+- 投递计划保存生成前 `input_version/access_version`；复用同 plan 时版本不一致返回 `PLAN_VERSION_STALE`。发送前会重查 access 并比较生成前捕获的来源快照（不在发送时刷新基准），已 sent/sending/unknown 不会被取消或重试。
+- 会话短期状态、跨场景画像、用户理解每日/周画像都以 `conversation_state/conversation_profile/user_understanding_daily/user_understanding_weekly` 登记 `derived_sources`；每次写入/注入比较原版本，无来源或失效旧派生保守退出注入。明确删除由 `src/security/derived-cleanup.js` 清授权原文、投递正文与全证据记忆，保留墓碑。
+- 初始化顺序：读闸门/感知与 `runtime-reads` 投影 hook 必须在 `hub.init()` 重放 pending 之前注册；hook 失败让 route 保持阻断。新增派生缓存/资源清理时注册投影 hook，不要静默跳过。
+- 撤权/删除日志缺失、损坏或未投影完成时，普通读和外发都关闭；恢复只能在新目录做，不能在没有最新独立日志的情况下手工打开。
+- 空间评论的 `canInteractUser` 与旧 `blockedUsers/allowedUsers/onlyFriends` 取交集；只改其中一侧会造成越权或误拦截。
 
 ## 6. 运行时架构
 
@@ -692,7 +703,9 @@ node --check public/app.js
 - `test/autonomy.test.js`：调度、静默、启动补发、错过多次只补一条、补发忽略安静时段、正常安静顺延、天气/时间提示、天气失败、停止和发布失败。
 - `test/core.test.js`：配置、存储、Engine、权限、记忆/联网、延迟提交、表达审校、silent、无原文审校载荷、跨轮习惯字段和分段提交接口。
 - `test/conversation-state.test.js`：严格 schema、sender-aware 哈希隔离、画像跨场景共享与 ACL、结构化事项、用户情绪衰减、共同梗确认、关系慢增长、习惯统计无原文、TTL/上限和原子写入。
-- `test/memory.test.js`：记忆 JSON 解析、明确请求、阈值、群/私聊范围、异步 flush。
+- `test/memory.test.js`：记忆 JSON 解析、明确请求、阈值、群/私聊范围、异步 flush、远端证据失败保留 candidate。
+- `test/read-chain.test.js`：真实 SQLite 来源/历史/记忆读链、私聊→群隔离、撤回与独立证据、删除投影清理/墓碑、生成前快照 stale、感知已见/过期。
+- `test/read-engine.test.js`：假模型捕获实际 messages，验证群聊不含私聊历史/记忆、群 recall 不返回私聊记忆。
 - `test/chat-exit.test.js`：私聊结束判断、表情包晚安终止、状态隔离/恢复、v1→v2 迁移、群聊/本机跳过、终止后下一条恢复。
 - `test/chat-activity.test.js`：用户/Alice 活动时间、10 分钟空闲截止、连续未回复计数、空闲终止与回访时间请求。
 - `test/follow-up.test.js`：合法/非法时间、可见上下文与 ACL、无全局情绪、20 条上下文重选、发送前过期取消、请求失败跳过、重启恢复、只发一次、提前取消、夜间顺延、暂停/离线重试和官方 QQ 跳过。
@@ -923,7 +936,7 @@ robocopy "C:\Projects\alice-qqbot" "C:\Backups\alice-qqbot-YYYYMMDD-HHMMSS" /E /
 3. 启动 NapCat，再启动 Alice。
 4. 检查端口、OneBot 登录和表情库。
 
-恢复产物的 `data/restore-state.json` 带有禁发标记。确认主库、年库、配置与资源无误后，才可停止 Alice、把 `outboundDisabled` 改为 `false` 并重启；普通取消暂停不会绕过该标记。恢复目录可用 `ALICE_STATE_ROOT` 指向独立状态根做验收，避免写回原运行数据。
+恢复 SQLite 快照时须同时提供最新完整撤权日志：`node scripts/restore.js <backupDir> <targetRoot> --revocations <revocations.jsonl>`。缺少日志、日志序号不覆盖主库 `revocations.journal_seq` 或投影未完成时，启动后普通读与外发均保持关闭，不要手工改 marker 绕过。恢复产物的 `data/restore-state.json` 带有禁发标记。确认主库、年库、配置与资源无误后，才可停止 Alice、把 `outboundDisabled` 改为 `false` 并重启；普通取消暂停不会绕过该标记。恢复目录可用 `ALICE_STATE_ROOT` 指向独立状态根做验收，避免写回原运行数据。
 
 上述完整目录镜像可能包含 AI Key、OneBot 令牌和 NapCat 登录数据，不要上传或分享。SQLite快照包含主/年库、授权资源和按字段脱敏的配置，不复制NapCat登录目录；凭据需单独安全保存/恢复，不能把快照当作完整登录态备份。命令行 `node scripts/backup.js <root> <destination> --offline` / `node scripts/restore.js <backupDir> <targetRoot>` 仅在确认停机后执行；进程内写屏障不是跨进程锁。
 

@@ -439,6 +439,9 @@ export class Engine {
           })
         : null);
     this.logger = services.logger ?? console;
+    this.readGate = services.readGate ?? null;
+    this.perception = services.perception ?? null;
+    this.sources = services.sources ?? null;
     this._conversationQueues = new Map();
     this._dedupe = new Map();
     this._inflight = new Map();
@@ -709,7 +712,28 @@ export class Engine {
       config.chatExit?.enabled !== false
     ) {
       const conversationKey = this._conversationKey(event);
-      const history = await this.store.history(conversationKey);
+      const exitAccess = this.readGate
+        ? await this.readGate.access({ event, purpose: "chat" })
+        : null;
+      let exitSnapshot = null;
+      if (this.readGate && exitAccess) {
+        exitSnapshot = await this.readGate.captureSnapshot({
+          eventIds: eventSourceIds(event),
+        });
+      }
+      const history =
+        this.store && (!this.readGate || exitAccess)
+          ? await this.store.history(conversationKey, {
+              access: exitAccess,
+              gate: this.readGate,
+            })
+          : [];
+      if (this.readGate && exitAccess && exitSnapshot) {
+        exitSnapshot = this.readGate.mergeSnapshots(
+          exitSnapshot,
+          await this.readGate.captureSnapshot({ historyRows: history }),
+        );
+      }
       const sticker = incomingSticker ? await this._describeSticker(event) : null;
       let stickerTags = [];
       if (
@@ -757,6 +781,9 @@ export class Engine {
           config,
           event,
           explicitRemembered: false,
+          access: exitAccess,
+          sourceSnapshot: exitSnapshot,
+          evidenceKeys: exitSnapshot?.keys ?? [],
         });
         if (signal?.aborted) throw cancelledError();
         let images = [];
@@ -818,6 +845,10 @@ export class Engine {
     const [command, ...rest] = text.split(/\s+/);
     const conversationKey = this._conversationKey(event);
     const memoryKey = this._memoryKey(event, config);
+    const memoryAccess = this.readGate
+      ? await this.readGate.access({ event, purpose: "memory" })
+      : null;
+    const memoryAllowed = !this.readGate || Boolean(memoryAccess);
     if (command === "/help") {
       return {
         text: [
@@ -870,16 +901,47 @@ export class Engine {
     if (command === "/remember") {
       const content = rest.join(" ").trim();
       if (!content) return { text: "用法：/remember 要记住的内容", faces: [], images: [] };
-      const memory = await this.store.remember(memoryKey, content, {
+      if (!memoryAllowed) {
+        return { text: "当前没有读写记忆的权限。", faces: [], images: [] };
+      }
+      const audience = this.readGate
+        ? this.readGate.audienceFor(memoryAccess)
+        : { kind: "none" };
+      const memory = await this._rememberWithEvidence(memoryKey, content, {
         type: "fact",
         importance: 8,
         source: "manual",
+        access: memoryAccess,
+        audience,
         maxMemories: config.memory?.maxPerKey ?? 50,
+        event,
+        sourceEventIds: eventSourceIds(event),
       });
-      return { text: `已记住（ID：${memory.id}）。`, faces: [], images: [] };
+      if (!memory?.id) {
+        return {
+          text: "没有可核验的来源，未保存这条记忆。",
+          faces: [],
+          images: [],
+        };
+      }
+      return {
+        text:
+          memory.status === "candidate"
+            ? `已记录，等待来源确认（ID：${memory.id}）。`
+            : `已记住（ID：${memory.id}）。`,
+        faces: [],
+        images: [],
+      };
     }
     if (command === "/memories") {
-      const memories = await this.store.memories(memoryKey);
+      if (!memoryAllowed) {
+        return { text: "当前没有查看记忆的权限。", faces: [], images: [] };
+      }
+      const memories = await this.store.memories(memoryKey, {
+        access: memoryAccess,
+        gate: this.readGate,
+        extraKeys: memoryAccess?.legacyMemoryKeys ?? [],
+      });
       return {
         text: memories.length
           ? memories
@@ -915,6 +977,9 @@ export class Engine {
     if (command === "/forget") {
       const id = rest.join(" ").trim();
       if (!id) return { text: "用法：/forget 记忆ID", faces: [], images: [] };
+      if (!memoryAllowed) {
+        return { text: "当前没有删除记忆的权限。", faces: [], images: [] };
+      }
       if (id.toLocaleLowerCase("en-US") === "all") {
         if (typeof this.store.clearMemories !== "function") {
           return { text: "当前长期记忆不支持批量删除。", faces: [], images: [] };
@@ -941,6 +1006,14 @@ export class Engine {
           faces: [],
           images: [],
         };
+      }
+      const visible = await this.store.memories(memoryKey, {
+        access: memoryAccess,
+        gate: this.readGate,
+        extraKeys: memoryAccess?.legacyMemoryKeys ?? [],
+      });
+      if (this.readGate && !visible.some((memory) => memory.id === id)) {
+        return { text: "没有找到对应记忆。", faces: [], images: [] };
       }
       const removed = await this.store.forget(memoryKey, id);
       return {
@@ -1060,21 +1133,65 @@ export class Engine {
     const conversationKey = this._conversationKey(event);
     const stateKey = conversationStateKey(event);
     const memoryKey = this._memoryKey(event, config);
-    const historyPromise = historyOverride
-      ? Promise.resolve(historyOverride)
-      : this.store.history(conversationKey);
+    const access = this.readGate
+      ? await this.readGate.access({ event, purpose: "chat" })
+      : null;
+    const readAllowed = !this.readGate || Boolean(access);
+    if (!readAllowed) {
+      // 权限/恢复门关闭时不读历史、不调用模型，也不产生可发送草稿。
+      return {
+        text: "",
+        faces: [],
+        images: [],
+        suppressed: true,
+        reason: "read_denied",
+      };
+    }
+    let evidenceSnapshot = null;
+    let evidenceKeys = [];
+    if (this.readGate && access) {
+      // 读历史/记忆之前先固定当前输入的来源版本；之后只比较，不在提交时重取。
+      evidenceSnapshot = await this.readGate.captureSnapshot({
+        eventIds: eventSourceIds(event),
+      });
+      evidenceKeys = [...evidenceSnapshot.keys];
+    }
+    const historyPromise =
+      historyOverride && readAllowed
+        ? Promise.resolve(historyOverride)
+        : readAllowed
+          ? this.store.history(conversationKey, {
+              access,
+              gate: this.readGate,
+            })
+          : Promise.resolve([]);
     const [history, memories] = await Promise.all([
       historyPromise,
-      this._promptMemories(memoryKey, config),
+      readAllowed
+        ? this._promptMemories(memoryKey, config, access)
+        : Promise.resolve([]),
     ]);
     let conversationContext = null;
     let visibleState = null;
-    if (config.conversationState?.enabled !== false && this.conversationState) {
+    if (
+      readAllowed &&
+      config.conversationState?.enabled !== false &&
+      this.conversationState
+    ) {
       try {
         if (typeof this.conversationState.visibleContext === "function") {
-          visibleState = await this.conversationState.visibleContext(event, config);
+          visibleState = await this.conversationState.visibleContext(
+            event,
+            config,
+            access,
+          );
         }
-        conversationContext = await this.conversationState.context(stateKey, config);
+        conversationContext = await this.conversationState.context(
+          stateKey,
+          config,
+          Date.now(),
+          { access },
+        );
       } catch {
         this._logWarning("读取会话短期状态失败");
       }
@@ -1084,9 +1201,37 @@ export class Engine {
       Number.isInteger(configuredHistoryLimit) && configuredHistoryLimit >= 0
         ? configuredHistoryLimit
         : DEFAULT_AI_HISTORY_MESSAGES;
-    const contextHistory = (historyLimit === 0 ? history : history.slice(-historyLimit)).map(
-      (message) => ({ role: message.role, content: message.content }),
-    );
+    const usedHistory = historyLimit === 0 ? history : history.slice(-historyLimit);
+    const contextHistory = usedHistory.map((message) => ({
+      role: message.role,
+      content: message.content,
+    }));
+    let sourceSnapshot = evidenceSnapshot;
+    if (this.readGate && access) {
+      const artifactIds = [
+        ...(typeof this.conversationState?.artifactIdsForInjection === "function"
+          ? this.conversationState.artifactIdsForInjection({ event, config })
+          : []),
+        ...(typeof this.understanding?.artifactIdsFor === "function"
+          ? this.understanding.artifactIdsFor(event, config)
+          : []),
+      ];
+      const readSnapshot = await this.readGate.captureSnapshot({
+        historyRows: usedHistory,
+        memoryRows: memories,
+        artifactIds,
+      });
+      sourceSnapshot = this.readGate.mergeSnapshots(evidenceSnapshot, readSnapshot);
+      if (!(await this.readGate.snapshotIsCurrent(sourceSnapshot))) {
+        return {
+          text: "",
+          faces: [],
+          images: [],
+          suppressed: true,
+          reason: "stale_sources",
+        };
+      }
+    }
     const memoryEnabled = config.memory?.enabled !== false;
     const memoryText = memories.length
       ? memories
@@ -1284,12 +1429,13 @@ export class Engine {
     ].filter(Boolean).join("\n\n");
     let understandingContext = "";
     if (
+      readAllowed &&
       this.understanding &&
       typeof this.understanding.context === "function"
     ) {
       try {
         understandingContext = String(
-          (await this.understanding.context(event, config)) ?? "",
+          (await this.understanding.context(event, config, { access })) ?? "",
         ).trim();
         const maxUnderstandingChars = Number.isInteger(
           config.userUnderstanding?.maxInjectedChars,
@@ -1300,6 +1446,19 @@ export class Engine {
       } catch {
         this._logWarning("读取用户画像失败，按无画像继续");
         understandingContext = "";
+      }
+    }
+    if (this.perception && access) {
+      try {
+        // 真正进入模型的是截取后的历史；只把这些标为已见，且使用 ledger 事件 ID。
+        this.perception.observeHistory({
+          event,
+          access,
+          history: usedHistory,
+          sourceEventIds: eventSourceIds(event),
+        });
+      } catch {
+        this._logWarning("记录已读上下文失败");
       }
     }
     const messages = [
@@ -1451,6 +1610,10 @@ export class Engine {
             styleFlags,
             pacing,
             actionExecuted: actionSideEffect,
+            access,
+            sourceSnapshot,
+            evidenceSnapshot,
+            evidenceKeys,
           }),
         };
       }
@@ -1512,16 +1675,36 @@ export class Engine {
               conversationKey,
               config,
               args,
+              access,
             });
+            if (content && typeof content === "object" && content.__sourceSnapshot) {
+              sourceSnapshot = this.readGate.mergeSnapshots(
+                sourceSnapshot,
+                content.__sourceSnapshot,
+              );
+            }
           } else if (call.name === "remember") {
-            const memory = await this.store.remember(memoryKey, args.text, {
-              type: "fact",
-              importance: 9,
-              source: "tool",
-              maxMemories: config.memory?.maxPerKey ?? 50,
-            });
-            rememberedThisTurn = true;
-            content = { ok: true, id: memory.id };
+            if (!readAllowed) {
+              content = { ok: false, error: "当前没有写入记忆的权限。" };
+            } else {
+              const audience = this.readGate
+                ? this.readGate.audienceFor(access)
+                : { kind: "none" };
+              const memory = await this._rememberWithEvidence(memoryKey, args.text, {
+                type: "fact",
+                importance: 9,
+                source: "tool",
+                access,
+                audience,
+                maxMemories: config.memory?.maxPerKey ?? 50,
+                event,
+                sourceEventIds: eventSourceIds(event),
+              });
+              rememberedThisTurn = Boolean(memory?.id);
+              content = memory?.id
+                ? { ok: true, id: memory.id, status: memory.status ?? "confirmed" }
+                : { ok: false, error: "没有可核验的来源，未保存这条记忆。" };
+            }
             actionResults.push("已写入一条长期记忆。");
           } else if (call.name === "send_face") {
             if (event.channel !== "local" && event.channel !== "onebot") {
@@ -1698,6 +1881,10 @@ export class Engine {
         styleFlags,
         pacing,
         actionExecuted: actionSideEffect,
+        access,
+        sourceSnapshot,
+        evidenceSnapshot,
+        evidenceKeys,
       }),
     };
   }
@@ -1789,6 +1976,10 @@ export class Engine {
     styleFlags,
     pacing,
     actionExecuted,
+    access = null,
+    sourceSnapshot = null,
+    evidenceSnapshot = null,
+    evidenceKeys = [],
   }) {
     return {
       conversationKey,
@@ -1802,6 +1993,10 @@ export class Engine {
       explicitRemembered,
       stateReview,
       styleFlags,
+      access,
+      sourceSnapshot,
+      evidenceSnapshot,
+      evidenceKeys: Array.isArray(evidenceKeys) ? [...evidenceKeys] : [],
       sourceEventIds: eventSourceIds(event),
       ...(pacing ?? {}),
       ...(actionExecuted ? { actionExecuted: true } : {}),
@@ -1823,6 +2018,10 @@ export class Engine {
     if (hasAssistant && typeof assistantUnitId !== "string") {
       throw new TypeError("提交 assistant 历史需要已发送的投递单元");
     }
+    const accessOk = turn.access
+      ? await this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
+      : true;
+    turn.stale = !accessOk;
     const messages = [];
     const sourceEventIds = eventSourceIds(turn.event);
     if (sourceEventIds.length) {
@@ -1832,7 +2031,7 @@ export class Engine {
         sourceEventIds,
       });
     }
-    if (hasAssistant) {
+    if (hasAssistant && accessOk) {
       messages.push({
         role: "assistant",
         content: turn.assistantText,
@@ -1844,12 +2043,19 @@ export class Engine {
       await this._recordUnderstanding(
         turn.event,
         messages.map((message) => ({ role: message.role, content: message.content })),
+        {
+          access: turn.access,
+          sourceSnapshot: turn.evidenceSnapshot ?? turn.sourceSnapshot,
+          verifySnapshot: turn.sourceSnapshot
+            ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
+            : null,
+        },
       );
     }
     turn.committed = true;
     const cached = this._dedupe.get(this._requestKey(turn.event));
     if (cached?.turn) cached.turn.committed = true;
-    if ((turn.stateReview || turn.styleFlags) && this.conversationState) {
+    if (accessOk && (turn.stateReview || turn.styleFlags) && this.conversationState) {
       try {
         await this.conversationState.updateTurn({
           conversationKey: turn.stateKey,
@@ -1857,18 +2063,34 @@ export class Engine {
           config: turn.config,
           review: turn.stateReview,
           styleFlags: turn.styleFlags,
+          access: turn.access,
+          sourceSnapshot: turn.sourceSnapshot,
+          sources: this.sources,
+          verify: turn.sourceSnapshot
+            ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
+            : null,
         });
       } catch {
         this._logWarning("保存会话短期状态失败");
       }
     }
-    if (hasAssistant) {
+    if (hasAssistant && accessOk) {
+      const evidenceKeys =
+        Array.isArray(turn.evidenceKeys) && turn.evidenceKeys.length
+          ? turn.evidenceKeys
+          : turn.access && this.readGate
+            ? await this.readGate.sourceKeysForEventIds(eventSourceIds(turn.event))
+            : [];
       this._scheduleMemory({
         event: turn.event,
         memoryKey: turn.memoryKey,
         history: turn.history,
         config: turn.config,
         explicitRemembered: turn.explicitRemembered,
+        access: turn.access,
+        evidenceKeys,
+        evidenceSnapshot: turn.evidenceSnapshot,
+        sourceSnapshot: turn.sourceSnapshot,
       });
     }
     turn.finalized = true;
@@ -1909,6 +2131,10 @@ export class Engine {
       : [];
     return this._serialize(turn.conversationKey, async () => {
       if (turn.finalized) return false;
+      const accessOk = turn.access
+        ? await this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
+        : true;
+      turn.stale = !accessOk;
       const messages = [];
       const firstCommit = !turn.committed;
       if (firstCommit) {
@@ -1928,7 +2154,7 @@ export class Engine {
           sourceEventIds: supplement.sourceEventIds,
         });
       }
-      if (assistant) {
+      if (assistant && accessOk) {
         messages.push({
           role: "assistant",
           content: assistant,
@@ -1940,10 +2166,17 @@ export class Engine {
         await this._recordUnderstanding(
           turn.event,
           messages.map((message) => ({ role: message.role, content: message.content })),
+          {
+            access: turn.access,
+            sourceSnapshot: turn.evidenceSnapshot ?? turn.sourceSnapshot,
+            verifySnapshot: turn.sourceSnapshot
+              ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
+              : null,
+          },
         );
       }
       if (firstCommit) turn.committed = true;
-      if (assistant) {
+      if (assistant && accessOk) {
         turn.deliveredAssistantCount = (turn.deliveredAssistantCount ?? 0) + 1;
       }
       if (supplements.length) {
@@ -1957,7 +2190,7 @@ export class Engine {
         cached.turn.deliveredUserSupplementCount = turn.deliveredUserSupplementCount;
       }
       if (!final) return true;
-      if ((turn.stateReview || turn.styleFlags) && this.conversationState) {
+      if (accessOk && (turn.stateReview || turn.styleFlags) && this.conversationState) {
         try {
           await this.conversationState.updateTurn({
             conversationKey: turn.stateKey,
@@ -1965,18 +2198,34 @@ export class Engine {
             config: turn.config,
             review: turn.stateReview,
             styleFlags: turn.styleFlags,
+            access: turn.access,
+            sourceSnapshot: turn.sourceSnapshot,
+            sources: this.sources,
+            verify: turn.sourceSnapshot
+              ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
+              : null,
           });
         } catch {
           this._logWarning("保存会话短期状态失败");
         }
       }
-      if ((turn.deliveredAssistantCount ?? 0) > 0) {
+      if (accessOk && (turn.deliveredAssistantCount ?? 0) > 0) {
+        const evidenceKeys =
+          Array.isArray(turn.evidenceKeys) && turn.evidenceKeys.length
+            ? turn.evidenceKeys
+            : turn.access && this.readGate
+              ? await this.readGate.sourceKeysForEventIds(eventSourceIds(turn.event))
+              : [];
         this._scheduleMemory({
           event: turn.event,
           memoryKey: turn.memoryKey,
           history: turn.history,
           config: turn.config,
           explicitRemembered: turn.explicitRemembered,
+          access: turn.access,
+          evidenceKeys,
+          evidenceSnapshot: turn.evidenceSnapshot,
+          sourceSnapshot: turn.sourceSnapshot,
         });
       }
       turn.finalized = true;
@@ -1985,7 +2234,55 @@ export class Engine {
     });
   }
 
-  async _recordUnderstanding(event, messages) {
+  async _rememberWithEvidence(
+    memoryKey,
+    text,
+    {
+      type,
+      importance,
+      source,
+      access,
+      audience,
+      maxMemories,
+      event,
+      sourceEventIds = [],
+    },
+  ) {
+    const remote = Boolean(access && access.route?.platform !== "local");
+    let snapshot = null;
+    if (this.readGate && access) {
+      snapshot = await this.readGate.captureSnapshot({ eventIds: sourceEventIds });
+      if (remote && snapshot.keys.length === 0) return null;
+    }
+    const saved = await this.store.remember(memoryKey, text, {
+      type,
+      importance,
+      source,
+      status: remote ? "candidate" : "confirmed",
+      audience,
+      version: 1,
+      maxMemories,
+    });
+    if (!saved?.id) return null;
+    if (remote && snapshot && this.sources?.attachEvidence) {
+      try {
+        if (!(await this.readGate.snapshotIsCurrent(snapshot))) return saved;
+        const attached = await this.sources.attachEvidence({
+          memoryKey,
+          memoryId: saved.id,
+          sourceKeys: snapshot.keys,
+        });
+        if (attached?.ok && attached.value?.status === "confirmed") {
+          return { ...saved, status: "confirmed" };
+        }
+      } catch {
+        this._logWarning("保存记忆证据失败，保留 candidate");
+      }
+    }
+    return saved;
+  }
+
+  async _recordUnderstanding(event, messages, options = {}) {
     if (
       !this.understanding ||
       typeof this.understanding.recordTurn !== "function" ||
@@ -1995,28 +2292,42 @@ export class Engine {
       return;
     }
     try {
-      await this.understanding.recordTurn({ event, messages });
+      await this.understanding.recordTurn({
+        event,
+        messages,
+        access: options.access ?? null,
+        sourceSnapshot: options.sourceSnapshot ?? null,
+        verifySnapshot: options.verifySnapshot ?? null,
+      });
     } catch {
       this._logWarning("记录用户画像素材失败");
     }
   }
 
-  async _recall({ event, memoryKey, conversationKey, config, args }) {
+  async _recall({ event, memoryKey, conversationKey, config, args, access = null }) {
     const memoryEnabled = config.memory?.enabled !== false;
     const memoryMatches =
       args.source === "history" || !memoryEnabled
         ? []
-        : await this.store.searchMemories(memoryKey, args.query, { limit: args.limit });
+        : await this.store.searchMemories(memoryKey, args.query, {
+            limit: args.limit,
+            access,
+            gate: this.readGate,
+            extraKeys: access?.legacyMemoryKeys ?? [],
+          });
     if (memoryMatches.length) {
-      return {
-        found: true,
-        source: "memory",
+      return this._withRecallSnapshot(
+        {
+          found: true,
+          source: "memory",
         results: memoryMatches.map((memory) => ({
           text: String(memory.text ?? "").slice(0, 500),
           type: memory.type,
           importance: memory.importance,
         })),
-      };
+        },
+        await this._recallSnapshot({ memoryRows: memoryMatches }),
+      );
     }
     if (args.source === "memory") {
       return {
@@ -2031,37 +2342,51 @@ export class Engine {
 
     const historyMatches = await this.store.searchHistory(conversationKey, args.query, {
       limit: args.limit,
+      access,
+      gate: this.readGate,
     });
     if (historyMatches.length) {
-      return {
-        found: true,
-        source: "history",
-        origin: "local",
+      return this._withRecallSnapshot(
+        {
+          found: true,
+          source: "history",
+          origin: "local",
         results: historyMatches.map((message) => ({
           role: message.role,
           text: String(message.content ?? "").slice(0, 500),
         })),
-      };
+        },
+        await this._recallSnapshot({
+          historyRows: historyMatches.slice(0, args.limit),
+        }),
+      );
     }
 
     if (event.channel === "onebot" && typeof this.services.fetchHistory === "function") {
       try {
-        const remoteMessages = await this.services.fetchHistory(event);
+        const fetched = await this.services.fetchHistory(event);
+        const remoteMessages =
+          this.readGate && access
+            ? await this.readGate.filterRemoteHistory(access, fetched)
+            : fetched;
         const remoteMatches = rankMatches(remoteMessages, args.query, {
           limit: args.limit,
           textOf: (message) => message.text,
           compare: (left, right) => (right.time ?? 0) - (left.time ?? 0),
         });
         if (remoteMatches.length) {
-          return {
-            found: true,
-            source: "history",
-            origin: "napcat",
+          return this._withRecallSnapshot(
+            {
+              found: true,
+              source: "history",
+              origin: "napcat",
             results: remoteMatches.map((message) => ({
               role: message.role,
               text: String(message.text ?? "").slice(0, 500),
             })),
-          };
+            },
+            await this._recallSnapshot({ remoteMessages: remoteMatches }),
+          );
         }
       } catch (error) {
         this._logWarning("聊天记录搜索失败，按未找到处理", error);
@@ -2076,24 +2401,76 @@ export class Engine {
     };
   }
 
-  async _promptMemories(memoryKey, config) {
-    const memory = config.memory ?? {};
-    if (memory.enabled === false || memory.maxInjected === 0) return [];
-    const limit = Number.isInteger(memory.maxInjected) ? memory.maxInjected : 10;
-    if (limit < 1) return [];
-    return this.store.memories(memoryKey, { limit, touch: true });
+  async _recallSnapshot(input) {
+    if (!this.readGate || !this.readGate.captureSnapshot) return null;
+    try {
+      return await this.readGate.captureSnapshot(input);
+    } catch {
+      return null;
+    }
   }
 
-  _scheduleMemory({ event, memoryKey, history, config, explicitRemembered }) {
+  _withRecallSnapshot(content, snapshot) {
+    if (snapshot) {
+      Object.defineProperty(content, "__sourceSnapshot", {
+        value: snapshot,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+    }
+    return content;
+  }
+
+  async _promptMemories(memoryKey, config, access = null) {
+    const memory = config.memory ?? {};
+    if (memory.enabled === false || memory.maxInjected === 0) return [];
+    if (this.readGate && !access) return [];
+    const limit = Number.isInteger(memory.maxInjected) ? memory.maxInjected : 10;
+    if (limit < 1) return [];
+    return this.store.memories(memoryKey, {
+      limit,
+      touch: true,
+      access,
+      gate: this.readGate,
+      extraKeys: access?.legacyMemoryKeys ?? [],
+    });
+  }
+
+  _scheduleMemory({
+    event,
+    memoryKey,
+    history,
+    config,
+    explicitRemembered,
+    access = null,
+    evidenceKeys = [],
+    evidenceSnapshot = null,
+    sourceSnapshot = null,
+  }) {
     if (!this.memory || explicitRemembered) return;
     const memory = config.memory ?? {};
     if (memory.enabled === false || memory.autoExtract === false) return;
+    if (this.readGate && !access) return;
     try {
       const task = this.memory.afterTurn({
         event,
         memoryKey,
         history,
         config,
+        access,
+        readGate: this.readGate,
+        audience: this.readGate ? this.readGate.audienceFor(access) : { kind: "none" },
+        sourceEventIds: eventSourceIds(event),
+        evidenceKeys,
+        commitCheck: access
+          ? () => this._commitAccessCurrent(event, access, sourceSnapshot)
+          : null,
+        evidenceSnapshot,
+        attachEvidence:
+          this.sources && typeof this.sources.attachEvidence === "function"
+            ? (args) => this.sources.attachEvidence(args)
+            : null,
       });
       task?.catch?.(() => {});
     } catch {
@@ -2101,9 +2478,51 @@ export class Engine {
     }
   }
 
+  /**
+   * 提交前复查：身份/共享/权限版本与输入来源都必须仍有效。
+   * 未接入读链闸门时保持旧行为。
+   */
+  async _commitAccessCurrent(event, access, snapshot = null) {
+    if (!this.readGate) return true;
+    if (!access) return false;
+    try {
+      const next = await this.readGate.access({
+        event,
+        purpose: access.purpose === "admin_audit" ? "chat" : access.purpose,
+      });
+      if (!next) return false;
+      if (
+        next.identityVersion !== access.identityVersion ||
+        next.permissionVersion !== access.permissionVersion
+      ) {
+        return false;
+      }
+      if (snapshot) {
+        // 与生成前固定下来的原始版本比较；绝不在这里重新取基准。
+        return await this.readGate.snapshotIsCurrent(snapshot);
+      }
+      return await this.readGate.isCurrentForEventIds(eventSourceIds(event));
+    } catch {
+      return false;
+    }
+  }
+
   async flushMemory(options) {
     if (!this.memory || typeof this.memory.flush !== "function") return true;
     return this.memory.flush(options);
+  }
+
+  /**
+   * 治理投影完成后的读缓存清理：只清派生结果，不删账本/原 route 历史。
+   * 撤回/删除/撤权的原文与派生正文由来源状态和 Store 读闸门负责，权限恢复后
+   * 仍不会从 DB 复活已撤回正文。
+   */
+  invalidateRouteCaches(routeIds = []) {
+    this._dedupe.clear();
+    if (this.perception && typeof this.perception.clearRoutes === "function") {
+      this.perception.clearRoutes(routeIds);
+    }
+    return true;
   }
 
   _friendlyAIError(error) {

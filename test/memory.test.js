@@ -353,3 +353,51 @@ test("flush waits for queued memory extraction", async (t) => {
   assert.equal(await manager.flush({ timeoutMs: 1000 }), true);
   assert.equal((await store.memories(key)).length, 1);
 });
+
+test("远端证据绑定失败时记忆保持 candidate，不发布 confirmed", async (t) => {
+  const { store } = await setup(t);
+  const config = configured({ memory: { minImportance: 7 } });
+  const manager = new MemoryManager({
+    getConfig: async () => config,
+    store,
+    logger: noopLogger,
+    chat: async () =>
+      reply({
+        should_remember: true,
+        memory_type: "fact",
+        content: "用户住在测试路",
+        importance: 9,
+        reason: "稳定事实",
+      }),
+  });
+  const key = JSON.stringify(["private-memory", "onebot", "20002"]);
+  const evidenceSnapshot = {
+    sources: [{ key: "source-onebot-x", version: 1 }],
+    keys: ["source-onebot-x"],
+  };
+  await manager.afterTurn({
+    event: event({ userId: "20002", conversationId: "20002" }),
+    memoryKey: key,
+    config,
+    access: { route: { platform: "onebot" } },
+    audience: { kind: "private", routeIds: ["route-x"] },
+    readGate: {
+      snapshotIsCurrent: async () => true,
+      filterMemoryRows: async (_access, rows) => rows,
+    },
+    evidenceSnapshot,
+    evidenceKeys: ["source-onebot-x"],
+    attachEvidence: async () => ({
+      ok: false,
+      code: "INVALID_EVIDENCE",
+      retryable: false,
+      message: "证据失效",
+    }),
+  });
+  const memories = await store.memories(key);
+  assert.equal(memories.length, 1);
+  const row = store.storage.main
+    .prepare("SELECT status FROM store_memories WHERE id = ?")
+    .get(memories[0].id);
+  assert.equal(row.status, "candidate");
+});

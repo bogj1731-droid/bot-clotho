@@ -7,6 +7,7 @@ import { SqliteStorage } from "./storage/sqlite.js";
 import { StoreRepository } from "./storage/store-repository.js";
 import { createBackup } from "./storage/backup.js";
 import { fingerprintSnapshot, importLegacyFile } from "./storage/legacy-import.js";
+import { normalizeAudience } from "./sources/keys.js";
 
 const MAX_HISTORY = 80;
 const DEFAULT_MAX_MEMORIES = 50;
@@ -25,6 +26,13 @@ export const MEMORY_SOURCES = Object.freeze(["auto", "tool", "manual"]);
 
 const MEMORY_TYPE_SET = new Set(MEMORY_TYPES);
 const MEMORY_SOURCE_SET = new Set(MEMORY_SOURCES);
+const MEMORY_STATUSES = Object.freeze([
+  "confirmed",
+  "candidate",
+  "retracted_pending",
+  "deleted",
+]);
+const MEMORY_STATUS_SET = new Set(MEMORY_STATUSES);
 
 function clone(value) {
   return structuredClone(value);
@@ -368,9 +376,13 @@ export class Store {
     });
   }
 
-  async history(key) {
+  async history(key, { access = null, gate = null } = {}) {
     return this._locked(() =>
-      this.repository.history(normalizeKey(key), { limit: MAX_HISTORY }),
+      this.repository.history(normalizeKey(key), {
+        limit: MAX_HISTORY,
+        access,
+        gate,
+      }),
     );
   }
 
@@ -389,24 +401,59 @@ export class Store {
     return this._locked(() => this.repository.resetHistory(normalizeKey(key)));
   }
 
-  async memories(key, { limit = null, touch = false, touchIntervalMs = TOUCH_INTERVAL_MS } = {}) {
+  async memories(
+    key,
+    {
+      limit = null,
+      touch = false,
+      touchIntervalMs = TOUCH_INTERVAL_MS,
+      access = null,
+      gate = null,
+      extraKeys = [],
+    } = {},
+  ) {
     return this._locked(async () => {
       const normalized = normalizeKey(key);
       if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
         throw new TypeError("记忆 limit 必须是正整数");
       }
-      return this.repository.memories(normalized, {
+      const keys = [normalized];
+      if (Array.isArray(extraKeys)) {
+        for (const extra of extraKeys) {
+          if (typeof extra !== "string" || !extra.trim()) continue;
+          if (!keys.includes(extra)) keys.push(extra);
+        }
+      }
+      return this.repository.memories(keys, {
         limit,
         touch,
         touchIntervalMs,
+        access,
+        gate,
+        scopeKeys: keys,
       });
     });
   }
 
-  async searchMemories(key, query, { limit = 10 } = {}) {
+  async searchMemories(
+    key,
+    query,
+    { limit = 10, access = null, gate = null, extraKeys = [] } = {},
+  ) {
     return this._locked(async () => {
       const normalized = normalizeKey(key);
-      const list = await this.repository.memories(normalized);
+      const keys = [normalized];
+      if (Array.isArray(extraKeys)) {
+        for (const extra of extraKeys) {
+          if (typeof extra !== "string" || !extra.trim()) continue;
+          if (!keys.includes(extra)) keys.push(extra);
+        }
+      }
+      const list = await this.repository.memories(keys, {
+        access,
+        gate,
+        scopeKeys: keys,
+      });
       return rankMatches(list, query, {
         limit,
         textOf: (memory) => memory.text,
@@ -415,11 +462,13 @@ export class Store {
     });
   }
 
-  async searchHistory(key, query, { limit = 10 } = {}) {
+  async searchHistory(key, query, { limit = 10, access = null, gate = null } = {}) {
     return this._locked(async () => {
       const normalized = normalizeKey(key);
       const messages = (await this.repository.history(normalized, {
         limit: MAX_HISTORY,
+        access,
+        gate,
       })).filter(
         (message) =>
           ["user", "assistant"].includes(message.role) &&
@@ -446,6 +495,9 @@ export class Store {
       source = "manual",
       maxMemories = DEFAULT_MAX_MEMORIES,
       now = new Date().toISOString(),
+      status = "confirmed",
+      audience = { kind: "none" },
+      version = 1,
     } = {},
   ) {
     return this._locked(async () => {
@@ -461,6 +513,11 @@ export class Store {
       if (!Number.isInteger(maxMemories) || maxMemories < 1) {
         throw new TypeError("maxMemories 必须是正整数");
       }
+      if (!MEMORY_STATUS_SET.has(status)) throw new TypeError("记忆状态无效");
+      if (!Number.isSafeInteger(version) || version < 1) {
+        throw new TypeError("记忆版本必须是正整数");
+      }
+      const normalizedAudience = normalizeAudience(audience);
       const timestamp = isoTime(now, new Date().toISOString());
       const memory = {
         id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -471,6 +528,9 @@ export class Store {
         createdAt: timestamp,
         updatedAt: timestamp,
         lastAccessedAt: timestamp,
+        status,
+        audience: normalizedAudience,
+        version,
       };
       return this.repository.remember(normalized, memory, { maxMemories });
     });

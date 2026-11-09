@@ -931,7 +931,13 @@ function normalizeHistoryMessage(message, time) {
     message?.message_sent_type === "self" || (selfId && senderId === selfId)
       ? "assistant"
       : "user";
-  return { role, text: text.slice(0, 1_000), time };
+  const messageId = historyMessageId(message);
+  return {
+    role,
+    text: text.slice(0, 1_000),
+    time,
+    ...(messageId ? { messageId } : {}),
+  };
 }
 
 function classifyOneBotResult(payload, action) {

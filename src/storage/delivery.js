@@ -67,6 +67,8 @@ function normalizeCreatePlanInput(input) {
     sourceEventIds = [],
     units,
     planId = null,
+    inputVersion = 0,
+    accessVersion = 0,
   } = input;
 
   if (!isNonEmptyString(routeId)) {
@@ -125,6 +127,12 @@ function normalizeCreatePlanInput(input) {
   if (planId !== null && !isNonEmptyString(planId)) {
     return fail("INVALID_PLAN_ID", "planId 必须是 null 或非空字符串");
   }
+  if (!Number.isSafeInteger(inputVersion) || inputVersion < 0) {
+    return fail("INVALID_INPUT_VERSION", "inputVersion 必须是非负安全整数");
+  }
+  if (!Number.isSafeInteger(accessVersion) || accessVersion < 0) {
+    return fail("INVALID_ACCESS_VERSION", "accessVersion 必须是非负安全整数");
+  }
 
   return ok({
     routeId,
@@ -132,6 +140,8 @@ function normalizeCreatePlanInput(input) {
     sourceEventIds: [...sourceEventIds],
     units: normalizedUnits,
     planId: planId ?? newId("plan"),
+    inputVersion,
+    accessVersion,
   });
 }
 
@@ -199,7 +209,7 @@ export class DeliveryRepository {
   async createPlan(input) {
     const normalized = normalizeCreatePlanInput(input);
     if (!normalized.ok) return normalized;
-    const { routeId, turnId, sourceEventIds, units, planId } =
+    const { routeId, turnId, sourceEventIds, units, planId, inputVersion, accessVersion } =
       normalized.value;
 
     return this.#storage.withWriteBarrier(() =>
@@ -216,7 +226,7 @@ export class DeliveryRepository {
 
         const existing = db
           .prepare(
-            "SELECT id, route_id, turn_id FROM delivery_plans WHERE id = ?",
+            "SELECT id, route_id, turn_id, input_version, access_version FROM delivery_plans WHERE id = ?",
           )
           .get(planId);
         if (existing) {
@@ -224,6 +234,8 @@ export class DeliveryRepository {
             routeId,
             turnId,
             units,
+            inputVersion,
+            accessVersion,
           });
         }
 
@@ -249,11 +261,13 @@ export class DeliveryRepository {
             `INSERT INTO turns (
                id, route_id, source_ids_json, input_version, access_version,
                state, created_at, updated_at
-             ) VALUES (?, ?, ?, 0, 0, 'planned', ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, 'planned', ?, ?)`,
           ).run(
             resolvedTurnId,
             routeId,
             JSON.stringify(sourceEventIds),
+            inputVersion,
+            accessVersion,
             now,
             now,
           );
@@ -264,8 +278,8 @@ export class DeliveryRepository {
           `INSERT INTO delivery_plans (
              id, turn_id, candidate_id, route_id, input_version,
              access_version, debug_session_id, status, created_at
-           ) VALUES (?, ?, NULL, ?, 0, 0, NULL, 'pending', ?)`,
-        ).run(planId, resolvedTurnId, routeId, now);
+           ) VALUES (?, ?, NULL, ?, ?, ?, NULL, 'pending', ?)`,
+        ).run(planId, resolvedTurnId, routeId, inputVersion, accessVersion, now);
 
         const insertUnit = db.prepare(
           `INSERT INTO delivery_units (
@@ -812,11 +826,17 @@ export class DeliveryRepository {
     );
   }
 
-  #reuseExistingPlan(db, existing, { routeId, turnId, units }) {
+  #reuseExistingPlan(db, existing, { routeId, turnId, units, inputVersion, accessVersion }) {
     if (existing.route_id !== routeId) {
       return fail(
         "PLAN_CONFLICT",
         `planId ${existing.id} 已属于其他 route，不能复用到 ${routeId}`,
+      );
+    }
+    if (existing.input_version !== inputVersion || existing.access_version !== accessVersion) {
+      return fail(
+        "PLAN_VERSION_STALE",
+        `planId ${existing.id} 的来源/权限版本已变化，不能复用旧计划`,
       );
     }
     if (turnId !== null && existing.turn_id !== turnId) {

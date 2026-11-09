@@ -84,6 +84,17 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - 表情库：全局共享；使用记录 `usage.json` 按会话统计。
 - OneBot 群聊只有被 @ 才进入 Engine。
 
+## 阶段2 读链与来源门
+
+- 统一入口：`src/security/read-gate.js` 的 `ReadGate.access()` 调用 `GovernanceHub.trustedAccess()` 构造服务端可信 `AccessContext`（actor/route/purpose/identityVersion/permissionVersion/sharedRouteIds/postKey）；模型不能传 actor、admin 或共享范围。本机聊天使用受限 local access 与 `chat` 用途，但仍不绕过暂停/动作约束。
+- 读取顺序：历史、长期记忆、`recall`、聊天退出、本机命令、短期上下文、画像注入先在 `StoreRepository.historyMeta()`/`Store.memories()` 等入口按 route、受众、来源状态与版本过滤，再做排序、`limit` 和注入；无权正文、摘要、标题、来源路径不进入模型请求。过滤后无可读 access 时 `_runAI` 直接返回 suppressed，不调用模型。
+- 来源快照：生成前用 `ReadGate.captureSnapshot()` 捕获本轮真实依赖（入站事件、实际进入模型的历史行、记忆证据、会话/画像派生 artifact）的来源 key/version，turn 携带该快照；提交与发送阶段只比对这些原版本，不在检查时重新取样刷新基准。快照失效时草稿不写 assistant、不更新画像/短期状态、不发送。
+- 历史：`store_history` 仍只存事件/投递引用；event 行按 `source_status` 受众判断，delivery 行继承 turn 输入来源（`turns.source_ids_json`）的受众交集，任一来源不可读则整行不可读；无来源旧行只在原 route 兼容读取。撤回/删除后即使原文/摘要仍在别的表，也不会被重新读出。
+- 记忆：`store_memories.status` 为 `confirmed/candidate/retracted_pending/deleted` 并带 `version/audience_json`；普通注入只读 confirmed 与“旧无来源且 none 受众”的 candidate，`retracted_pending` 仅管理员审计可见，deleted 永不注入。`memory_evidence` 记录每条记忆的来源与版本；被撤回来源支撑的记忆转 `retracted_pending`，仍有独立有效证据的保持 confirmed。远端记忆先写不可注入 candidate，证据附件返回 confirmed 才发布；附件失败或没有可核验来源时保留 candidate，不谎称已保护。
+- 交付：`delivery_plans` 保存生成前快照的 `input_version/access_version`；同一 plan 版本变化返回 `PLAN_VERSION_STALE`。每次实际发送前 `verifyAllowed` 重查暂停、名单、access 的 identity/permission 版本并比较原来源快照（`snapshotIsCurrent`），失败只取消 pending，已 sent/sending/unknown 不回滚、不重试。
+- 感知：`src/security/perception.js` 只在进程内存记录本 route 最近 10 分钟内实际进入模型输入的事件；ID 域统一为账本 event ID，平台消息 ID 先经 `ReadGate.resolveEventIdsForPlatformMessageIds()` 映射。撤回到达时先判断是否已看到、再执行撤回投影；已看到不重抽，其余每 key 一次 80% 本地判断，不额外调用模型、不写库、不从数据库复活原文。
+- 投影 hook：启动在 `hub.init()` 重放 pending 之前注册 `runtime-reads`，清理 route 缓存、会话/画像/用户理解派生；明确删除还清授权原文、记忆与投递正文，保留墓碑/去重；撤回、撤权不永久删本人原 route 消息。恢复重放走同一 hook；缺最新日志、hook 失败或投影未完成时 route 保持阻断。
+
 ## AI 与工具
 
 - 默认模型 `deepseek-flash`，思考模式开启，`ai.reasoningEffort` 可选 `low/high/max`。
@@ -132,6 +143,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - 回复成功后把用户消息、最近历史和记忆库 key 交给 `MemoryManager` 异步判断，不阻塞回复。
 - `MemoryManager` 的明确关键词快捷路径优先；普通消息使用关闭思考的低成本 AI 请求（默认 300 tokens、15 秒超时）。
 - 自动保存要求 `importance >= memory.minImportance`；明确“记住”请求保存为重要度 9。
+- 保存时写入真实 `audience`、`status` 与来源证据；`MemoryManager` 在判断前后各复查一次 AccessContext 与来源快照，stale 结果丢弃。模型工具 `remember/forget` 与自动保存走同一读闸门；`forget` 只删长期记忆，不删账本或原文。
 - `Store.remember()` 负责文本归一化去重、重要度合并、按 `memory.maxPerKey` 修剪。
 - 记忆库 key：私聊 `identityLinks` 命中时共享身份，否则 `["private-memory", channel, userId]`；群聊 `["group-memory", channel, groupId]`。
 - 群记忆群内共享；网页记忆页可切换私聊/群/身份范围。
@@ -142,8 +154,8 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - AI 在不确定过去细节、缺少记忆或用户追问约定/偏好时调用 `recall`；工具参数为关键词、`source` 和 `limit`。
 - `recall` 只查本地长期记忆和当前会话聊天记录，不查公开网页。
 - `source=auto` 的顺序固定：当前范围全部长期记忆 → 当前会话本地最近 80 条 → OneBot 按需拉取 NapCat 历史。
-- 长期记忆搜索不受 `maxInjected` 限制，会搜索当前记忆库全部条目；结果按匹配度、重要度、最近访问排序。
-- 本地聊天记录搜索只读当前会话的 `user`/`assistant` 文本，不跨私聊、群聊或身份绑定。
+- 长期记忆搜索不受 `maxInjected` 限制，但只搜索当前 access 可读的条目（含 `legacyMemoryKey` 兼容范围）；结果先按 ACL/来源门过滤，再按匹配度、重要度、最近访问排序。
+- 本地聊天记录搜索只读当前会话的 `user`/`assistant` 文本，不跨私聊、群聊或身份绑定；OneBot 远程历史在注入前同样按 route/来源门过滤。
 - OneBot 远程历史按页拉取，每页 100 条，不设总条数上限；只保留最近 7 天，超出后停止。会尝试相反分页方向，遇到重复/无更早记录即停止。
 - 远程历史使用 `get_friend_msg_history` / `get_group_msg_history`，关闭图片 URL 和合并消息解析；失败按未找到处理。
 - 本地未命中时：私人往事直接承认真忘；公开知识、实时信息或模型确实不会的问题改用 `web_search`。

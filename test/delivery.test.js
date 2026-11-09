@@ -433,8 +433,10 @@ test("queue delay and previous work are cancelled before the send boundary", asy
     },
   });
   await tick();
-  assert.equal(delaySignal, controller.signal);
+  assert.ok(delaySignal, "delay sleep 应收到组合取消信号");
+  assert.equal(delaySignal.aborted, false);
   controller.abort();
+  assert.equal(delaySignal.aborted, true, "调用方 abort 必须传到 delay sleep");
   await assert.rejects(pending, (error) => error.code === "CANCELLED");
   assert.equal(sent, 0);
 

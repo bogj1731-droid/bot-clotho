@@ -654,6 +654,114 @@ export class SourceService {
   }
 
   /**
+   * 覆盖式登记派生依赖（会话状态/每日画像等每次更新都依赖当前来源版本）。
+   * 已有同 kind 行时以本次 active 版本整体替换；来源缺失/已失效时删除旧行并
+   * 返回 stale，调用方不得写入派生正文。空来源返回 none，不登记。
+   * @param {{artifactId: string, kind: string, sourceKeys: string[]}} input
+   */
+  async updateDerived(input = {}) {
+    let artifactId;
+    let kind;
+    let sourceKeys;
+    try {
+      if (!isRecord(input)) throw new TypeError("updateDerived 参数必须是普通对象");
+      artifactId = requireNonEmptyString(input.artifactId, "artifactId");
+      kind = requireNonEmptyString(input.kind, "kind");
+      sourceKeys = normalizeSourceKeys(input.sourceKeys ?? [], "sourceKeys", {
+        allowEmpty: true,
+      });
+    } catch (error) {
+      if (error instanceof TypeError) return fail("INVALID_DERIVED", error.message);
+      throw error;
+    }
+    const now = this.#timestamp();
+    const notReady = await this.#ensureReady();
+    if (notReady) return notReady;
+    try {
+      return await this.storage.withWriteBarrier(() => {
+        this.#recoverLocked();
+        const db = this.storage.main;
+        const existing = db
+          .prepare("SELECT DISTINCT kind FROM derived_sources WHERE artifact_id = ?")
+          .all(artifactId);
+        if (existing.length > 0 && existing.some((row) => row.kind !== kind)) {
+          throw new SourceConflictError(`artifactId ${artifactId} 已存在且 kind 不同`);
+        }
+        if (sourceKeys.length === 0) {
+          this.storage.transaction((tx) => {
+            tx.prepare("DELETE FROM derived_sources WHERE artifact_id = ?").run(artifactId);
+          });
+          return ok({ artifactId, status: "none" });
+        }
+        const sourceRows = this.#selectSourceRows(db, sourceKeys);
+        const staleKeys = [];
+        for (const key of sourceKeys) {
+          const row = sourceRows.find((item) => item.source_key === key);
+          if (!row || row.status !== "active") uniquePush(staleKeys, key);
+        }
+        if (staleKeys.length > 0) {
+          this.storage.transaction((tx) => {
+            tx.prepare("DELETE FROM derived_sources WHERE artifact_id = ?").run(artifactId);
+          });
+          return ok({ artifactId, status: "stale", staleKeys });
+        }
+        this.storage.transaction((tx) => {
+          tx.prepare("DELETE FROM derived_sources WHERE artifact_id = ?").run(artifactId);
+          const insert = tx.prepare(
+            `INSERT INTO derived_sources
+               (artifact_id, kind, source_key, source_version, created_at)
+             VALUES (?, ?, ?, ?, ?)`,
+          );
+          for (const row of sourceRows) {
+            insert.run(artifactId, kind, row.source_key, row.version, now);
+          }
+        });
+        return ok({ artifactId, status: "active" });
+      });
+    } catch (error) {
+      if (error instanceof SourceConflictError) {
+        return fail("DERIVED_CONFLICT", error.message);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * 读取来源行的治理字段（不含正文），供投影清理定位原事件/平台消息。
+   * @param {string[]} keys
+   */
+  async sourceRecords(keys) {
+    let normalized;
+    try {
+      normalized = normalizeSourceKeys(keys ?? [], "sourceKeys", { allowEmpty: true });
+    } catch (error) {
+      if (error instanceof TypeError) return fail("INVALID_SOURCE_KEYS", error.message);
+      throw error;
+    }
+    const notReady = await this.#ensureReady();
+    if (notReady) return notReady;
+    return this.storage.withWriteBarrier(() => {
+      this.#recoverLocked();
+      const db = this.storage.main;
+      const records = [];
+      for (const key of normalized) {
+        const row = this.#selectSource(db, key);
+        if (!row) continue;
+        records.push({
+          key: row.source_key,
+          routeId: row.route_id ?? null,
+          eventId: row.event_id ?? null,
+          platformMessageId: row.platform_message_id ?? null,
+          status: row.status,
+          version: row.version,
+          audience: row.audience_json ? JSON.parse(row.audience_json) : null,
+        });
+      }
+      return ok({ sources: records });
+    });
+  }
+
+  /**
    * 读取派生依赖及当前来源状态；调用方（security）据此计算受众交集。
    * @param {string} artifactId
    */

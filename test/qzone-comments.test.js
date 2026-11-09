@@ -64,6 +64,7 @@ async function fixture(
     isReady,
     timers,
     onebotCall,
+    canInteractUser,
   } = {},
 ) {
   const root = await temporaryDirectory(t);
@@ -144,6 +145,7 @@ async function fixture(
     ...(typeof now === "function" ? { now } : {}),
     ...(typeof isReady === "function" ? { isReady } : {}),
     ...(timers ? { timers } : {}),
+    ...(typeof canInteractUser === "function" ? { canInteractUser } : {}),
     logger: { info() {}, warn() {}, error() {}, debug() {} },
     chat: async () => {
       chatCalls += 1;
@@ -329,6 +331,46 @@ test("self, non-friend, blocked, and AI-skipped comments are not sent", async (t
   assert.equal(state.seenComments["123456_post-1_stranger"].status, "filtered");
   assert.equal(state.seenComments["123456_post-1_blocked"].status, "filtered");
   assert.equal(state.seenComments["123456_post-1_ai-skip"].status, "skipped");
+});
+
+test("统一名单 canInteractUser 与实际空间规则取交集", async (t) => {
+  const calls = [];
+  let allowed = false;
+  const f = await fixture(t, {
+    canInteractUser: async (uin) => {
+      calls.push(uin);
+      return allowed;
+    },
+  });
+  f.moods["123456"] = [ownMood()];
+  await f.manager.pollNow();
+  f.moods["123456"] = [
+    ownMood([
+      { id: "gate-1", uin: "222", name: "好友", content: "名单拒绝的评论" },
+    ]),
+  ];
+
+  await f.manager.pollNow();
+
+  assert.equal(f.requests.length, 0);
+  assert.deepEqual(calls, ["222"]);
+  let state = JSON.parse(await readFile(f.statePath, "utf8"));
+  assert.equal(state.seenComments["123456_post-1_gate-1"].status, "filtered");
+
+  allowed = true;
+  f.moods["123456"] = [
+    ownMood([
+      { id: "gate-1", uin: "222", name: "好友", content: "名单拒绝的评论" },
+      { id: "gate-2", uin: "222", name: "好友", content: "名单允许的评论" },
+    ]),
+  ];
+
+  await f.manager.pollNow();
+
+  assert.deepEqual(calls, ["222", "222"]);
+  assert.equal(f.requests.length, 1);
+  state = JSON.parse(await readFile(f.statePath, "utf8"));
+  assert.equal(state.seenComments["123456_post-1_gate-2"].status, "replied");
 });
 
 test("@ + QZone link comments once and records the external post", async (t) => {

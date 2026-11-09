@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { normalizeStyleFlags } from "./conversation-style.js";
 import { routeForEvent } from "./core/conversation.js";
+import { routeKey } from "./core/keys.js";
 
 export const SHORT_EMOTION_LABELS = Object.freeze([
   "neutral",
@@ -748,16 +749,78 @@ export function normalizeConversationReview(raw, currentUser = "") {
 }
 
 export class ConversationState {
-  constructor({ root, logger = console }) {
+  constructor({ root, logger = console, sources = null }) {
     if (typeof root !== "string" || !root.trim()) {
       throw new TypeError("root 必须是非空路径");
     }
     this.root = path.resolve(root);
     this.file = path.join(this.root, FILE);
     this.logger = logger;
+    this.sources = sources;
     this.data = emptyData();
     this._queue = Promise.resolve();
     this._initialized = null;
+  }
+
+  async _artifactCurrent(artifactId) {
+    if (!this.sources || typeof this.sources.getDerived !== "function") return false;
+    try {
+      const derived = await this.sources.getDerived(artifactId);
+      if (!derived?.ok || derived.value?.status !== "active") return false;
+      const refs = derived.value.sources.map((source) => ({
+        key: source.key,
+        version: source.version,
+      }));
+      if (!refs.length) return false;
+      const current = await this.sources.isCurrent({ sources: refs });
+      return Boolean(current?.ok && current.value?.current === true);
+    } catch {
+      return false;
+    }
+  }
+
+  _conversationUsable(key, value, access) {
+    if (!value) return false;
+    if (!access || !this.sources) return true;
+    if (!Array.isArray(value.sourceKeys) || value.sourceKeys.length === 0) return false;
+    return this._artifactCurrent(`conversation-state:${key}`);
+  }
+
+  _profileUsable(ownerKey, profile, access) {
+    if (!profile) return false;
+    if (!access || !this.sources) return true;
+    if (!Array.isArray(profile.sourceKeys) || profile.sourceKeys.length === 0) return false;
+    return this._artifactCurrent(`conversation-profile:${ownerKey}`);
+  }
+
+  artifactIdsForInjection({ event, config = {} } = {}) {
+    if (!event) return [];
+    const ownerKey = personStateKey(event, config);
+    const currentKey = conversationStateKey(event);
+    const currentVisibilityKey = contextVisibilityKey(event);
+    const ids = [];
+    const add = (key, value) => {
+      if (Array.isArray(value?.sourceKeys) && value.sourceKeys.length) {
+        ids.push(`conversation-state:${key}`);
+      }
+    };
+    add(currentKey, this.data.conversations[currentKey]);
+    if (
+      Array.isArray(this.data.profiles[ownerKey]?.sourceKeys) &&
+      this.data.profiles[ownerKey].sourceKeys.length
+    ) {
+      ids.push(`conversation-profile:${ownerKey}`);
+    }
+    for (const [key, value] of Object.entries(this.data.conversations)) {
+      if (value?.ownerKey !== ownerKey) continue;
+      const visible =
+        event.scope === "private" ||
+        key === currentKey ||
+        (value.visibility === "group" &&
+          value.visibilityKey === currentVisibilityKey);
+      if (visible) add(key, value);
+    }
+    return [...new Set(ids)];
   }
 
   init() {
@@ -819,7 +882,7 @@ export class ConversationState {
     }
   }
 
-  async context(conversationKey, config = {}, now = Date.now()) {
+  async context(conversationKey, config = {}, now = Date.now(), options = {}) {
     await this.init();
     return this._locked(async () => {
       if (!HASHED_KEY.test(conversationKey)) {
@@ -828,24 +891,37 @@ export class ConversationState {
       const bounds = resolveBounds(config, now);
       const changed = pruneData(this.data, bounds);
       if (changed) await this._writeUnlocked();
+      const raw = this.data.conversations[conversationKey];
+      const conversation =
+        options.access && this.sources
+          ? (await this._conversationUsable(
+              conversationKey,
+              raw,
+              options.access,
+            ))
+            ? projectConversation(raw, bounds.now, bounds)
+            : null
+          : projectConversation(raw, bounds.now, bounds);
       return {
-        conversation: projectConversation(
-          this.data.conversations[conversationKey],
-          bounds.now,
-          bounds,
-        ),
+        conversation,
         global: projectGlobal(this.data.globalEmotion, bounds.now, bounds.globalTtlMs),
       };
     });
   }
 
-  async visibleContext(event, config = {}, now = Date.now()) {
+  async visibleContext(event, config = {}, accessOrNow = null, now = Date.now()) {
     await this.init();
     if (!isPlainObject(event) || !["local", "onebot", "qq"].includes(event.channel)) {
       throw new TypeError("event 无效");
     }
+    const access =
+      accessOrNow && typeof accessOrNow === "object" ? accessOrNow : null;
+    const clock =
+      typeof accessOrNow === "number" && Number.isFinite(accessOrNow)
+        ? accessOrNow
+        : now;
     return this._locked(async () => {
-      const bounds = resolveBounds(config, now);
+      const bounds = resolveBounds(config, clock);
       const changed = pruneData(this.data, bounds);
       if (changed) await this._writeUnlocked();
       const ownerKey = personStateKey(event, config);
@@ -871,9 +947,28 @@ export class ConversationState {
           conversationKey: key,
           ...projectConversation(value, bounds.now, bounds),
         }));
+      let visibleContexts = contexts;
+      let profile = projectProfile(this.data.profiles[ownerKey], bounds.now);
+      if (access && this.sources) {
+        visibleContexts = [];
+        for (const entry of contexts) {
+          if (
+            await this._conversationUsable(
+              entry.conversationKey,
+              this.data.conversations[entry.conversationKey],
+              access,
+            )
+          ) {
+            visibleContexts.push(entry);
+          }
+        }
+        if (!(await this._profileUsable(ownerKey, this.data.profiles[ownerKey], access))) {
+          profile = null;
+        }
+      }
       return {
-        profile: projectProfile(this.data.profiles[ownerKey], bounds.now),
-        contexts,
+        profile,
+        contexts: visibleContexts,
         currentConversationKey: currentKey,
       };
     });
@@ -899,12 +994,56 @@ export class ConversationState {
     review = null,
     styleFlags = null,
     now = Date.now(),
+    access = null,
+    sourceSnapshot = null,
+    sources = this.sources,
+    verify = null,
   }) {
     await this.init();
     if (!HASHED_KEY.test(conversationKey)) {
       throw new TypeError("conversationKey 无效");
     }
     if (!review && !styleFlags) return false;
+    if (verify) {
+      try {
+        if (!(await verify())) return false;
+      } catch {
+        return false;
+      }
+    }
+    const snapshotKeys = Array.isArray(sourceSnapshot?.keys)
+      ? sourceSnapshot.keys.filter((key) => typeof key === "string" && key)
+      : [];
+    const eventRoute = event ? routeForEvent(event) : null;
+    const eventRouteId = eventRoute ? routeKey(eventRoute) : null;
+    const artifactId = `conversation-state:${conversationKey}`;
+    if (sources && access && typeof sources.updateDerived === "function") {
+      const registered = await sources.updateDerived({
+        artifactId,
+        kind: "conversation_state",
+        sourceKeys: snapshotKeys,
+      });
+      if (
+        !registered?.ok ||
+        !["active", "none"].includes(registered.value?.status)
+      ) {
+        return false;
+      }
+      if (event && (review || styleFlags)) {
+        const profileArtifactId = `conversation-profile:${personStateKey(event, config)}`;
+        const profileRegistered = await sources.updateDerived({
+          artifactId: profileArtifactId,
+          kind: "conversation_profile",
+          sourceKeys: snapshotKeys,
+        });
+        if (
+          !profileRegistered?.ok ||
+          !["active", "none"].includes(profileRegistered.value?.status)
+        ) {
+          return false;
+        }
+      }
+    }
     return this._locked(async () => {
       const bounds = resolveBounds(config, now);
       pruneData(this.data, bounds);
@@ -1067,6 +1206,16 @@ export class ConversationState {
         next.commonMemes = dedupeMemes(memes);
       }
 
+      if (snapshotKeys.length) {
+        next.sourceKeys = [
+          ...new Set([...(next.sourceKeys ?? []), ...snapshotKeys]),
+        ].slice(-64);
+      }
+      if (eventRouteId) {
+        next.routeIds = [
+          ...new Set([...(next.routeIds ?? []), eventRouteId]),
+        ].slice(-16);
+      }
       if (styleFlags) next.styleMetrics = normalizeStyleFlags(styleFlags);
       next.updatedAt = now;
       next.expiresAt = now + bounds.ttlMs;
@@ -1137,6 +1286,16 @@ export class ConversationState {
           }
         }
         profile.relationship.lastInteractionAt = now;
+        if (snapshotKeys.length) {
+          profile.sourceKeys = [
+            ...new Set([...(profile.sourceKeys ?? []), ...snapshotKeys]),
+          ].slice(-64);
+        }
+        if (eventRouteId) {
+          profile.routeIds = [
+            ...new Set([...(profile.routeIds ?? []), eventRouteId]),
+          ].slice(-16);
+        }
         profile.updatedAt = now;
         profile.expiresAt = now + bounds.profileTtlMs;
         this.data.profiles[ownerKey] = profile;
@@ -1182,6 +1341,57 @@ export class ConversationState {
       pruneData(this.data, bounds);
       await this._writeUnlocked();
       return true;
+    });
+  }
+
+  /**
+   * 治理投影清理：按来源/route/artifact 删除短期状态与画像派生正文。
+   * 不触碰历史/记忆账本；恢复投影也走同一入口。
+   */
+  async invalidateDerived({
+    artifactIds = [],
+    sourceKeys = [],
+    routeIds = [],
+  } = {}) {
+    await this.init();
+    const keys = new Set(
+      (Array.isArray(sourceKeys) ? sourceKeys : []).filter(
+        (key) => typeof key === "string" && key,
+      ),
+    );
+    const routes = new Set(
+      (Array.isArray(routeIds) ? routeIds : []).filter(
+        (key) => typeof key === "string" && key,
+      ),
+    );
+    const artifacts = new Set(
+      (Array.isArray(artifactIds) ? artifactIds : []).filter(
+        (key) => typeof key === "string" && key,
+      ),
+    );
+    return this._locked(async () => {
+      let changed = false;
+      for (const [key, value] of Object.entries(this.data.conversations)) {
+        if (!value) continue;
+        const artifactHit = artifacts.has(`conversation-state:${key}`);
+        const sourceHit = (value.sourceKeys ?? []).some((source) => keys.has(source));
+        const routeHit = (value.routeIds ?? []).some((route) => routes.has(route));
+        if (artifactHit || sourceHit || routeHit) {
+          delete this.data.conversations[key];
+          changed = true;
+        }
+      }
+      for (const [ownerKey, profile] of Object.entries(this.data.profiles)) {
+        if (!profile) continue;
+        const sourceHit = (profile.sourceKeys ?? []).some((source) => keys.has(source));
+        const routeHit = (profile.routeIds ?? []).some((route) => routes.has(route));
+        if (sourceHit || routeHit) {
+          delete this.data.profiles[ownerKey];
+          changed = true;
+        }
+      }
+      if (changed) await this._writeUnlocked();
+      return changed;
     });
   }
 

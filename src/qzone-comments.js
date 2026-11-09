@@ -1015,14 +1015,29 @@ export class QzoneCommentsManager {
     const allowed = Array.isArray(settings.allowedUsers)
       ? settings.allowedUsers.map(String)
       : [];
-    if (allowed.includes(value)) return true;
-    if (settings.onlyFriends === false) return true;
-    try {
-      const friends = friendIds ?? (await this.web.getFriendIds());
-      return friends.has(value);
-    } catch {
-      return false;
+    let rulesAllow = false;
+    if (allowed.includes(value)) {
+      rulesAllow = true;
+    } else if (settings.onlyFriends === false) {
+      rulesAllow = true;
+    } else {
+      try {
+        const friends = friendIds ?? (await this.web.getFriendIds());
+        rulesAllow = friends.has(value);
+      } catch {
+        rulesAllow = false;
+      }
     }
+    if (!rulesAllow) return false;
+    // 阶段2：空间互动同样受统一身份/名单约束；旧规则只收紧不放宽。
+    if (typeof this.canInteractUser === "function") {
+      try {
+        return Boolean(await this.canInteractUser(value));
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   #recentReplyTimes() {

@@ -234,9 +234,35 @@ export class MemoryManager {
     return current;
   }
 
-  afterTurn({ event, memoryKey, history = [], config }) {
+  afterTurn({
+    event,
+    memoryKey,
+    history = [],
+    config,
+    access = null,
+    readGate = null,
+    audience = { kind: "none" },
+    sourceEventIds = [],
+    evidenceKeys = [],
+    evidenceSnapshot = null,
+    commitCheck = null,
+    attachEvidence = null,
+  }) {
     const operation = this._enqueue(memoryKey, () =>
-      this._processTurn({ event, memoryKey, history, config }),
+      this._processTurn({
+        event,
+        memoryKey,
+        history,
+        config,
+        access,
+        readGate,
+        audience,
+        sourceEventIds,
+        evidenceKeys,
+        evidenceSnapshot,
+        commitCheck,
+        attachEvidence,
+      }),
     ).catch((error) => {
       try {
         this.logger?.warn?.(
@@ -253,10 +279,30 @@ export class MemoryManager {
     return operation;
   }
 
-  async _processTurn({ event, memoryKey, history, config }) {
+  async _processTurn({
+    event,
+    memoryKey,
+    history,
+    config,
+    access = null,
+    readGate = null,
+    audience = { kind: "none" },
+    sourceEventIds = [],
+    evidenceKeys = [],
+    evidenceSnapshot = null,
+    commitCheck = null,
+    attachEvidence = null,
+  }) {
     const memory = { ...memoryDefaults, ...(config.memory ?? {}) };
     if (!memory.enabled || !memory.autoExtract) return null;
     if (config.demo || !config.ai?.apiKey) return null;
+    if (commitCheck) {
+      try {
+        if (!(await commitCheck())) return null;
+      } catch {
+        return null;
+      }
+    }
 
     const text = String(event.text ?? "").trim();
     if (!text) return null;
@@ -276,7 +322,12 @@ export class MemoryManager {
     } else {
       const plain = text.replace(/[\s\p{P}\p{S}]/gu, "");
       if (plain.length < 2) return null;
-      const existing = await this.store.memories(memoryKey, { limit: 20 });
+      const existing = await this.store.memories(memoryKey, {
+        limit: 20,
+        access,
+        gate: readGate,
+        extraKeys: access?.legacyMemoryKeys ?? [],
+      });
       const messages = buildJudgeMessages({
         text,
         history,
@@ -304,13 +355,59 @@ export class MemoryManager {
     if (explicit.kind !== "remember" && decision.importance < memory.minImportance) {
       return null;
     }
+    if (commitCheck) {
+      try {
+        if (!(await commitCheck())) return null;
+      } catch {
+        return null;
+      }
+    }
 
+    const remoteAccess = Boolean(access && access.route?.platform !== "local");
+    const requiresEvidence = Boolean(attachEvidence && remoteAccess);
+    if (requiresEvidence && evidenceKeys.length === 0) {
+      // 远端事实没有可核验来源时不发布 confirmed，避免假保护。
+      this._warn("跳过无独立证据的自动记忆", event);
+      return null;
+    }
+    if (requiresEvidence && readGate && evidenceSnapshot) {
+      const current = await readGate.snapshotIsCurrent(evidenceSnapshot);
+      if (!current) return null;
+    }
     const saved = await this.store.remember(memoryKey, decision.content, {
       type: decision.type,
       importance: decision.importance,
       source: "auto",
+      // 先写成不可注入 candidate，证据绑定成功后再由治理层发布 confirmed。
+      status: requiresEvidence ? "candidate" : "confirmed",
+      audience,
+      version: 1,
       maxMemories: memory.maxPerKey,
     });
+    if (!saved?.id) return null;
+    if (attachEvidence && evidenceKeys.length) {
+      try {
+        if (requiresEvidence && readGate && evidenceSnapshot) {
+          const stillCurrent = await readGate.snapshotIsCurrent(evidenceSnapshot);
+          if (!stillCurrent) return saved;
+        }
+        const attached = await attachEvidence({
+          memoryKey,
+          memoryId: saved.id,
+          sourceKeys: evidenceKeys,
+          sourceEventIds,
+        });
+        if (
+          requiresEvidence &&
+          !(attached?.ok && attached.value?.status === "confirmed")
+        ) {
+          // 保留 candidate（不可普通注入），绝不宣称已确认。
+          this._warn("记忆证据绑定未确认，保留 candidate", event);
+        }
+      } catch (error) {
+        this._warn("记忆证据绑定失败，保留 candidate", event, error);
+      }
+    }
     try {
       this.logger?.info?.(
         `Long-term memory saved [${decision.type}, ${decision.importance}]: ${truncate(
@@ -322,6 +419,17 @@ export class MemoryManager {
       // Logging must not affect replies.
     }
     return saved;
+  }
+
+  _warn(message, event, error = null) {
+    try {
+      this.logger?.warn?.(message, {
+        routeId: event?.fact?.route?.routeId ?? null,
+        message: error ? String(error.message ?? error).slice(0, 200) : undefined,
+      });
+    } catch {
+      // Logging must not affect replies.
+    }
   }
 
   pendingCount() {

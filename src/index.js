@@ -49,6 +49,9 @@ import { GovernanceHub } from "./hub/governance.js";
 import { BindingService } from "./identity/binding.js";
 import { IdentityService } from "./identity/service.js";
 import { ListService } from "./security/lists.js";
+import { Perception } from "./security/perception.js";
+import { ReadGate } from "./security/read-gate.js";
+import { cleanupDeletedSources } from "./security/derived-cleanup.js";
 import { SourceService } from "./sources/service.js";
 import { DeliveryRepository } from "./storage/delivery.js";
 import { SqliteStorage } from "./storage/sqlite.js";
@@ -111,6 +114,7 @@ export function createReplyFlow({
   random = Math.random,
   journal = null,
   governance = null,
+  readGate = null,
 }) {
   if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
   if (!engine || typeof engine.handle !== "function") {
@@ -174,6 +178,26 @@ export function createReplyFlow({
         return { status: "suppressed", sentSegments: [] };
       }
     }
+    if (reply?.turn?.stale) {
+      notify("suppressed", { reason: "stale_input" });
+      return { status: "suppressed", sentSegments: [] };
+    }
+    let planAccess = reply?.turn?.access ?? null;
+    let inputVersion = 0;
+    let accessVersion = 0;
+    if (readGate) {
+      if (!planAccess) {
+        planAccess = await readGate.access({ event, purpose: "chat" });
+      }
+      if (!planAccess) {
+        notify("suppressed", { reason: "read_denied" });
+        return { status: "suppressed", sentSegments: [] };
+      }
+      inputVersion = reply?.turn?.sourceSnapshot
+        ? readGate.inputVersionForSnapshot(reply.turn.sourceSnapshot)
+        : await readGate.inputVersionForEventIds(eventSourceIds(event));
+      accessVersion = planAccess.permissionVersion ?? 0;
+    }
     const segmentSettings = latest.replyPacing ?? {};
     const planned =
       segmentation && latest.replyDelay?.enabled !== false
@@ -197,6 +221,8 @@ export function createReplyFlow({
       journal,
       routeId: journal ? routeIdForEvent(event) : null,
       sourceEventIds: journal ? eventSourceIds(event) : null,
+      inputVersion,
+      accessVersion,
       send: (target, segmentReply) => adapter.send(target, segmentReply),
       isAllowed: () => {
         const current = getConfig();
@@ -209,6 +235,37 @@ export function createReplyFlow({
         }
         return true;
       },
+      verifyAllowed: readGate
+        ? async () => {
+            const current = getConfig();
+            if (
+              current.policy?.paused ||
+              !conversationAllowed(event, current.policy)
+            ) {
+              return false;
+            }
+            const latestAccess = await readGate.access({
+              event,
+              purpose: "chat",
+            });
+            if (!latestAccess) return false;
+            if (
+              planAccess &&
+              (latestAccess.identityVersion !== planAccess.identityVersion ||
+                latestAccess.permissionVersion !== planAccess.permissionVersion)
+            ) {
+              return false;
+            }
+            if (reply?.turn?.sourceSnapshot) {
+              return await readGate.snapshotIsCurrent(
+                reply.turn.sourceSnapshot,
+              );
+            }
+            return await readGate.isCurrentForEventIds(
+              eventSourceIds(event),
+            );
+          }
+        : null,
       pauseBetween: (segmentIndex) =>
         sleep(
           calculateReplyDelay(
@@ -442,6 +499,59 @@ async function main() {
     delivery: journal,
     logger,
   });
+  const readGate = new ReadGate({ hub, storage, logger });
+  const perception = new Perception({ logger });
+  let engine = null;
+  // 派生状态必须先于 hook/恢复构造：恢复投影也要走同一条真实清理链。
+  const conversationState = new ConversationState({ root: stateRoot, logger, sources });
+  await conversationState.init();
+  const userUnderstanding = new UserUnderstanding({
+    root: stateRoot,
+    getConfig,
+    chat: aiChat,
+    logger,
+    sources,
+  });
+  await userUnderstanding.init();
+  // 投影 hook 必须先于待恢复操作/ready 安装：删除清原文与派生，撤权/撤回
+  // 只使旧派生失效；感知已见痕迹不在这里清（TTL/重启清理）。
+  hub.registerProjectionHook(
+    "runtime-reads",
+    async ({
+      operation = null,
+      affectedRouteIds = [],
+      affectedSourceKeys = [],
+      affectedArtifactIds = [],
+    }) => {
+      try {
+        engine?.invalidateRouteCaches?.(affectedRouteIds);
+        await conversationState.invalidateDerived({
+          artifactIds: affectedArtifactIds,
+          sourceKeys: affectedSourceKeys,
+          routeIds: affectedRouteIds,
+        });
+        await userUnderstanding.invalidateDerived({
+          artifactIds: affectedArtifactIds,
+          sourceKeys: affectedSourceKeys,
+          routeIds: affectedRouteIds,
+        });
+        if (operation?.kind === "delete") {
+          await cleanupDeletedSources({
+            storage,
+            affectedSourceKeys,
+            logger,
+          });
+        }
+        return { ok: true };
+      } catch (error) {
+        return {
+          ok: false,
+          code: "READ_PROJECTION_FAILED",
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  );
   const hubInit = await hub.init();
   if (!hubInit.ok) {
     throw new Error(`治理投影恢复失败：${hubInit.message ?? hubInit.code}`);
@@ -481,8 +591,6 @@ async function main() {
       return canCollectEvent(getConfig(), event);
     },
   });
-  const conversationState = new ConversationState({ root: stateRoot, logger });
-  await conversationState.init();
   const webSearch = new WebSearchClient({ getConfig, logger });
   const chatExit = new ChatExitManager({ root: stateRoot, logger });
   await chatExit.init();
@@ -558,6 +666,16 @@ async function main() {
     getConfig,
     onebot,
     logger,
+    canInteractUser: async (uin) => {
+      const decision = await hub.checkContact({
+        ref: {
+          platform: "onebot",
+          namespace: "default",
+          externalId: String(uin),
+        },
+      });
+      return decision.ok === true && decision.value.allowed === true;
+    },
   });
   await qzoneComments.init();
   const qzone = new QzonePublisher({
@@ -568,13 +686,6 @@ async function main() {
     onSent: () => qzoneComments.noteActivity(),
   });
   const memory = new MemoryManager({ getConfig, store, logger });
-  const userUnderstanding = new UserUnderstanding({
-    root: stateRoot,
-    getConfig,
-    chat: aiChat,
-    logger,
-  });
-  await userUnderstanding.init();
   let autonomy = null;
   let idleExit = null;
   let replyFlow = null;
@@ -608,7 +719,6 @@ async function main() {
   });
 
   const publishQzone = createQzoneToolPublisher(qzone);
-  let engine;
   engine = new Engine({
     getConfig,
     store,
@@ -642,6 +752,9 @@ async function main() {
       conversationState,
       webSearch,
       qzoneComments,
+      readGate,
+      perception,
+      sources,
       fetchHistory: async (event, options) => {
         if (!gate.isBusinessReadEnabled()) {
           const error = new Error("恢复治理未完成，禁止读取远端历史");
@@ -667,6 +780,7 @@ async function main() {
     activity,
     journal,
     governance: { hub, gate },
+    readGate,
     logger,
   });
   const binding = new BindingService(identity);
@@ -738,6 +852,20 @@ async function main() {
 
   async function receive(adapter, event) {
     if (event?.fact?.kind === "recall") {
+      const recalledRouteId = routeIdForEvent(event);
+      const platformEventId = event.fact?.platformEventId ?? null;
+      // 感知与年库统一 ledger 事件 ID；平台消息 ID 先经来源登记解析。
+      const resolved = platformEventId
+        ? await readGate.resolveEventIdsForPlatformMessageIds([platformEventId])
+        : [];
+      const decision = perception.onRecall({
+        routeIds: recalledRouteId ? [recalledRouteId] : [],
+        eventIds: resolved.length
+          ? resolved
+          : platformEventId
+            ? [String(platformEventId)]
+            : [],
+      });
       const handled = await hub.handleRecallNotice(event.fact, {
         config: getConfig(),
       });
@@ -745,6 +873,11 @@ async function main() {
         safeLog(logger, "warn", "recall projection failed", handled?.message);
         return { status: "failed" };
       }
+      if (decision.regenerate && recalledRouteId) {
+        // 只清内存缓存；未发出的旧草稿在发送前会因来源已失效被 verifyAllowed 拦截，已发送/unknown 不回滚。
+        engine?.invalidateRouteCaches?.([recalledRouteId]);
+      }
+      safeLog(logger, "debug", "recall perception", decision);
       return { status: "handled", recall: handled.value.status };
     }
     if (event?.fact?.kind === "message" && event.fact.direction === "in") {
