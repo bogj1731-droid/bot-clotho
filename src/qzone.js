@@ -325,14 +325,33 @@ export class QzonePublisher {
       };
     }
 
+    if (!(await this.#sourceCurrent(options))) {
+      return {
+        status: 'blocked',
+        reason: 'source_stale',
+        message: '发布前来源或权限已变化，未写入草稿。',
+        retryAllowed: false,
+      };
+    }
+
     const fingerprint = normalizeForComparison(normalized);
     const now = new Date().toISOString();
+    const sourceKeys = [
+      ...new Set(
+        (Array.isArray(options?.sourceKeys) ? options.sourceKeys : [])
+          .map((key) => String(key ?? '').trim())
+          .filter(Boolean),
+      ),
+    ];
     const record = {
       id: randomUUID(),
       fingerprint,
       text: normalized,
       images,
       state: 'draft',
+      sourceKeys,
+      routeId:
+        typeof options?.routeId === 'string' && options.routeId ? options.routeId : null,
       createdAt: now,
       updatedAt: now,
     };
@@ -429,6 +448,13 @@ export class QzonePublisher {
       });
     }
 
+    if (!(await this.#sourceCurrent(options))) {
+      return this.#finish(record, 'blocked', {
+        reason: 'source_stale',
+        message: '发送前来源或权限已变化；草稿已保存，尚未调用 OneBot。',
+      });
+    }
+
     if (typeof this.onebot.status === 'function') {
       let connection;
       try {
@@ -477,6 +503,58 @@ export class QzonePublisher {
             : `NapCat 发布失败：${error?.message ?? error}`,
       });
     }
+  }
+
+  async #sourceCurrent(options) {
+    if (typeof options?.verify !== 'function') return true;
+    try {
+      return (await options.verify()) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 删除投影：只脱敏本地发布记录中的正文/图片，保留发送状态与幂等
+   * fingerprint，避免删除来源时抹掉“结果不明”的事实，也绝不自动重发。
+   */
+  async redactDraftsBySourceKeys(sourceKeys = []) {
+    const affected = new Set(
+      (Array.isArray(sourceKeys) ? sourceKeys : [])
+        .map((key) => String(key ?? '').trim())
+        .filter(Boolean),
+    );
+    if (!affected.size) return { ok: true, redacted: 0 };
+    return this.#enqueue(async () => {
+      let items;
+      try {
+        items = await this.#loadOutbox();
+      } catch (error) {
+        return { ok: false, error: error?.message ?? String(error) };
+      }
+      let redacted = 0;
+      const now = new Date().toISOString();
+      const next = items.map((item) => {
+        const keys = Array.isArray(item?.sourceKeys) ? item.sourceKeys : [];
+        if (!keys.some((key) => affected.has(key))) return item;
+        redacted += 1;
+        return {
+          ...item,
+          text: '',
+          images: [],
+          sourceKeys: [],
+          redacted: true,
+          redactedAt: now,
+          updatedAt: now,
+        };
+      });
+      if (!redacted) return { ok: true, redacted: 0 };
+      await this.#saveOutbox(next);
+      if (this.lastRecord?.sourceKeys?.some((key) => affected.has(key))) {
+        this.lastRecord = next.find((item) => item.id === this.lastRecord.id) ?? this.lastRecord;
+      }
+      return { ok: true, redacted };
+    });
   }
 
   #enqueue(task) {

@@ -2603,14 +2603,15 @@ test("publish tool forwards up to four HTTPS images and rejects invalid URLs", a
     },
   });
   await engine.handle(event({ id: "publish-images", channel: "onebot" }));
-  assert.deepEqual(calls, [
-    {
-      text: "带图动态",
-      options: {
-        images: ["https://example.com/1.png", "https://example.com/2.jpg"],
-      },
-    },
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, "带图动态");
+  assert.deepEqual(calls[0].options.images, [
+    "https://example.com/1.png",
+    "https://example.com/2.jpg",
   ]);
+  assert.deepEqual(calls[0].options.sourceKeys, []);
+  assert.equal(calls[0].options.routeId, null);
+  assert.equal(typeof calls[0].options.verify, "function");
 
   round = 0;
   let invalidCalls = 0;

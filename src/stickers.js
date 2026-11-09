@@ -295,10 +295,14 @@ export class StickerLibrary {
     fetchImpl = globalThis.fetch,
     now = () => new Date(),
     random = Math.random,
+    verifySources = null,
   } = {}) {
     if (typeof root !== "string" || !root.trim()) throw new TypeError("root 必须是非空路径");
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
     if (typeof chat !== "function") throw new TypeError("chat 必须是函数");
+    if (verifySources !== null && typeof verifySources !== "function") {
+      throw new TypeError("verifySources 必须是函数或 null");
+    }
 
     this.root = path.resolve(root);
     this.getConfig = getConfig;
@@ -307,6 +311,7 @@ export class StickerLibrary {
     this.fetchImpl = fetchImpl;
     this.now = now;
     this.random = random;
+    this.verifySources = verifySources;
     this.dir = path.join(this.root, "data", "stickers");
     this.filesDir = path.join(this.dir, "files");
     this.indexPath = path.join(this.dir, "index.json");
@@ -398,9 +403,9 @@ export class StickerLibrary {
     );
   }
 
-  #tagCounts() {
+  #tagCounts(items = this.index.items) {
     const counts = new Map();
-    for (const item of this.index.items) {
+    for (const item of items) {
       for (const tag of Array.isArray(item.tags) ? item.tags : []) {
         counts.set(tag, (counts.get(tag) ?? 0) + 1);
       }
@@ -408,26 +413,75 @@ export class StickerLibrary {
     return counts;
   }
 
-  async catalog() {
+  #scopeAllows(item, access) {
+    if (item?.visibility === "public") return true;
+    if (item?.visibility !== "route") return false;
+    return Boolean(access?.routeId) && item.routeId === access.routeId;
+  }
+
+  /**
+   * 资源投影：公开（管理员上传）始终可见；会话内自动收藏只允许同 route
+   * 且来源仍为 active。无 access 的旧调用保持全量（管理/自测路径），
+   * 引擎所有模型可见调用都必须传 access。
+   */
+  async #visibleItems(access = null) {
+    if (!access) return this.index.items;
+    const scoped = this.index.items.filter((item) => this.#scopeAllows(item, access));
+    if (!scoped.length) return [];
+    const publicItems = scoped.filter((item) => item.visibility === "public");
+    const routeItems = scoped.filter((item) => item.visibility !== "public");
+    if (!routeItems.length) return publicItems;
+    if (typeof this.verifySources !== "function") return publicItems;
+    const keys = [
+      ...new Set(
+        routeItems.flatMap((item) =>
+          Array.isArray(item.sourceKeys) ? item.sourceKeys : [],
+        ),
+      ),
+    ];
+    if (!keys.length) return publicItems;
+    try {
+      const verification = await this.verifySources(keys);
+      if (
+        !verification ||
+        verification.ok !== true ||
+        !(verification.activeKeys instanceof Set)
+      ) {
+        return publicItems;
+      }
+      const active = verification.activeKeys;
+      return scoped.filter((item) => {
+        if (item.visibility === "public") return true;
+        const itemKeys = Array.isArray(item.sourceKeys) ? item.sourceKeys : [];
+        return itemKeys.length > 0 && itemKeys.every((key) => active.has(key));
+      });
+    } catch {
+      return publicItems;
+    }
+  }
+
+  async catalog({ access = null } = {}) {
     await this.init();
-    const tags = [...this.#tagCounts().entries()]
+    const items = await this.#visibleItems(access);
+    const tags = [...this.#tagCounts(items).entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
       .slice(0, 20)
       .map(([tag]) => tag);
     return {
-      count: this.index.items.length,
+      count: items.length,
       tags,
-      samples: this.index.items.slice(-5).map((item) => item.summary),
+      samples: items.slice(-5).map((item) => item.summary),
     };
   }
 
-  async allTags() {
+  async allTags({ access = null } = {}) {
     await this.init();
-    const tags = [...this.#tagCounts().entries()]
+    const items = await this.#visibleItems(access);
+    const tags = [...this.#tagCounts(items).entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
       .map(([tag]) => tag);
     return {
-      count: this.index.items.length,
+      count: items.length,
       tags,
     };
   }
@@ -463,7 +517,7 @@ export class StickerLibrary {
     return typeof value === "string" ? value : null;
   }
 
-  async describeEvent(event) {
+  async describeEvent(event, { access = null } = {}) {
     await this.init();
     const attachment = (Array.isArray(event?.attachments) ? event.attachments : []).find(
       isStickerLikeAttachment,
@@ -473,9 +527,14 @@ export class StickerLibrary {
     const known = sourceKey
       ? this.index.items.find((item) => item.sourceKey === sourceKey)
       : null;
+    let visible = Boolean(known);
+    if (known && access) {
+      const usable = await this.#visibleItems(access);
+      visible = usable.includes(known);
+    }
     const summary =
-      (known ? known.summary : String(attachment.summary ?? "").trim()) || "";
-    const tags = known && Array.isArray(known.tags) ? [...known.tags] : [];
+      (visible && known ? known.summary : String(attachment.summary ?? "").trim()) || "";
+    const tags = visible && known && Array.isArray(known.tags) ? [...known.tags] : [];
     const imageUrl =
       typeof attachment.url === "string" && /^https:\/\//iu.test(attachment.url)
         ? attachment.url
@@ -484,7 +543,7 @@ export class StickerLibrary {
       summary,
       tags,
       imageUrl,
-      known: Boolean(known),
+      known: visible,
     };
   }
 
@@ -515,6 +574,42 @@ export class StickerLibrary {
         await rm(filePath, { force: true }).catch(() => {});
       }
       return true;
+    });
+  }
+
+  /**
+   * 删除投影：只清与已删除来源关联的自动收藏资源；管理员上传（无
+   * sourceKeys）和 revoke 路径不会被调用，因此不会永久删本人原 route。
+   */
+  async removeBySourceKeys(sourceKeys = []) {
+    await this.init();
+    const affected = new Set(
+      (Array.isArray(sourceKeys) ? sourceKeys : [])
+        .map((key) => String(key ?? "").trim())
+        .filter(Boolean),
+    );
+    if (!affected.size) return { ok: true, removed: 0 };
+    return this.#serialize(async () => {
+      const removed = this.index.items.filter((item) =>
+        (Array.isArray(item.sourceKeys) ? item.sourceKeys : []).some((key) =>
+          affected.has(key),
+        ),
+      );
+      if (!removed.length) return { ok: true, removed: 0 };
+      const removedIds = new Set(removed.map((item) => item.id));
+      const next = {
+        ...this.index,
+        items: this.index.items.filter((item) => !removedIds.has(item.id)),
+      };
+      await atomicWriteJson(this.indexPath, next);
+      this.index = next;
+      for (const entry of removed) {
+        const filePath = path.resolve(this.filesDir, entry.file);
+        if (filePath.startsWith(`${this.filesDir}${path.sep}`)) {
+          await rm(filePath, { force: true }).catch(() => {});
+        }
+      }
+      return { ok: true, removed: removed.length };
     });
   }
 
@@ -568,6 +663,7 @@ export class StickerLibrary {
         file: `${id}.${image.ext}`,
         sha256,
         sourceKey: null,
+        visibility: "public",
         summary: normalizeSummary(summary, fallbackSummary),
         tags: normalizeTags(tags),
         category: selectedCategory,
@@ -600,7 +696,7 @@ export class StickerLibrary {
     });
   }
 
-  async observe(event, config) {
+  async observe(event, config, provenance = {}) {
     await this.init();
     const settings = this.#config(config);
     if (!settings.enabled || !settings.autoCollect) return { saved: false, reason: "disabled" };
@@ -612,10 +708,12 @@ export class StickerLibrary {
       : [];
     if (!attachments.length) return { saved: false, reason: "not_sticker" };
 
-    return this.#serialize(() => this.#observeNow(event, attachments[0], config, settings));
+    return this.#serialize(() =>
+      this.#observeNow(event, attachments[0], config, settings, provenance),
+    );
   }
 
-  async #observeNow(event, attachment, config, settings) {
+  async #observeNow(event, attachment, config, settings, provenance = {}) {
     if (this.index.items.length >= settings.maxItems) {
       return { saved: false, reason: "library_full" };
     }
@@ -664,11 +762,33 @@ export class StickerLibrary {
 
     const id = `st_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const fileName = `${id}.${image.ext}`;
+    const routeId =
+      typeof provenance?.access?.routeId === "string" && provenance.access.routeId
+        ? provenance.access.routeId
+        : null;
+    const sourceKeys = [
+      ...new Set(
+        (Array.isArray(provenance?.sourceKeys) ? provenance.sourceKeys : [])
+          .map((key) => String(key ?? "").trim())
+          .filter(Boolean),
+      ),
+    ];
+    const sourceEventIds = [
+      ...new Set(
+        (Array.isArray(provenance?.sourceEventIds) ? provenance.sourceEventIds : [])
+          .map((id) => String(id ?? "").trim())
+          .filter(Boolean),
+      ),
+    ];
     const entry = {
       id,
       file: fileName,
       sha256,
       sourceKey,
+      visibility: routeId ? "route" : "unknown",
+      routeId,
+      sourceKeys,
+      sourceEventIds,
       summary: review.summary,
       tags: review.tags,
       category: review.category,
@@ -801,6 +921,7 @@ export class StickerLibrary {
     mood,
     id,
     config,
+    access = null,
   }) {
     await this.init();
     return this.#serialize(() =>
@@ -812,6 +933,7 @@ export class StickerLibrary {
         mood,
         id,
         config,
+        access,
       }),
     );
   }
@@ -829,19 +951,23 @@ export class StickerLibrary {
     mood,
     id,
     config,
+    access = null,
   }) {
     const settings = this.#config(config);
     if (!settings.enabled) return this.#deny("disabled", "表情库已关闭");
-    if (!this.index.items.length) return this.#deny("empty", "表情库还是空的");
+    const items = await this.#visibleItems(access);
+    if (!items.length) return this.#deny("empty", "表情库还是空的");
     if (config?.policy?.paused) return this.#deny("paused", "当前已暂停");
 
     const usage = this.#conversationUsage(conversationKey);
 
-    let entry = this.#select({ id, mood });
-    if (!entry && (explicit || force || allowFallback)) entry = this.#select({});
+    let entry = this.#select(items, { id, mood });
+    if (!entry && (explicit || force || allowFallback)) {
+      entry = this.#select(items, {});
+    }
     if (!entry) {
       return this.#deny("no_match", "没有找到合适的表情", {
-        tags: (await this.allTags()).tags,
+        tags: (await this.allTags({ access })).tags,
       });
     }
 
@@ -874,8 +1000,7 @@ export class StickerLibrary {
     };
   }
 
-  #select({ id, mood }) {
-    const items = this.index.items;
+  #select(items, { id, mood }) {
     if (id) {
       const wanted = String(id).trim();
       return items.find((item) => item.id === wanted) ?? null;

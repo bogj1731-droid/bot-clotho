@@ -208,7 +208,7 @@ Client network socket disconnected before secure TLS connection was established
 
 ## 收尾表情不够应景
 
-- 判断器会根据当前表情库的全部标签选择 `sticker_mood`；库里标签越丰富，匹配越好。
+- 判断器只从当前会话可见标签选择 `sticker_mood`：管理员公开资源和原 route 的有效来源表情可见，其他 route 或来源失效/不明的条目不会注入。管理端可见不代表该会话可发送。
 - 检查 `data/stickers/index.json` 的 tags 是否包含“困倦、小情绪、可爱、呆萌”等标签。
 - 可以在表情库预览页点“编辑标签”直接改，保存后立即生效。
 - 没有匹配标签时会回退到任意一张可用表情。

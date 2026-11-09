@@ -4,7 +4,7 @@
 
 阶段2已完成真实读链接线：003身份、004来源、005名单迁移已注册；启动重放未完成投影，旧配置只导入一次，撤回先于正文，好友申请与私聊绑定进入受控入口，恢复缺最新独立撤权日志时普通读与外发同时关闭。Engine 的历史、长期记忆、回忆搜索、本机命令、聊天退出、短期上下文和画像注入全部经 Hub 可信 AccessContext 与来源门过滤；模型复述不再获得独立证据。会话短期状态、跨场景画像和用户理解每日/周画像现在按 `derived_sources` 登记来源并参与生成前快照；投影 hook 会真实清理授权原文、派生文件与资源引用，而不只是清缓存。
 
-真实平台与部署仍未验收（见末节），且全量 `npm test`/`npm run check` 由阶段末主会话统一执行。
+本阶段代码、必要合成回归与一次边界审查已完成；全量检查发现的失败已定向修复（完整记录见末节，修复后未重跑全量）。真实平台与部署仍未验收，未启动应用、调用真实AI/QQ或推送远端。
 
 ## 改动前基线与备份
 
@@ -28,11 +28,11 @@
 | 本机管理 API | `/api/governance/*` 复用 Bearer + Host/Origin；服务端生成 actor/operationId | `src/server.js` |
 | 恢复门 | marker v2 + `--revocations` 最新独立日志；缺失/损坏/投影未完成时读与发均关闭 | `src/hub/restore-state.js`、`restore-governance.js`、`scripts/restore.js` |
 | 可信读链 | Hub 构造 AccessContext；历史、记忆、recall、命令、画像先 ACL/来源状态过滤再排序/限量；生成前捕获来源快照（含历史/记忆/派生 artifact 版本），提交与发送只比较该快照，不在检查时刷新基准 | `src/security/read-gate.js`、`src/engine.js`、`src/store.js`、`src/storage/store-repository.js` |
-| 模型输入隔离 | 群聊实际 messages 不含私聊历史/记忆；审校、搜索词、审校载荷、表情元数据不越权；本机聊天保留 chat 用途 | `src/security/read-gate.js`、`src/engine.js`、`src/hub/local-chat.js` |
+| 模型输入隔离 | 群聊实际 messages 不含私聊历史/记忆；审校请求只含当前用户文本、草稿与数字/布尔风格标记；搜索请求只含 `query/count/ori_question`；表情目录、描述与发送按 public 或当前 route 投影；本机聊天保留 chat 用途 | `src/security/read-gate.js`、`src/engine.js`、`src/stickers.js`、`src/web-search.js`、`src/hub/local-chat.js` |
 | 证据与版本 | 远端记忆先写不可注入 `candidate`，证据绑定返回 confirmed 才发布，失败保留 candidate；撤回来源支撑的记忆转 `retracted_pending`，独立有效证据保留；会话/画像派生调用 `updateDerived` 登记真实来源；delivery plan 保存生成前 `input_version/access_version`，复用旧版本计划返回 stale | `src/sources/service.js`、`src/memory.js`、`src/user-understanding.js`、`src/conversation-state.js`、`src/index.js`、`src/storage/delivery.js` |
 | 撤回感知 | 感知与账本统一使用 ledger event ID；平台消息 ID 先映射再判断，判断先于撤回投影；实际进入模型输入的历史才记“已看到”，已看到不重抽，其余一次 80% 本地判断，最多 10 分钟，不额外调用模型 | `src/security/perception.js`、`src/engine.js`、`src/index.js` |
-| 投影清理 hook | 启动在 Hub 重放前注册 `runtime-reads`，清理 route 缓存、会话/画像派生和用户理解文件；明确删除同时清授权原文、记忆与投递正文并保留墓碑/去重，撤回与撤权只封闭读/发而不删本人原 route；恢复重放走同一 hook | `src/index.js`、`src/security/derived-cleanup.js`、`src/conversation-state.js`、`src/user-understanding.js`、`src/hub/governance.js` |
-| 空间名单 | 空间评论循环实际调用 `canInteractUser`，与旧 `blockedUsers/allowedUsers/onlyFriends` 取交集 | `src/qzone-comments.js`、`src/index.js` |
+| 投影清理 hook | 启动在 Hub 重放前注册 `runtime-reads`，清理 route 缓存、会话/画像派生、用户理解文件、表情资源引用和空间草稿；明确删除同时清授权原文、记忆与投递正文并保留墓碑/去重，撤回与撤权只封闭读/发而不删本人原 route；恢复重放走同一 hook | `src/index.js`、`src/security/derived-cleanup.js`、`src/conversation-state.js`、`src/user-understanding.js`、`src/stickers.js`、`src/qzone.js`、`src/hub/governance.js` |
+| 空间名单 | 空间评论循环实际调用 `canInteractUser`，与旧 `blockedUsers/allowedUsers/onlyFriends` 取交集；AI 生成晚到后、实际发送前重新读配置并复查策略/名单及发布来源快照 | `src/qzone-comments.js`、`src/index.js` |
 
 启动顺序固定为：存储/迁移 → 投递恢复 → 身份/来源/名单初始化 → 会话状态/用户理解初始化 → 读链读闸门/感知与 `runtime-reads` 投影 hook → Hub 重放未完成投影 → 旧配置一次性导入 → 刷新阻断 route → 注册投递取消 → `gate.setReady(true)` → 开始收件。投影 hook 必须先于 pending 重放安装，且持有真实清理所需的会话/画像服务；hook 失败会让 route 保持阻断而不是假完成。恢复 marker 为 v1 或 v2 `pending` 时，`isBusinessReadEnabled()` 与 `isOutboundEnabled()` 均为 false；只有 v2 `complete` 且管理员确认 `outboundDisabled=false` 才同时打开。
 
@@ -59,8 +59,9 @@
 - `node --test test/memory.test.js`：9 项通过，含远端证据绑定失败时保持 candidate、不发布 confirmed。
 - `node --test test/source-governance.test.js test/conversation-state.test.js test/user-understanding.test.js test/memory.test.js`：44 项通过（其中 user-understanding/conversation-state 也覆盖派生来源过滤与清理）。
 - 合并定向套件 `delivery/read-chain/read-engine/conversation-state/user-understanding/memory/source-governance`：66 项通过；`test/core.test.js`：72 项通过。
+- 资源收尾：`node --test test/resource-closure.test.js` 4 项通过，覆盖表情 route/public 投影与撤源清理、空间发布草稿落盘/发送前来源复查、空间评论迟到后复查、审校实际请求字段；合并 `resource-closure/stickers/qzone/qzone-comments` 79 项通过；`core` 72 项、`read-engine/integration-wiring/read-chain` 16 项、`autonomy/chat-exit/web-search` 29 项通过。日志在 `RESOURCE-CLOSURE/targeted-2.log`、`core-rerun.log`、`targeted-4.log`、`targeted-5.log`。
 
-主会话在本次修复前已执行一次既有全量检查：`npm test` 483 项中 482 通过、1 项取消信号对象身份断言失败；`npm run check` 通过。失败项已按真实取消传播修正，并在修复后 delivery 12 项及合并定向 66 项中通过；另有 core 72 项通过。修复后未重跑全量，不将这些定向结果冒充新的全量通过。阶段2仍待现有资源/审校/搜索词注入的剩余来源边界收尾；真实部署不在本次验证内。
+主会话在本次修复前已执行一次既有全量检查：`npm test` 483 项中 482 通过、1 项取消信号对象身份断言失败；`npm run check` 通过。失败项已按真实取消传播修正，并在修复后 delivery 12 项及合并定向 66 项中通过；另有 core 72 项通过。修复后未重跑全量，不将这些定向结果冒充新的全量通过。资源/审校/搜索词注入的剩余来源边界已按上述定向测试收尾；真实部署不在本次验证内。
 
 已覆盖：上述真实读链、派生来源台账、删除投影清理、候选证据发布、生成前快照、撤回感知顺序/ID 域，以及底层迁移、旧配置导入、撤回墓碑、投影失败阻断、恢复重放、好友 unknown、binding token 摘要、缺日志读/发双关。
 
@@ -69,5 +70,5 @@
 ## 未覆盖边界
 
 - 群邀请自动处理、官方 QQ 好友申请、Web 管理界面不在本层范围。
-- 派生清理覆盖会话短期状态/跨场景画像、用户理解每日/周画像、路由缓存与记忆状态；空间草稿、表情标签、审校/搜索词等没有逐项来源台账的旧数据不进入新的普通注入，也不据此扩大权限。供应商侧副本与外部离线备份不在可删除范围。
+- 派生清理覆盖会话短期状态/跨场景画像、用户理解每日/周画像、路由缓存与记忆状态，并扩展至表情资源引用和空间发布草稿。表情目录、描述与发送只取管理员公开或当前 route 且来源 active 的条目，旧无来源条目在 access 下保守隐藏；删除来源按 `sourceKeys` 移除对应条目/文件。空间发布草稿保存 `sourceKeys/routeId`，写入前和实际发送前各复查原来源/身份/权限版本，失败不发送；空间评论的 AI 迟到结果在发送前重新读配置并复查策略/名单。审校与搜索不建立 `derived_sources` 逐项台账：审校请求只含 `current_user/draft_reply/style_flags`，搜索请求只含 `query/count/need_content/ori_question`，测试用假请求捕获实际字段。供应商侧副本与外部离线备份不在可删除范围。
 - 真实平台的消息撤回通知格式、QQ 好友申请能力、Windows/macOS 启动与部署仍需实机验收。

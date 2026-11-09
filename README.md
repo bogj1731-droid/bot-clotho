@@ -196,10 +196,10 @@ npm test
 | `onebot` | `enabled`、`url`、`token` | 连接 NapCat 的 OneBot WebSocket，默认 `ws://127.0.0.1:3001`。 |
 | `qq` | `enabled`、`appId`、`secret`、`sandbox` | 官方 QQ 机器人，仅文本。 |
 | `autonomy` | `enabled`、`intervalMinutes`、`prompt`、`quietHours`、`timezone` | 定时 QQ 空间动态，间隔最少 60 分钟。启动时发现已过期会补发一条；正常运行中的安静时段仍顺延。 |
-| `policy` | `autoActions`、`paused`、`allowedUsers`、`allowedGroups`、`actionUsers`、`cooldownMs`、`maxActionsPerHour` | 会话允许名单、外发操作权限和频率限制；`allowedUsers` / `allowedGroups` 为空表示不限制，`actionUsers` 为空表示没有 QQ 用户可触发外发操作（本机控制台例外）。`cooldownMs` 只限制外发操作，不丢弃快速连发的入站消息。 |
+| `policy` | `autoActions`、`paused`、`allowedUsers`、`allowedGroups`、`actionUsers`、`cooldownMs`、`maxActionsPerHour` | 旧 `allowedUsers` 只作一次性名单迁移来源，阶段2持久身份/名单为权威；黑名单优先，独立启用的空白名单拒绝互动。`allowedGroups` 保留群范围限制；`actionUsers` 为空表示没有 QQ 用户可触发外发操作（本机控制台例外）。`cooldownMs` 只限制外发操作，不丢弃快速连发的入站消息。 |
 | `qzone` | `enabled`、`autoPublish`、`headless` | QQ 空间能力与发布授权。`headless` 是历史兼容字段，当前版本不读取、不改变行为；空间发布始终通过 NapCat。 |
 | `qzoneComments` | `enabled`、`dryRun`、`pollMinutes`、`activePollMinutes`、`activeWindowMinutes`、`pollJitterPercent`、`cookieRefreshMinutes`、`ownTrackHours`、`externalTrackHours`、`onlyFriends`、`allowedUsers`、`blockedUsers`、`maxRepliesPerCycle`、`maxRepliesPerHour`、`delayMinSeconds`、`delayMaxSeconds`、`maxReplyChars`、`aiDecide`、`nestedReplyFallback`、`replyPrompt` | 空间评论回复。默认关闭且 dryRun；需要同时启用 `qzone.enabled`、未暂停、`policy.autoActions` 未关闭，关闭 dryRun 后还需要 AI Key；演示模式会跳过。QZone 无推送，只能自适应轮询；跟踪时长和回复上限的 0 表示不限。通过 NapCat `get_cookies` 获取空间登录态，Cookie 只在内存使用。`nestedReplyFallback` 默认 `false`，楼中楼直发失败时不回退到线程末尾。 |
-| `stickers` | `enabled`、`autoCollect`、`maxItems`、`maxFileSizeBytes`、`minCuteScore`、`minInterestingScore`、`proactiveCooldownMinutes` | 本地表情库。标签可在 Web 手动编辑；主动发表情先按需加载全部标签。间隔默认 5 分钟，只作为提示词软限制。 |
+| `stickers` | `enabled`、`autoCollect`、`maxItems`、`maxFileSizeBytes`、`minCuteScore`、`minInterestingScore`、`proactiveCooldownMinutes` | 本地表情库。标签可在 Web 手动编辑；主动发表情先按需加载当前会话可见标签。间隔默认 5 分钟，只作为提示词软限制。 |
 | `memory` | `enabled`、`autoExtract`、`minImportance`、`maxPerKey`、`maxInjected`、`judgeModel`、`judgeTimeoutMs` | 长期记忆。默认自动提取重要度 ≥ 7 的信息，每个记忆库最多 50 条，每轮最多注入 10 条。 |
 | `conversationState` | `enabled`、`reviewEnabled`、`judgeModel`、`judgeTimeoutMs`、`maxEntries`、`ttlHours`、`globalEmotionTtlHours`、`topicTtlHours`、`unfinishedTtlHours`、`userEmotionTtlHours`、`commonMemeTtlHours`、`profileTtlHours` | 当前没有 Web 表单，需改文件并重启。话题默认 24 小时、未完成事项 168 小时、用户情绪 6 小时、共同梗 168 小时、安全画像 720 小时；状态总量最多 200 个。全局拟人情绪默认 24 小时衰减，审校可单独指定模型与 8 秒超时。 |
 | `userUnderstanding` | `enabled`、`hour`、`minute`、`timezone`、`judgeModel`、`judgeTimeoutMs`、`maxInputChars`、`maxDailyMessages`、`maxUsers`、`retentionDays`、`maxInjectedChars` | 每日用户理解与 7 日汇总。默认每天 `00:10`（`Asia/Shanghai`）处理成功提交的 QQ/OneBot 私聊消息，摘要保留 35 天，画像最多注入 1200 字。当前没有 Web 表单，修改后需重启。 |
@@ -393,12 +393,12 @@ npm test
 - 23:00–08:00 不主动发，顺延到安静时段结束后。
 - 到期时结合最近对话生成一条很短、自然的消息，不走固定模板。
 - 消息通过正常发送队列和打字延迟发送，成功后写入 assistant 历史。
-- 夜间/暂停/离线/发送失败不会丢弃任务；恢复后按重试间隔补发，不设过期。
+- 夜间/暂停/离线任务保留既有调度策略；明确未执行的失败可按策略重试，但结果 unknown 不会盲目补发。
 - 回访时间按私聊会话隔离，存放在 `data/chat-state.json` version 2。
 
 ## 本地表情库
 
-表情库是全局共享，所有会话使用同一份收藏；发送节奏由提示词软性控制，使用记录按会话统计。
+表情保存在同一图库，但模型标签与发送按来源权限过滤：自动收藏只在原 route 且来源有效时可用，管理员手动上传为公开资源。旧无来源条目不自动视为公开，管理端仍可见。发送节奏由提示词软性控制，使用记录按会话统计。
 
 ### 自动收藏
 
@@ -422,12 +422,12 @@ npm test
 - 主回复默认不注入表情标签，只保留表情库状态和工具定义。
 - 模型主动想发表情时，先调用 `sticker_catalog` 拿到全部去重标签，再从中选一个作为 mood 调用 `send_sticker`。
 - 用户明确要表情、或对方发来表情包时，可以直接发送，不强制先取标签。
-- 聊天退出判断会注入全部标签，用来挑一张合适的告别表情。
+- 聊天退出判断会注入当前会话可见标签，用来挑一张合适的告别表情。
 - 标签按图库中包含该标签的表情数量排序，不是按发送使用次数；标签很多时 token 会明显增加。
 
 ### 发送节奏
 
-- 主回复不再每轮注入标签；主动发表情时先通过 `sticker_catalog` 懒加载全部标签。
+- 主回复不再每轮注入标签；主动发表情时先通过 `sticker_catalog` 懒加载当前会话可见标签。
 - 不再做发送频率硬限制；由系统提示词引导模型自己把握节奏。
 - 主动发表情时，提示词建议距上次约 5 分钟以上；不到就先文字。
 - 用户发来表情包时属于回应对方，不受 5 分钟间隔限制，且优先回一个合适的表情包；mood 不匹配时也可以回退到任意一张。
@@ -625,8 +625,8 @@ releases/                    历史发布包
 - 天气依赖 Open-Meteo 网络；失败时空间仍会发布，但只使用时间背景。
 - 商城表情 `mface` 暂不收藏、不原样转发。
 - 手动上传不经过 AI 审核，标签必须手动填写。
-- 表情库全局共享，不做按会话隔离；使用记录按会话统计。5 分钟只是提示词软限制，不是硬拦截。
-- 表情标签全量注入时可能很大；聊天退出判断每个私聊回合都会携带全量标签。
+- 表情库按来源 route 和公开资源过滤；来源失效不再注入或发送。使用记录按会话统计，5 分钟只是提示词软限制，不是硬拦截。
+- 可见表情标签较多时输入可能较大；聊天退出判断仅携带当前会话权限内的标签，不携带其他 route 的私有标签。
 - 群聊长期记忆按群共享；入群成员会共同影响同一份记忆。
 - 安全画像可在同账号私聊/群间延续；话题和未完成事项仍按调用者与来源 ACL 可见。全局拟人情绪只含枚举和数值，不保存来源。
 - 场景长度、独立观点和“不逐点回应”主要依赖静态提示词与模型执行；静态测试验证规则和载荷，不能保证每次真实生成都完全遵守。

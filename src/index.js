@@ -502,6 +502,10 @@ async function main() {
   const readGate = new ReadGate({ hub, storage, logger });
   const perception = new Perception({ logger });
   let engine = null;
+  let stickerLibrary = null;
+  let qzonePublisher = null;
+  const pendingStickerCleanup = new Set();
+  const pendingQzoneCleanup = new Set();
   // 派生状态必须先于 hook/恢复构造：恢复投影也要走同一条真实清理链。
   const conversationState = new ConversationState({ root: stateRoot, logger, sources });
   await conversationState.init();
@@ -541,6 +545,22 @@ async function main() {
             affectedSourceKeys,
             logger,
           });
+          const deleteKeys = (Array.isArray(affectedSourceKeys) ? affectedSourceKeys : [])
+            .map((key) => String(key ?? "").trim())
+            .filter(Boolean);
+          if (stickerLibrary) {
+            await stickerLibrary.removeBySourceKeys(deleteKeys);
+          } else {
+            for (const key of deleteKeys) pendingStickerCleanup.add(key);
+          }
+          if (qzonePublisher) {
+            const redacted = await qzonePublisher.redactDraftsBySourceKeys(deleteKeys);
+            if (!redacted?.ok) {
+              throw new Error(`空间草稿删除投影失败：${redacted?.error ?? "unknown"}`);
+            }
+          } else {
+            for (const key of deleteKeys) pendingQzoneCleanup.add(key);
+          }
         }
         return { ok: true };
       } catch (error) {
@@ -596,8 +616,39 @@ async function main() {
   await chatExit.init();
   const activity = new ChatActivityTracker({ root: stateRoot, logger });
   await activity.init();
-  const stickers = new StickerLibrary({ root: stateRoot, getConfig, logger });
+  const stickers = new StickerLibrary({
+    root: stateRoot,
+    getConfig,
+    logger,
+    verifySources: async (keys) => {
+      try {
+        const result = await sources.sourceRecords(keys);
+        if (!result?.ok) return { ok: false };
+        const activeKeys = new Set(
+          (Array.isArray(result.value?.sources) ? result.value.sources : [])
+            .filter((row) => row?.status === "active")
+            .map((row) => row.key),
+        );
+        return { ok: true, activeKeys };
+      } catch {
+        return { ok: false };
+      }
+    },
+  });
   await stickers.init();
+  stickerLibrary = stickers;
+  if (pendingStickerCleanup.size) {
+    const keys = [...pendingStickerCleanup];
+    pendingStickerCleanup.clear();
+    try {
+      const cleaned = await stickers.removeBySourceKeys(keys);
+      if (!cleaned?.ok) {
+        safeLog(logger, "warn", "启动期表情资源删除投影未完成，待下次治理重试");
+      }
+    } catch (error) {
+      safeLog(logger, "warn", `启动期表情资源删除投影失败：${error?.message ?? error}`);
+    }
+  }
 
   const sendGuard = async (event) =>
     hub.canDeliver(event, { config: getConfig(), gate });
@@ -685,6 +736,19 @@ async function main() {
     onebot,
     onSent: () => qzoneComments.noteActivity(),
   });
+  qzonePublisher = qzone;
+  if (pendingQzoneCleanup.size) {
+    const keys = [...pendingQzoneCleanup];
+    pendingQzoneCleanup.clear();
+    try {
+      const redacted = await qzone.redactDraftsBySourceKeys(keys);
+      if (!redacted?.ok) {
+        safeLog(logger, "warn", "启动期空间草稿删除投影未完成，待下次治理重试");
+      }
+    } catch (error) {
+      safeLog(logger, "warn", `启动期空间草稿删除投影失败：${error?.message ?? error}`);
+    }
+  }
   const memory = new MemoryManager({ getConfig, store, logger });
   let autonomy = null;
   let idleExit = null;

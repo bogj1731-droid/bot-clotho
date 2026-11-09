@@ -367,7 +367,7 @@ test("统一名单 canInteractUser 与实际空间规则取交集", async (t) =>
 
   await f.manager.pollNow();
 
-  assert.deepEqual(calls, ["222", "222"]);
+  assert.deepEqual(calls, ["222", "222", "222"]);
   assert.equal(f.requests.length, 1);
   state = JSON.parse(await readFile(f.statePath, "utf8"));
   assert.equal(state.seenComments["123456_post-1_gate-2"].status, "replied");

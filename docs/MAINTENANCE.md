@@ -18,8 +18,9 @@
 - 不要在响应、日志、测试快照或文档中写入真实密钥、QQ 号、账号密码。
 - `data/` 和 `napcat/` 不提交 Git；它们包含运行数据和登录态。
 - 外部操作必须继续受 `policy.paused`、`policy.autoActions`、`actionUsers`、冷却时间和频率限制约束。
-- QQ 空间只有拿到 `tid` 才能判定成功；未知结果不能被自动重发。
-- 历史与长期记忆必须按会话/身份隔离；表情库是全局共享，使用记录按会话统计。
+- QQ 空间只有拿到 `tid` 才能判定成功；未知结果不能被自动重发。发布草稿写入前和实际调用前都要复查原来源/权限版本，失效时不得发送。
+- 历史与长期记忆必须按会话/身份隔离；表情库管理员上传为公开，自动收藏按 `routeId/sourceKeys` 隔离，模型目录、描述与发送只取公开或当前 route 且来源 active 的条目；删除来源同步移除对应资源；使用记录按会话统计。
+- 空间评论的 AI 判断可能晚于发送窗口；实际评论/回复前必须重新读取配置并复查策略、dryRun/autoActions 与 `canInteractUser`，失败只标 filtered，不发送。
 - 聊天历史主写 SQLite：新 user 消息必须引用真实入站事件，新 assistant 消息必须引用已 `sent` 的投递单元；生成返回不能代替实际外发。
 - 发送结果无法确认（超时/断线）时只能记为 `unknown`，不得自动换新计划重发；恢复标记存在且 `outboundDisabled=true` 时默认禁发，手动取消 `policy.paused` 不能绕过。
 - 修改 `src/`、服务端路由、配置校验或 AI 请求格式后，必须重启 Alice。
@@ -118,12 +119,12 @@ src/typing.js                OneBot 私聊“正在输入”续期、计数与�
 src/style.js                 场景长度、审校和跨轮习惯约束
 src/ai.js                    OpenAI 兼容聊天、图片、工具、思考强度、错误映射
 src/server.js                本地 HTTP、鉴权、静态文件、API、表情图片流
-src/stickers.js              表情库、自动收藏、AI 审核、手动上传、发送选择
+src/stickers.js              表情库、自动收藏来源记录与投影、AI 审核、手动上传、发送选择
 src/chat-activity.js         私聊活动时间、空闲终止计时、连续未回复次数
-src/qzone.js                 QQ 空间发布、幂等、outbox
+src/qzone.js                 QQ 空间发布、来源复查、幂等、outbox、草稿脱敏
 src/qzone-web.js             QQ 空间 Cookie 会话、说说/评论/回复协议
 src/qzone-links.js           空间链接/卡片解析、owner/tid 提取
-src/qzone-comments.js        空间评论轮询、跟踪、AI 判断、状态持久化
+src/qzone-comments.js        空间评论轮询、跟踪、AI 判断、发送前复查、状态持久化
 src/autonomy.js              定时空间、启动补发、静默时段、天气/时间提示
 src/weather.js               南京 Open-Meteo 天气与本地时间/时段
 src/adapters/qq.js           官方 QQ 适配器（仅文本）
@@ -309,7 +310,7 @@ releases/                    历史发布包
 | `data/backups/chat-state-v1-*.json` | `src/chat-exit.js` | v1 → v2 迁移前备份。 |
 | `data/chat-state.corrupt-*.json` | `src/chat-exit.js` | 损坏状态文件隔离备份。 |
 | `data/autonomy.json` | `src/autonomy.js` | 自主发帖计划、上次状态、错误。 |
-| `data/qzone-outbox.json` | `src/qzone.js` | 空间发布草稿、发送中、成功/失败/未知记录。 |
+| `data/qzone-outbox.json` | `src/qzone.js` | 空间发布草稿、发送中、成功/失败/未知记录；含来源 `sourceKeys/routeId` 供发送前复查与删除脱敏。 |
 | `data/qzone-comments.json` | `src/qzone-comments.js` | 空间评论跟踪状态、已处理评论 ID、时间、错误摘要；version 2；不含 Cookie。 |
 | `data/stickers/index.json` | `src/stickers.js` | 表情条目、总结、标签、分类、哈希、使用次数。 |
 | `data/stickers/rejected.json` | `src/stickers.js` | 已拒绝表情的来源 MD5/SHA-256 和原因。 |
@@ -372,7 +373,7 @@ releases/                    历史发布包
 - 用户理解 key：与短期安全画像相同，同一可信用户私聊/群共享性格枚举；原始私聊和每日摘要按同一 SHA-256 身份 key 本地保存，但永远不注入群。
 - `visibleContext()` ACL：私聊调用者得到共享画像 + 本人私聊和本人参与群的上下文；群调用者只得到共享画像 + 本人在当前群的上下文。私聊来源和其他群成员内容永不进入群视图。
 - 群聊只有被 @ 时才进入 Engine。
-- 表情库是全局共享；发送使用的 `usage.json` 按会话 key 记录。
+- 表情库：管理员上传为公开；自动收藏按来源 `routeId/sourceKeys` 隔离；模型目录/描述/发送只取公开或当前 route 且来源 active 的条目。发送使用的 `usage.json` 按会话 key 记录。
 - 自动记忆在回复成功后由 `MemoryManager` 异步执行；同一记忆库串行，避免并发重复。
 - 用户明确“记住/记一下/帮我记住/别忘了/备注/存一下”时走快捷路径，重要度 9，不调用判断模型。
 - 普通消息使用 `thinking: disabled`、低 temperature、300 tokens 的判断请求；失败只记日志，不影响回复。
@@ -535,7 +536,7 @@ DeepSeek 思考模式默认开启，默认 effort 为 `high`；思考模式下 `
 - AI 载荷不包含原始 QQ 号；只发送最近对话、当前收尾文本/表情摘要和流程所需的标签。
 - 结果必须同时满足 `end_chat === true` 和 `confidence >= chatExit.minConfidence` 才终止。
 - 终止时：不调用主 AI、不发送任何文字、把当前用户消息（表情包写成 `[表情包] 摘要`）单独写入短期历史、记录 `data/chat-state.json`。
-- 判断器同时返回 `sticker_mood`；判断提示词注入当前表情库的全部去重标签（不截断），优先选择贴合收尾气氛的标签。
+- 判断器同时返回 `sticker_mood`；判断提示词只注入当前 access 可见的去重标签（公开或同 route 且来源 active），优先选择贴合收尾气氛的标签。
 - `src/chat-activity.js` 在 Alice 最后一条消息成功发送后记录 10 分钟截止时间；到期仍无用户消息则标记终止。
 - 用户消息会清除 `data/chat-activity.json` 中的空闲截止时间并重置连续未回复次数。
 - OneBot 私聊终止后调用 `stickers.claim({ force: true, mood })` 发一张表情；仍遵守表情库总开关、暂停、空库和文件检查。
@@ -617,14 +618,14 @@ DeepSeek 思考模式默认开启，默认 effort 为 `high`；思考模式下 `
 
 - `claim()` 串行执行，选图、读文件、转 data URL、记录使用；发送频率不再做硬限制。
 - 发送节奏由 `Engine` 的静态规则和最后一条 user 的动态上下文共同引导：主动发表情建议距上次约 5 分钟以上，并提示不要连续刷屏。
-- 主回复默认不注入标签；主动发表情先调用 `sticker_catalog`，工具结果返回 `allTags()` 的全部去重标签。
-- `allTags()` 不截断，`catalog()` 仍保留前 20 个标签用于兼容和状态展示。
+- 主回复默认不注入标签；主动发表情先调用 `sticker_catalog`，工具结果返回当前 access 可见的全部去重标签。
+- `allTags()` 不截断，`catalog()` 仍保留前 20 个标签用于兼容和状态展示；两者都先按 public/route 投影。
 - 用户发来表情包时优先回表情，不受 5 分钟间隔限制；`allowFallback` 允许 mood 不匹配时回退到任意一张。
 - `lastStickerAt()` 给提示词提供上次发送时间；`describeEvent()` 给结束判断提供库内摘要/标签。
 - 用户明确要表情或对方发来表情时，提示词允许直接发送；主动直接发送会先收到 `need_catalog`，不会先发图。
 - `force: true` 用于主动结束私聊的收尾表情；仍检查总开关、暂停、空库和文件。
 - 一次回复最多一张表情；`send_sticker` 数据以 `{type:"image", data:{file:dataUrl}}` 进入 OneBot。
-- 表情库全局共享；`usage.json` 按会话 key 记录使用。
+- 表情库管理员上传为公开，自动收藏按 route/sourceKeys 投影；`usage.json` 按会话 key 记录使用。
 
 ### 已知限制
 
@@ -1015,7 +1016,7 @@ robocopy "C:\Projects\alice-qqbot" "C:\Backups\alice-qqbot-YYYYMMDD-HHMMSS" /E /
 - 南京天气依赖 Open-Meteo；失败时仍发布，但没有天气背景。
 - `mface` 商城表情不收藏、不原样转发。
 - 手动上传绕过 AI 审核，可能引入不合适内容。
-- 表情库全局共享，不做会话隔离。
+- 表情库管理员上传为公开，自动收藏按 route/sourceKeys 投影；旧无来源条目在 access 下保守隐藏，不做按会话物理隔离。
 - 群长期记忆按群共享，所有成员共同影响；不适合保存成员私密信息。
 - 安全画像可在同账号私聊/群间延续；话题和未完成事项按调用者/来源 ACL 可见。全局拟人情绪只含枚举和数值，不保存来源。
 - 场景长度、独立观点和“不逐点回应”主要依赖提示词及模型执行；静态测试不能保证每次真实生成都遵守。

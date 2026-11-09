@@ -685,8 +685,28 @@ export class Engine {
     }
     if (this.stickers) {
       if (event.channel === "onebot" && config.stickers?.autoCollect) {
-        if (typeof this.stickers.observe === "function") {
-          Promise.resolve(this.stickers.observe(event, config)).catch(() => {});
+        const sourceEventIds = eventSourceIds(event);
+        const stickerAccess = this.readGate
+          ? await this.readGate.access({ event, purpose: "media_prompt" })
+          : null;
+        if (!this.readGate || stickerAccess) {
+          let sourceKeys = [];
+          if (this.readGate) {
+            try {
+              sourceKeys = await this.readGate.sourceKeysForEventIds(sourceEventIds);
+            } catch {
+              sourceKeys = [];
+            }
+          }
+          if (typeof this.stickers.observe === "function") {
+            Promise.resolve(
+              this.stickers.observe(event, config, {
+                access: stickerAccess,
+                sourceKeys,
+                sourceEventIds,
+              }),
+            ).catch(() => {});
+          }
         }
       }
     }
@@ -734,16 +754,20 @@ export class Engine {
           await this.readGate.captureSnapshot({ historyRows: history }),
         );
       }
-      const sticker = incomingSticker ? await this._describeSticker(event) : null;
+      const sticker =
+        incomingSticker && (!this.readGate || exitAccess)
+          ? await this._describeSticker(event, exitAccess)
+          : null;
       let stickerTags = [];
       if (
         ["onebot", "qq"].includes(event.channel) &&
         this.stickers &&
+        (!this.readGate || exitAccess) &&
         config.stickers?.enabled !== false &&
         typeof this.stickers.allTags === "function"
       ) {
         try {
-          const catalog = await this.stickers.allTags();
+          const catalog = await this.stickers.allTags({ access: exitAccess });
           stickerTags = Array.isArray(catalog?.tags) ? catalog.tags : [];
         } catch {
           stickerTags = [];
@@ -790,6 +814,7 @@ export class Engine {
         if (
           event.channel === "onebot" &&
           this.stickers &&
+          (!this.readGate || exitAccess) &&
           typeof this.stickers.claim === "function"
         ) {
           try {
@@ -798,6 +823,7 @@ export class Engine {
               force: true,
               mood: verdict.stickerMood || sticker?.tags?.[0] || "可爱",
               config,
+              access: exitAccess,
             });
             if (claimed?.ok && typeof claimed.dataUrl === "string" && claimed.dataUrl) {
               images = [claimed.dataUrl];
@@ -1045,10 +1071,10 @@ export class Engine {
     });
   }
 
-  async _describeSticker(event) {
+  async _describeSticker(event, access = null) {
     if (typeof this.stickers?.describeEvent === "function") {
       try {
-        const described = await this.stickers.describeEvent(event);
+        const described = await this.stickers.describeEvent(event, { access });
         if (described) return described;
       } catch {
         // Fall back to the raw attachment metadata.
@@ -1252,7 +1278,7 @@ export class Engine {
     let stickerCatalog = null;
     if (stickersAvailable) {
       try {
-        stickerCatalog = await this.stickers.catalog();
+        stickerCatalog = await this.stickers.catalog({ access });
       } catch {
         stickerCatalog = null;
       }
@@ -1727,7 +1753,7 @@ export class Engine {
             if (!this.stickers || typeof this.stickers.allTags !== "function") {
               throw new Error("本地表情库不可用");
             }
-            const catalog = await this.stickers.allTags();
+            const catalog = await this.stickers.allTags({ access });
             stickerCatalogLoaded = true;
             content = {
               ok: true,
@@ -1747,7 +1773,7 @@ export class Engine {
               throw new Error("本地表情库不可用");
             }
             if (!explicitSticker && !incomingSticker && !stickerCatalogLoaded) {
-              const catalog = await this.stickers.allTags();
+              const catalog = await this.stickers.allTags({ access });
               stickerCatalogLoaded = true;
               content = {
                 ok: false,
@@ -1765,6 +1791,7 @@ export class Engine {
                 mood: args.mood,
                 id: args.id,
                 config,
+                access,
               });
               if (!claimed.ok) {
                 content = {
@@ -1800,7 +1827,12 @@ export class Engine {
               event,
               "publish_qzone",
               () =>
-                this.services.publishQzone(args.text, { images: args.images }),
+                this.services.publishQzone(args.text, {
+                  images: args.images,
+                  sourceKeys: sourceSnapshot?.keys ?? [],
+                  routeId: access?.routeId ?? null,
+                  verify: () => this._commitAccessCurrent(event, access, sourceSnapshot),
+                }),
               execution,
               { text: args.text },
             );

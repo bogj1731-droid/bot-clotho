@@ -55,11 +55,11 @@ src/server.js ──> src/engine.js ──> src/ai.js
 | `src/engine.js` | 事件校验、去重/串行、历史与记忆注入/隔离、工具调用、外发权限、表情发送。 |
 | `src/ai.js` | OpenAI 兼容聊天、思考强度、图片、工具、reasoning_content、错误映射。 |
 | `src/server.js` | 本地 HTTP、鉴权、静态资源、API、表情图片流。 |
-| `src/stickers.js` | 自动收藏、AI 审核、去重、手动上传、发送选择与描述。 |
-| `src/qzone.js` | 空间发布、tid 确认、outbox 幂等。 |
+| `src/stickers.js` | 自动收藏记录 route/来源、AI 审核、去重、手动上传标公开、按 access 投影的发送选择与描述。 |
+| `src/qzone.js` | 空间发布、tid 确认、outbox 幂等、写草稿/发送前来源权限复查、按来源脱敏草稿。 |
 | `src/qzone-web.js` | 空间 Cookie 会话、好友列表、说说/评论读取、顶层评论和楼中楼回复。 |
 | `src/qzone-links.js` | 空间链接、JSON/XML 分享卡片解析和 owner/tid 提取。 |
-| `src/qzone-comments.js` | 空间评论轮询、首次基线、评论跟踪、AI 判断、频率限制和状态持久化。 |
+| `src/qzone-comments.js` | 空间评论轮询、首次基线、评论跟踪、AI 判断、发送前策略/名单复查、频率限制和状态持久化。 |
 | `src/autonomy.js` | 定时发帖、启动补发、静默时段、状态持久化、天气/时间提示。 |
 | `src/weather.js` | Open-Meteo 南京当前天气解析、WMO 码映射、本地时间/时段格式化。 |
 | `adapters/onebot.js` | OneBot WebSocket、发送、点赞、空间扩展、风险/权限错误。 |
@@ -81,7 +81,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - 用户理解：同一 `channel+userId` 的私聊与群聊共享安全性格枚举；`identityLinks` 可显式跨通道合并。原始私聊和每日摘要只留在对应身份本地，群聊只读取当前发送者的枚举画像。
 - 上下文状态：每个上下文单独使用 sender-aware SHA-256 key。私聊调用者能看到本人私聊和本人参与群的上下文；群调用者只能看到本人在当前群的上下文。私有来源和其他成员内容不会进入群视图。
 - 严格边界：消息历史、发送队列、消息合并和终止/回访状态仍按实际会话隔离；跨场景共享只发生在 `visibleContext()` 返回的安全画像与 ACL 上下文。
-- 表情库：全局共享；使用记录 `usage.json` 按会话统计。
+- 表情库：管理员上传为公开；自动收藏记录来源 `routeId/sourceKeys/sourceEventIds`。模型目录、描述与发送只取公开或当前 route 且来源 active 的条目；旧无来源条目在 access 下保守隐藏。使用记录 `usage.json` 按会话统计。
 - OneBot 群聊只有被 @ 才进入 Engine。
 
 ## 阶段2 读链与来源门
@@ -92,6 +92,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - 历史：`store_history` 仍只存事件/投递引用；event 行按 `source_status` 受众判断，delivery 行继承 turn 输入来源（`turns.source_ids_json`）的受众交集，任一来源不可读则整行不可读；无来源旧行只在原 route 兼容读取。撤回/删除后即使原文/摘要仍在别的表，也不会被重新读出。
 - 记忆：`store_memories.status` 为 `confirmed/candidate/retracted_pending/deleted` 并带 `version/audience_json`；普通注入只读 confirmed 与“旧无来源且 none 受众”的 candidate，`retracted_pending` 仅管理员审计可见，deleted 永不注入。`memory_evidence` 记录每条记忆的来源与版本；被撤回来源支撑的记忆转 `retracted_pending`，仍有独立有效证据的保持 confirmed。远端记忆先写不可注入 candidate，证据附件返回 confirmed 才发布；附件失败或没有可核验来源时保留 candidate，不谎称已保护。
 - 交付：`delivery_plans` 保存生成前快照的 `input_version/access_version`；同一 plan 版本变化返回 `PLAN_VERSION_STALE`。每次实际发送前 `verifyAllowed` 重查暂停、名单、access 的 identity/permission 版本并比较原来源快照（`snapshotIsCurrent`），失败只取消 pending，已 sent/sending/unknown 不回滚、不重试。
+- 资源投影：贴纸自动收藏写入 `visibility/routeId/sourceKeys/sourceEventIds`；`catalog/allTags/describeEvent/claim` 先按 public 或同 route 过滤，再经 `SourceService.sourceRecords()` 要求来源 active；无 access 的管理调用保持全量。删除投影按 `sourceKeys` 删除贴纸条目和文件。空间发布草稿持久化 `sourceKeys/routeId`，写入前与 OneBot 调用前各调用一次原 access/来源快照复查；失败在写草稿前返回 blocked，或把已落盘草稿标 blocked 且不发送；删除来源把匹配草稿正文/图片脱敏。
 - 感知：`src/security/perception.js` 只在进程内存记录本 route 最近 10 分钟内实际进入模型输入的事件；ID 域统一为账本 event ID，平台消息 ID 先经 `ReadGate.resolveEventIdsForPlatformMessageIds()` 映射。撤回到达时先判断是否已看到、再执行撤回投影；已看到不重抽，其余每 key 一次 80% 本地判断，不额外调用模型、不写库、不从数据库复活原文。
 - 投影 hook：启动在 `hub.init()` 重放 pending 之前注册 `runtime-reads`，清理 route 缓存、会话/画像/用户理解派生；明确删除还清授权原文、记忆与投递正文，保留墓碑/去重；撤回、撤权不永久删本人原 route 消息。恢复重放走同一 hook；缺最新日志、hook 失败或投影未完成时 route 保持阻断。
 
@@ -118,7 +119,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 
 ### 短期状态、审校与拟人情绪
 
-- 只有非工具最终草稿会进入独立审校；载荷严格为 `current_user/draft_reply/style_flags`。`style_flags` 只含连续问句数、重复开头、草稿与最近回复的最高相似度、表情重复/是否发送、是否允许沉默等数字或布尔标记，不传历史原文、账号、图片、其他会话或长期记忆。
+- 只有非工具最终草稿会进入独立审校；请求固定为系统契约 + 一条 JSON，载荷严格为 `current_user/draft_reply/style_flags`。`style_flags` 只含连续问句数、重复开头、草稿与最近回复的最高相似度、表情重复/是否发送、是否允许沉默等数字或布尔标记，不传历史原文、账号、图片、其他会话或长期记忆。
 - `CONVERSATION_REVIEW_CONTRACT` 固定为 system；结果必须符合严格 schema。失败、超时或非法 JSON 时使用原草稿且不更新状态。
 - 空 `topic/unfinished/preference` 保留上次已提交值；`unfinished_items` 用稳定文字 ID 去重并支持 `open/done/cancelled`。用户情绪、共同梗、画像和全局情绪分别有 TTL；状态更新在发送提交边界后进行，取消草稿不写。
 - 工具、联网和外发回合不审校，避免改写动作结果。带附件文本可以审校表达，但不允许 silent。
@@ -159,7 +160,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - OneBot 远程历史按页拉取，每页 100 条，不设总条数上限；只保留最近 7 天，超出后停止。会尝试相反分页方向，遇到重复/无更早记录即停止。
 - 远程历史使用 `get_friend_msg_history` / `get_group_msg_history`，关闭图片 URL 和合并消息解析；失败按未找到处理。
 - 本地未命中时：私人往事直接承认真忘；公开知识、实时信息或模型确实不会的问题改用 `web_search`。
-- `web_search` 调 DeepSeek `POST /v1/tools/search`，只返回标题、URL、站点、日期、分数、权威性和摘要；摘要不够时再调 `web_fetch` 抓正文。
+- `web_search` 调 DeepSeek `POST /v1/tools/search`，只返回标题、URL、站点、日期、分数、权威性和摘要；请求体只含模型生成的 `query`、`count`、`need_content` 及当前用户文本 `ori_question`，不附带历史、记忆或其他会话。摘要不够时再调 `web_fetch` 抓正文。
 - `webSearch.enabled` 是总开关；`searchEnabled` 和 `fetchEnabled` 分别控制两个工具，运行时还会再次检查。
 - 群聊只有用户消息命中明确搜索词（搜一下/查一下/搜索/上网查等）才允许联网，Engine 在运行时再次拦截。
 - 联网失败或没有结果时返回结构化错误/空结果，要求模型如实说不知道，不编造；默认每轮最多 4 次联网、6 次工具调用，均可在 Web 调整，联网上限不会超过工具上限。
@@ -179,7 +180,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - QZone 评论对象用 `tid` 表示评论 ID；解析同时兼容 `tid/commentTid/id/commentId/commentid/comment_id`。
 - 楼中楼直接回复用 `emotion_cgi_re_feeds`（`topicId=owner_tid__1`）：`commentId` 传顶层评论 ID，`t2_tid` 传 `list_3[].tid`，`t2_uin`/`commentUin` 传楼中楼作者；状态去重键用 `顶层tid_子tid`，避免与同号的顶层评论冲突。直发失败默认不回退；`nestedReplyFallback=true` 时才回退到线程末尾回复。
 - 状态在 `data/qzone-comments.json` version 2；v1 升级时清空旧评论 ID 并重新建基线，避免补回历史评论；不保存 Cookie/skey/p_skey/g_tk；原子写入、0600，损坏时隔离。
-- 默认关闭 + dryRun；每轮/每小时限制（0 = 不限）、随机延迟；响应不确定标记 `unknown`，不自动重试，避免重复公开回复。
+- 默认关闭 + dryRun；每轮/每小时限制（0 = 不限）、随机延迟；响应不确定标记 `unknown`，不自动重试，避免重复公开回复。AI 决策晚到后、实际评论/回复前重新读取配置并复查 `policy`、空间开关、dryRun/autoActions 与 `canInteractUser`；失败只标记 filtered，不发送。
 
 ## 私聊主动结束
 
@@ -188,9 +189,9 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - 没有文字但带表情包的消息也会进入判断；摘要/标签命中晚安、拜拜、去睡、离开等关键词时直接终止，不调用判断模型。
 - 未知表情可把 HTTPS 图片交给判断模型；模型不支持图片时回退到摘要文本。
 - 判断为结束时：不调用主 AI、不发送文字；把当前用户消息（表情包写成 `[表情包] 摘要`）单独写入短期历史，并记录终止时间。
-- 判断器返回 `sticker_mood`，判断提示词注入当前表情库的全部去重标签，用来选择收尾气氛。
+- 判断器返回 `sticker_mood`，判断提示词只注入当前 access 可见的去重标签（公开或同 route 且来源 active），用来选择收尾气氛；读取失败时跳过表情链，不回退全局标签。
 - Alice 最后一条消息成功发送后，`src/chat-activity.js` 开始 10 分钟空闲计时；到期仍无用户消息时标记终止。用户回复会重置计时和连续未回复次数。
-- OneBot 私聊终止后调用 `stickers.claim({ force: true, mood })` 发一张表情；仍遵守总开关、暂停、空库和文件检查。
+- OneBot 私聊终止后调用 `stickers.claim({ force: true, mood, access })` 发一张表情；仍遵守总开关、暂停、空库、route 范围、来源 active 和文件检查。
 - 官方 QQ 不支持图片，终止时保持沉默。
 - 终止状态保存在 `data/chat-state.json`，key 为 `channel + scope + conversationId`，不同私聊互不共享。
 - 空闲活动保存在 `data/chat-activity.json`，记录最后用户/Alice 时间、空闲截止时间、连续空闲终止次数。
@@ -264,14 +265,14 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - 手动上传不经过 AI 审核。
 - 发送不做频率硬限制，由静态规则和动态上下文软性引导节奏；主动发表情建议约 5 分钟一次。
 - 用户发来表情包时优先回表情，不受主动间隔限制；mood 不匹配时可回退到任意一张。
-- `src/stickers.js` 提供 `lastStickerAt()` 和 `describeEvent()` 给引擎与结束判断使用。
+- `src/stickers.js` 提供 `lastStickerAt()` 和接受 `{access}` 的 `describeEvent()` 给引擎与结束判断使用；access 下不可见的条目只回退当前附件摘要，不返回库内标签。
 - `mface` 商城表情暂不收藏、不原样转发。
 
 ## 外部操作与空间
 
-模型只能通过受控工具请求点赞或空间发布。核心会重新读取配置，检查暂停、允许名单、`actionUsers`、演示模式、冷却时间和每小时限额。
+模型只能通过受控工具请求点赞或空间发布。核心会重新读取配置，检查暂停、允许名单、`actionUsers`、演示模式、冷却时间和每小时限额。空间发布还携带生成轮 access/来源快照的复核回调，写草稿前与真实调用前各验一次。
 
-QQ 空间只有收到 `send_qzone_msg` 的 `data.tid` 才判定 `sent`；未知结果不会自动重发。
+QQ 空间只有收到 `send_qzone_msg` 的 `data.tid` 才判定 `sent`；未知结果不会自动重发。来源或权限在写草稿后失效时草稿保留为 `blocked/source_stale`，不调用 OneBot。
 
 ## 定时空间补发与环境
 
@@ -290,6 +291,6 @@ QQ 空间只有收到 `send_qzone_msg` 的 `data.tid` 才判定 `sent`；未知�
 - `/api` 要求 Bearer，并校验 Host/Origin。
 - 静态文件和表情图片都有路径/ID 校验。
 - 配置读取、状态和日志脱敏；备份/导出不包含密钥。
-- 短期状态文件只保存 SHA-256 会话/身份 key；画像只有枚举，共同梗要求当前用户原文证据和第二次确认，全局情绪拒绝自由来源描述。审校载荷不包含账号、图片、历史原文、其他会话或长期记忆。
+- 短期状态文件只保存 SHA-256 会话/身份 key；画像只有枚举，共同梗要求当前用户原文证据和第二次确认，全局情绪拒绝自由来源描述。审校载荷不包含账号、图片、历史原文、其他会话或长期记忆；搜索请求不附带历史，表情资源按 route/public 投影。
 - 用户理解文件只保存 SHA-256 身份 key、私聊短期材料和安全枚举；原始私聊/每日摘要不进入群提示词、控制台导出、日志或 `/api/export`。
 - `data/` 和 `napcat/` 不提交 Git。

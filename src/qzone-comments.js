@@ -455,6 +455,16 @@ export class QzoneCommentsManager {
       const text = await this.#generateExternalComment({ mood, event, config });
       if (!text) return { ok: false, reason: "empty_comment" };
       await sleep(this.#delay(settings));
+      const latestConfig = await this.getConfig();
+      if (
+        !(await this.#sendStillAllowed({
+          uin: event?.userId,
+          config: latestConfig,
+          local: event?.channel === "local",
+        }))
+      ) {
+        return { ok: false, reason: "permission_changed" };
+      }
       attempted = true;
       attemptedText = text;
       const result = await this.web.addComment({
@@ -693,6 +703,19 @@ export class QzoneCommentsManager {
             continue;
           }
           await sleep(this.#delay(settings));
+          if (
+            !(await this.#sendStillAllowed({
+              uin: comment.uin,
+              config: await this.getConfig(),
+            }))
+          ) {
+            this.state.seenComments[seenKey] = {
+              at: isoTime(this.now()),
+              status: "filtered",
+            };
+            pollStats.filtered += 1;
+            continue;
+          }
           let result;
           try {
             result = await this.web.replyComment({
@@ -870,6 +893,19 @@ export class QzoneCommentsManager {
             continue;
           }
           await sleep(this.#delay(settings));
+          if (
+            !(await this.#sendStillAllowed({
+              uin: comment.uin,
+              config: await this.getConfig(),
+            }))
+          ) {
+            this.state.seenComments[seenKey] = {
+              at: isoTime(now),
+              status: "filtered",
+            };
+            pollStats.filtered += 1;
+            continue;
+          }
           let result;
           try {
             result = await this.web.replyComment({
@@ -1002,6 +1038,22 @@ export class QzoneCommentsManager {
       this.state.lastError = safeError(error);
       return "";
     }
+  }
+
+  async #sendStillAllowed({ uin, config, local = false }) {
+    const settings = config?.qzoneComments ?? {};
+    if (
+      settings.enabled !== true ||
+      config?.qzone?.enabled !== true ||
+      config?.policy?.paused === true ||
+      config?.policy?.autoActions === false ||
+      config?.demo === true ||
+      settings.dryRun === true
+    ) {
+      return false;
+    }
+    if (local) return true;
+    return this.#allowedCommenter(uin, config, null);
   }
 
   async #allowedCommenter(uin, config, friendIds = null) {
