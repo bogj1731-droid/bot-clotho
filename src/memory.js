@@ -311,6 +311,7 @@ export class MemoryManager {
     evidenceSnapshot = null,
     commitCheck = null,
     attachEvidence = null,
+    allowModel = true,
   }) {
     let origin = null;
     if (this.stage3) {
@@ -344,6 +345,7 @@ export class MemoryManager {
         commitCheck,
         attachEvidence,
         origin,
+        allowModel,
       }),
     ).catch((error) => {
       try {
@@ -375,6 +377,7 @@ export class MemoryManager {
     commitCheck = null,
     attachEvidence = null,
     origin = null,
+    allowModel = true,
   }) {
     const memory = { ...memoryDefaults, ...(config.memory ?? {}) };
     if (!memory.enabled || !memory.autoExtract) return null;
@@ -391,6 +394,8 @@ export class MemoryManager {
     if (!text) return null;
     const explicit = explicitMemoryDirective(text);
     if (explicit.kind === "forget") return null;
+    // cost 档不调用记忆判定模型；只有用户明确要求记住时走本地 explicit 路径。
+    if (!allowModel && explicit.kind !== "remember") return null;
 
     // 调试/来源失效的 origin 在最贵的判断甚至显式记忆写入前就被跳过。
     if (this.stage3 && origin && !(await this._canLearnInStage3(origin))) {

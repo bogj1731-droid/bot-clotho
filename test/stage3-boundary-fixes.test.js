@@ -29,7 +29,8 @@ const TMP_ROOT = fileURLToPath(
 );
 mkdirSync(path.dirname(TMP_ROOT), { recursive: true });
 
-const BASE_MS = Date.now();
+// 固定白天时钟：夜间运行不应把合法的休息时段误判为发送挂起。
+const BASE_MS = Date.parse("2026-06-01T12:00:00+08:00");
 const silentLogger = { warn() {}, info() {}, error() {} };
 
 function makeRoute(conversationId = "u1", overrides = {}) {
@@ -155,11 +156,12 @@ async function harness(t, { maxConcurrent = 2 } = {}) {
       ignoreCostFor: () => false,
     },
     logger: silentLogger,
+    now: () => BASE_MS,
   });
-  const activity = new ActivityService(storage);
+  const activity = new ActivityService(storage, { now: () => BASE_MS });
   assert.equal((await activity.recover()).ok, true);
   const relationships = new RelationshipService(storage, { getPolicy: () => ({}) });
-  const rhythm = new RhythmService(storage);
+  const rhythm = new RhythmService(storage, { now: () => BASE_MS });
   const calls = [];
   const hub = new Stage3Hub({
     actions,

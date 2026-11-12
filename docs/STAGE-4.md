@@ -1,10 +1,10 @@
-# 阶段4：授权上下文与受检外发计划（4A+4B）
+# 阶段4：对话、人格与记忆处理（4A–4C已完成，4D待完成）
 
 ## 当前状态（2026-11-13）
 
-4A+4B 已完成：4A 从 `Engine` 抽出真实授权 history/context 的构建与字符预算；4B 把工具清单/执行器与有界生成环抽到 `src/chat/tools.js`、`src/chat/generate.js`，把 `like`/`publish_qzone` 改为经 `Stage3Hub.executeSideEffectPlan` 复查后执行的计划，`Engine` 保留提交、投递与策略兼容协调。4C（人格包/审校默认）、4D（记忆与 host 适配）尚未实施，不能据本文宣称阶段4或整站完成。
+4A–4C 已完成：4A为真实授权history/context与字符预算，4B为工具/生成环及Hub受检动作计划；4C为人格数据包/每轮不可变快照、Alice兜底和默认cost模式（普通无工具聊天生成1次、额外审校/普通memory judge为0）。`Engine`仍保留实际提交、投递与策略兼容协调。4D持久增量记忆/画像、处理水位/纠正版本及host尚未完成，不能据本文宣称阶段4或整站完成。
 
-4B 基于 S4A 交付 `b78669c`，4B 改动尚未提交。未启动真实服务、真实 QQ 或付费 AI；未跑全量 `npm test` / `npm run check`（按约定留到阶段末各一次）。测试使用合成 SQLite、真实 `Store`/`Stage3Hub`/`ActionService`/`Engine` 链与假模型、假平台服务，只验证请求构造、工具计划与执行门，不验证供应商或平台端到端。4A 基线为 `7c85b0a`。
+4A提交`b78669c`、4B提交`4a1b2e6`；4C定向144/144（10新增、134相关既有）及受影响语法通过，既有assembly18/boundary5的夜间fixture时钟依赖已在测试内修正，未改生产休眠门。人格选择/覆盖、默认行为变化及cost不再每轮做模型状态增量的取舍见[人格与质量说明](<STAGE4-PERSONA-QUALITY.md>)。未启动真实服务、真实QQ或付费AI；未跑阶段末全量`npm test`/`npm run check`。以上测试使用合成SQLite、真实业务链及假模型/平台，不是供应商或平台端到端验证。4A基线为`7c85b0a`；下文4A/4B测试数字为各历史批次，不跨批相加。
 
 ## 本批落点
 

@@ -272,7 +272,7 @@ function fakeReadGate({ identityId = "id-1", routeId = "route-1" } = {}) {
 
 test("stage3 scope.chat covers tool continuation and review", async (t) => {
   const { store } = await setupStore(t);
-  const config = configured();
+  const config = configured({ chat: { qualityMode: "review" } });
   const rawCalls = [];
   const toolScopeCalls = [];
   let toolReplyIndex = 0;
@@ -674,7 +674,10 @@ test("debug-origin turns persist delivered facts but skip learning", async (t) =
 
 test("normal turn writes one sourced, non-scoring relationship update", async (t) => {
   const { store } = await setupStore(t);
-  const config = configured({ conversationState: { reviewEnabled: false } });
+  const config = configured({
+    chat: { qualityMode: "review" },
+    conversationState: { reviewEnabled: false },
+  });
   const readGate = fakeReadGate();
   const recordTurn = [];
   const afterTurn = [];

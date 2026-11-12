@@ -251,6 +251,7 @@ test("review request contains only current user, draft, and numeric style flags"
     event: { text: "这是私聊原话" },
     config: {
       ai: { model: "test-model", apiKey: "k" },
+      chat: { qualityMode: "review" },
       conversationState: {
         enabled: true,
         reviewEnabled: true,

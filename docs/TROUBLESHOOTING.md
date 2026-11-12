@@ -109,7 +109,7 @@ Client network socket disconnected before secure TLS connection was established
 
 ## 短期话题、未完成事项或偏好没有延续
 
-- 检查 `data/config.json` 的 `conversationState.enabled/reviewEnabled` 是否为 `true`，以及 `ttlHours` 是否过短。
+- 检查 `data/config.json` 的 `chat.qualityMode` 是否为 `review`，以及 `conversationState.enabled/reviewEnabled` 是否为 `true`、`ttlHours` 是否过短。`cost` 档不做审校，话题/事项/偏好/情绪增量不会每轮更新。
 - 话题和未完成事项按来源 ACL：私聊只能看到本人私聊与本人参与群的自有话题；群只看到本人在当前群的自有话题。安全画像可跨同账号私聊/群共享，但私聊来源不会进入群视图。
 - 空 `topic/unfinished/preference` 表示保留旧值；清除必须由审校显式返回字面 `true` 的 `clear_topic/clear_unfinished/clear_preference`。
 - 只有进入发送提交边界才更新；被新消息打断的草稿不会留下状态。
@@ -117,10 +117,11 @@ Client network socket disconnected before secure TLS connection was established
 
 ## 回复审校增加延迟或偶尔没有生效
 
+- 只有 `chat.qualityMode=review` 才调用审校；默认 `cost` 下不审校，也不会在送达后另起记忆判断。
 - 审校只为非工具最终草稿调用一次；工具、联网和外发回合会跳过，这是为了不改写动作结果。
 - AI Key/Base URL、`conversationState.judgeModel` 和 `judgeTimeoutMs` 会决定是否成功；失败时使用原稿且不更新状态。
 - 审校没有历史原文，只收到连续问句、重复开头、相似度、表情重复等聚合标记；这些标记能提示常见重复习惯，但审校模型仍可能判断失误。
-- 关闭 `reviewEnabled` 只用于排障；关闭后不再更新短期话题/事项/偏好和全局情绪。
+- 关闭 `reviewEnabled` 只用于排障；关闭后不再更新短期话题/事项/偏好和全局情绪。切回 `cost` 有同样效果，但默认成本更低。
 
 ## 全局情绪看起来串会话
 

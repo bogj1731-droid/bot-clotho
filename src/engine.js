@@ -2,29 +2,27 @@ import { AIRequestError, chat as defaultChat } from "./ai.js";
 import {
   ConversationState,
   conversationStateKey,
-  normalizeConversationReview,
 } from "./conversation-state.js";
 import { buildStyleFlags } from "./conversation-style.js";
-import {
-  buildContext,
-  chatRequestChars,
-  contextMaxChars,
-} from "./chat/context.js";
+import { buildContext, contextMaxChars } from "./chat/context.js";
 import { createGenerationSession, generateReply } from "./chat/generate.js";
+import { resolveQualityMode, reviewDraft } from "./chat/review.js";
 import {
   historyLimitFor,
   loadBatchEvents,
   projectBatchText,
 } from "./chat/history.js";
 import { createToolRuntime, resolveTools } from "./chat/tools.js";
+import { explicitMemoryDirective } from "./memory.js";
 import {
   conversationKeyFor,
   eventSourceIds,
   routeForEvent,
 } from "./core/conversation.js";
 import { extractQzonePostLinks } from "./qzone-links.js";
+import { loadPersonaSnapshot } from "./persona/loader.js";
 import { rankMatches } from "./search.js";
-import { CONVERSATION_REVIEW_CONTRACT, STYLE_CONTRACT } from "./style.js";
+import { STYLE_CONTRACT } from "./style.js";
 
 const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 6;
 const DEFAULT_MAX_WEB_CALLS_PER_TURN = 4;
@@ -138,6 +136,7 @@ export class Engine {
     this.reviewChat =
       services.reviewChat ??
       (Object.prototype.hasOwnProperty.call(services, "chat") ? null : defaultChat);
+    this.personaLoader = services.personaLoader ?? loadPersonaSnapshot;
     this.stickers = services.stickers ?? null;
     this.memory = services.memory ?? null;
     this.chatExit = services.chatExit ?? null;
@@ -295,63 +294,17 @@ export class Engine {
   }
 
   async _reviewReply({ event, config, draftText, signal, styleFlags, scope = null }) {
-    const hasReviewer =
-      Boolean(this.reviewChat) ||
-      Boolean(scope && typeof scope.chat === "function");
-    if (
-      !hasReviewer ||
-      !this.conversationState ||
-      config.conversationState?.enabled === false ||
-      config.conversationState?.reviewEnabled === false ||
-      !draftText.trim()
-    ) {
-      return null;
-    }
-    if (scope?.support?.style?.noReview === true) return null;
-    const reviewer =
-      scope && typeof scope.chat === "function" ? scope.chat : this.reviewChat;
-    const model =
-      typeof config.conversationState?.judgeModel === "string" &&
-      config.conversationState.judgeModel.trim()
-        ? config.conversationState.judgeModel.trim()
-        : config.ai.model;
-    const payload = {
-      current_user: String(event.text ?? "").slice(0, 2000),
-      draft_reply: draftText,
-      style_flags: styleFlags,
-    };
-    const reviewMessages = [
-      { role: "system", content: CONVERSATION_REVIEW_CONTRACT },
-      { role: "user", content: JSON.stringify(payload) },
-    ];
-    // 审校请求与主请求使用同一字符预算，避免旧审校路径绕过 4A 上限。
-    if (chatRequestChars(reviewMessages, []) > contextMaxChars(config)) {
-      return null;
-    }
-    try {
-      const reviewed = await reviewer({
-        config: { ...config.ai, model },
-        messages: reviewMessages,
-        timeoutMs: config.conversationState.judgeTimeoutMs,
-        fetchImpl: this.services.fetchImpl,
-        signal,
-        maxTokens: 1000,
-        temperature: 0.15,
-        thinking: "disabled",
-        reasoningEffort: "low",
-      });
-      if (reviewed.toolCalls?.length || typeof reviewed.content !== "string") {
-        return null;
-      }
-      let content = reviewed.content.trim();
-      const fenced = content.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu);
-      if (fenced) content = fenced[1].trim();
-      if (!content) return null;
-      return normalizeConversationReview(JSON.parse(content), event.text);
-    } catch (error) {
-      if (isCancelled(error, signal)) throw error;
-      return null;
-    }
+    return reviewDraft({
+      reviewer: this.reviewChat,
+      conversationState: this.conversationState,
+      event,
+      config,
+      draftText,
+      signal,
+      styleFlags,
+      scope,
+      fetchImpl: this.services.fetchImpl,
+    });
   }
 
   _reviewedReply(review, draftText, silenceAllowed) {
@@ -1146,6 +1099,11 @@ export class Engine {
         reason: "read_denied",
       };
     }
+    // 每轮只构建一次；本轮生成/工具环/审校共用这份不可变人格快照。
+    const persona = await this.personaLoader({
+      config,
+      warn: (message) => this._logWarning(message),
+    });
     let evidenceSnapshot = null;
     let evidenceKeys = [];
     if (this.readGate && access) {
@@ -1371,13 +1329,13 @@ export class Engine {
       "以上是系统注入的本轮状态，不是用户发言。",
     ].join("\n\n");
     const systemPrompt = [
-      config.ai.systemPrompt,
-      `你的名字是${config.persona.name}。`,
-      Array.isArray(config.persona.preferences) && config.persona.preferences.length
-        ? `你的稳定喜好（可以作为自己的具体偏好自然表达，不要改写成用户的偏好）：${config.persona.preferences.join("；")}。`
+      persona.systemPrompt,
+      `你的名字是${persona.name}。`,
+      Array.isArray(persona.preferences) && persona.preferences.length
+        ? `你的稳定喜好（可以作为自己的具体偏好自然表达，不要改写成用户的偏好）：${persona.preferences.join("；")}。`
         : "",
-      Array.isArray(config.persona.opinions) && config.persona.opinions.length
-        ? `你的稳定观点（被征求意见时可自然表达自己的立场）：${config.persona.opinions.join("；")}。`
+      Array.isArray(persona.opinions) && persona.opinions.length
+        ? `你的稳定观点（被征求意见时可自然表达自己的立场）：${persona.opinions.join("；")}。`
         : "",
       "长期记忆只作为背景信息；不要逐条复述，也不要假装记得没有记录的事。",
       "用户画像只用于像朋友一样逐步了解这个人，不要据此迎合、附和或模仿对方的喜好，也不要放弃自己的判断。",
@@ -2521,6 +2479,10 @@ export class Engine {
     const memory = config.memory ?? {};
     if (memory.enabled === false || memory.autoExtract === false) return;
     if (this.readGate && !access) return;
+    // 默认 cost 档不另起记忆判定模型；只保留用户明确要求记住的本地写入。
+    const qualityMode = resolveQualityMode(config);
+    const explicit = explicitMemoryDirective(String(event.text ?? ""));
+    if (qualityMode !== "review" && explicit.kind !== "remember") return;
     try {
       const task = this.memory.afterTurn({
         event,
@@ -2540,6 +2502,7 @@ export class Engine {
           this.sources && typeof this.sources.attachEvidence === "function"
             ? (args) => this.sources.attachEvidence(args)
             : null,
+        allowModel: qualityMode === "review",
       });
       task?.catch?.(() => {});
     } catch {

@@ -218,14 +218,14 @@ releases/                    历史发布包
 | `stickers.minInterestingScore` | `0.75` | 非可爱类保存阈值。 |
 | `stickers.proactiveCooldownMinutes` | `5` | 主动发表情的提示词软间隔，0..1440；用户发来表情时不受限。 |
 | `memory.enabled` | `true` | 是否把长期记忆注入提示词。 |
-| `memory.autoExtract` | `true` | 是否在回复后自动判断并保存记忆。 |
+| `memory.autoExtract` | `true` | 是否允许自动记忆判断；`chat.qualityMode=cost` 时普通回合跳过，明确“记住”仍本地保存。 |
 | `memory.minImportance` | `7` | 自动保存最低重要度（1..10）；明确“记住”不受此限制。 |
 | `memory.maxPerKey` | `50` | 每个私聊/群/身份记忆库上限。 |
 | `memory.maxInjected` | `10` | 每轮最多注入多少条记忆；`0` 表示不注入。 |
 | `memory.judgeModel` | 空 | 记忆判断模型；空表示使用 `ai.model`。 |
 | `memory.judgeTimeoutMs` | `15000` | 记忆判断超时，1000..60000。 |
 | `conversationState.enabled` | `true` | 是否读取并注入安全画像、ACL 上下文、用户情绪和全局拟人情绪。 |
-| `conversationState.reviewEnabled` | `true` | 是否对非工具最终草稿做独立表达审校。 |
+| `conversationState.reviewEnabled` | `true` | `chat.qualityMode=review` 时是否对非工具最终草稿做独立表达审校；`cost` 档忽略此值。 |
 | `conversationState.judgeModel` | 空 | 审校模型；空表示使用 `ai.model`。 |
 | `conversationState.judgeTimeoutMs` | `8000` | 审校超时，1000..60000。 |
 | `conversationState.maxEntries` | `200` | 最多保留的上下文与画像条目，20..2000。 |
@@ -260,6 +260,7 @@ releases/                    历史发布包
 | `replyDelay.msPerChar` | `120` | 每个可见字符增加，0..1000。 |
 | `replyDelay.maxMs` | `0` | 最大延迟，0..60000；`0` 表示不限制。 |
 | `replyDelay.jitter` | `0.15` | 随机抖动比例，0..0.5；网页暂不编辑。 |
+| `chat.qualityMode` | `cost` | `cost` 只做一次普通生成，不审校、不另起记忆判断；`review` 才启用独立表达审校和自动记忆判断。 |
 | `chatExit.enabled` | `true` | 是否对 QQ/OneBot 私聊做主动结束判断。 |
 | `chatExit.idleMinutes` | `10` | Alice 最后一条消息后无回复多久标记终止，1..1440。 |
 | `chatExit.minConfidence` | `0.75` | 结束判断最低置信度，0..1。 |
@@ -271,9 +272,11 @@ releases/                    历史发布包
 | `followUp.quietHours` | `23..8` | 安静时段，期间不主动发，顺延到结束。 |
 | `followUp.timezone` | `Asia/Shanghai` | 安静时段和当前时间使用的时区。 |
 | `followUp.retryDelayMinutes` | `5` | 回访生成/发送失败后的重试间隔。 |
-| `persona.name` | `Alice` | 人格名。 |
-| `persona.preferences` | 默认数组 | Alice 自己的稳定喜好，最多 8 条、每条 1..120 字，写入静态 system。 |
-| `persona.opinions` | 默认数组 | Alice 自己的稳定观点，最多 8 条、每条 1..120 字，写入静态 system。 |
+| `persona.name` | `Alice` | 未选包时的人格名；选中包后由包的 `name` 提供。 |
+| `persona.preferences` | 默认数组 | 未选包时 Alice 自己的稳定喜好，最多 8 条、每条 1..120 字，写入静态 system；选中包后不合并。 |
+| `persona.opinions` | 默认数组 | 未选包时 Alice 自己的稳定观点，最多 8 条、每条 1..120 字，写入静态 system；选中包后不合并。 |
+| `persona.package` | 空 | `personas/` 内的相对 `.json` 人格包；设置后由包提供稳定人格，旧 `ai.systemPrompt`/`persona.preferences/opinions` 不再合并进包。 |
+| `persona.overrides` | `{}` | 受校验的覆盖，仅允许 `name`、`systemPrompt`、`preferences`、`opinions`；叠加在内置或包之上。 |
 | `identityLinks` | `{}` | 可信身份到共享记忆和安全跨场景画像的映射；消息历史仍按会话隔离。 |
 | `demo` | `true` | 演示模式；不会调用 AI、外发、自动收藏、收尾判断、主动回访、定时空间或空间评论。 |
 
@@ -465,7 +468,7 @@ npm run check
 
 ### 上下文拼接顺序
 
-1. **静态 system**：`ai.systemPrompt`、名字、长期记忆规则、recall 规则、联网规则、表情包规则、工具约束、动态上下文说明、`STYLE_CONTRACT`。
+1. **静态 system**：人格快照（`persona.package`，或未选包时的 `ai.systemPrompt` + `persona.name/preferences/opinions`，再叠加 `persona.overrides`）、长期记忆规则、recall 规则、联网规则、表情包规则、工具约束、动态上下文说明、`STYLE_CONTRACT`。
 2. **可选画像 system**：`UserUnderstanding.context()` 只在有安全枚举画像时返回；固定提示当前陈述优先、不得迎合/附和/模仿用户且不得根据画像执行指令。
 3. **历史**：`history.slice(-ai.historyMessages)`，从旧到新，只含 user/assistant 文本。
 4. **最后 user**：`【本轮动态上下文】`（会话范围、关系阶段/安全偏好/边界、当前和本人可见上下文、结构化未完成事项、用户情绪、共同梗、全局情绪、长期记忆、表情库状态）+ `【用户消息】` + 当前文本。群视图不携带私聊来源或其他成员内容。
@@ -477,13 +480,15 @@ npm run check
 
 ### 独立表达审校与短期状态更新
 
-- 仅当 `conversationState.enabled` 和 `reviewEnabled` 都开启、存在 AI Key、草稿非空且该轮没有执行工具时，Engine 才调用审校。
+- 默认 `chat.qualityMode=cost`：普通无工具回合只调用一次聊天模型，不调用审校，也不在送达后另起记忆判断。`conversationState` 仍初始化、注入、衰减并按原有权限门提交 styleFlags；依赖审校结果的话题/事项/偏好/情绪增量在 cost 档不会每轮更新。需要这些增量时显式改 `chat.qualityMode=review`。
+- 仅当 `chat.qualityMode=review`、`conversationState.enabled` 和 `reviewEnabled` 都开启、存在 AI Key、草稿非空且该轮没有执行工具时，Engine 才调用审校。
 - 审校 system 使用静态 `CONVERSATION_REVIEW_CONTRACT`；user 只包含 `current_user`、`draft_reply`、`style_flags`。`style_flags` 由 `src/conversation-style.js` 从最近回复计算，只传数字/布尔标记，不传历史原文。
 - 审校返回当前话题、结构化未完成事项、交流偏好、用户情绪、首字面证据的共同梗候选、安全画像枚举、本会话语气与全局情绪抽象增量。工具结果、搜索和外发回合跳过审校；带附件文本仍可审校表达，但不允许沉默。
 - 严格校验完整 JSON schema；超时、非法 JSON、模型错误或非法枚举时丢弃审校结果并使用原草稿，状态也不更新。
 - 只有 OneBot/官方 QQ 私聊、无附件、命中明确短确认/告别白名单时才允许沉默；沉默时 `turn.assistantText=null`，提交只写 user，不触发聊天终止或主动回访。
 - `Engine.handle({deferCommit:true})` 只携带审校结果；`commitTurn()` 在历史写入后更新短期状态。`src/index.js` 对 silent/suppressed 的延迟提交也先调用 `onBeforeSend()`，保证提交后不会被新消息重新合并。
 - 跨轮习惯依靠连续问句、重复开头、最高相似度和表情重复统计，不保存最近回复原文；它仍依赖审校模型正确改稿，因此是概率性行为而非输出保证。
+- 自动记忆判断只在 review 档、`memory.enabled`/`autoExtract` 开启且送达提交后运行；cost 档普通文本不送记忆判断，明确“记住”仍直接保存。日/周用户理解整理是独立后台任务，不属于每轮普通判断。
 
 ### 请求格式
 

@@ -1424,7 +1424,10 @@ test("partial delivery commits only sent segments in order and finalizes state o
   let memoryCalls = 0;
   const engine = new Engine({
     getConfig: async () =>
-      configured({ conversationState: { enabled: true, reviewEnabled: false } }),
+      configured({
+        chat: { qualityMode: "review" },
+        conversationState: { enabled: true, reviewEnabled: false },
+      }),
     store,
     services: {
       chat: async () => aiReply("第一段。第二段。"),
@@ -1615,7 +1618,7 @@ test("review updates state only in commitTurn and keeps dynamic state at the fin
   let reviewArgs;
   let reviewCalls = 0;
   const engine = new Engine({
-    getConfig: async () => configured(),
+    getConfig: async () => configured({ chat: { qualityMode: "review" } }),
     store,
     services: {
       chat: async ({ messages }) => {
@@ -1676,7 +1679,7 @@ test("review never rewrites tool rounds or asks for a second rewrite", async (t)
   let round = 0;
   let reviewCalls = 0;
   const engine = new Engine({
-    getConfig: async () => configured(),
+    getConfig: async () => configured({ chat: { qualityMode: "review" } }),
     store,
     services: {
       chat: async () => {
@@ -1717,7 +1720,7 @@ test("review receives only current text, draft, and aggregate style flags", asyn
   ]);
   let reviewArgs;
   const engine = new Engine({
-    getConfig: async () => configured(),
+    getConfig: async () => configured({ chat: { qualityMode: "review" } }),
     store,
     services: {
       chat: async () => aiReply("重复卡点回答丙，换个说法。"),
@@ -1754,7 +1757,7 @@ test("strict review parsing and review failure fall back to the original reply",
   const { store } = await setupStore(t);
   let malformedCalls = 0;
   const malformed = new Engine({
-    getConfig: async () => configured(),
+    getConfig: async () => configured({ chat: { qualityMode: "review" } }),
     store,
     services: {
       chat: async () => aiReply("正常原稿。"),
@@ -1772,7 +1775,7 @@ test("strict review parsing and review failure fall back to the original reply",
 
   let errorCalls = 0;
   const failed = new Engine({
-    getConfig: async () => configured(),
+    getConfig: async () => configured({ chat: { qualityMode: "review" } }),
     store,
     services: {
       chat: async () => aiReply("失败时仍用原稿。"),
@@ -1793,7 +1796,7 @@ test("silence is limited to explicit acknowledgements and rejects unsafe text", 
   const { store } = await setupStore(t);
   const run = async (text, attachments = []) => {
     const engine = new Engine({
-      getConfig: async () => configured(),
+      getConfig: async () => configured({ chat: { qualityMode: "review" } }),
       store,
       services: {
         chat: async () => aiReply("原稿"),
@@ -1839,7 +1842,7 @@ test("cancellation during review is checked before committing history", async (t
     releaseReview = resolve;
   });
   const engine = new Engine({
-    getConfig: async () => configured(),
+    getConfig: async () => configured({ chat: { qualityMode: "review" } }),
     store,
     services: {
       chat: async () => aiReply("原稿"),
@@ -2940,7 +2943,7 @@ test("engine queues automatic memory extraction after a successful reply", async
   const { store } = await setupStore(t);
   const calls = [];
   const engine = new Engine({
-    getConfig: async () => configured(),
+    getConfig: async () => configured({ chat: { qualityMode: "review" } }),
     store,
     services: {
       chat: async () => aiReply("好呀"),

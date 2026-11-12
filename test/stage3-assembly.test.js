@@ -20,7 +20,8 @@ const TMP_ROOT = fileURLToPath(
 );
 mkdirSync(path.dirname(TMP_ROOT), { recursive: true });
 
-const BASE_MS = Date.now();
+// 固定白天时钟：避免夜间运行时 RhythmService 的合法休眠门让集成夹具挂起。
+const BASE_MS = Date.parse("2026-06-01T12:00:00+08:00");
 const silentLogger = { warn() {}, info() {}, error() {} };
 
 function makeRoute(conversationId = "u1", overrides = {}) {
@@ -153,12 +154,13 @@ async function harness(t, { maxConcurrent = 2, apiKey = "test-key", debug = null
     getConfig: () => config,
     debug: debugFacade,
     logger: silentLogger,
+    now,
   });
-  const activity = new ActivityService(storage);
+  const activity = new ActivityService(storage, { now });
   const recovered = await activity.recover();
   assert.equal(recovered.ok, true);
   const relationships = new RelationshipService(storage, { getPolicy: () => ({}) });
-  const rhythm = new RhythmService(storage);
+  const rhythm = new RhythmService(storage, { now });
   const calls = [];
   const hub = new Stage3Hub({
     actions,

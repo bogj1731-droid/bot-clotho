@@ -201,8 +201,11 @@ export const defaultConfig = deepFreeze({
   },
   conversationState: { ...conversationStateDefaults },
   userUnderstanding: { ...userUnderstandingDefaults },
+  chat: { qualityMode: "cost" },
   persona: {
     name: "Alice",
+    package: "",
+    overrides: {},
     preferences: [
       "喜欢雨声和安静的室内",
       "喜欢橘子汽水，不太能接受苦咖啡",
@@ -475,6 +478,78 @@ function validateGenerationAndBudget(config) {
   }
 }
 
+const PERSONA_OVERRIDE_FIELDS = new Set([
+  "name",
+  "systemPrompt",
+  "preferences",
+  "opinions",
+]);
+
+function assertPersonaPackagePath(value) {
+  if (typeof value !== "string" || value.length > 240) {
+    throw new TypeError("persona.package 必须是不超过 240 字符的字符串");
+  }
+  const text = value.trim();
+  if (!text) return;
+  if (
+    text.includes("\0") ||
+    text.includes("\\") ||
+    path.isAbsolute(text) ||
+    /^[A-Za-z]:/u.test(text) ||
+    !text.endsWith(".json") ||
+    !text.split("/").every((segment) => segment && segment !== "." && segment !== "..")
+  ) {
+    throw new TypeError("persona.package 必须是 personas/ 内的相对 .json 路径");
+  }
+}
+
+function validatePersonaOverrides(overrides) {
+  if (!isPlainObject(overrides)) {
+    throw new TypeError("persona.overrides 必须是对象");
+  }
+  const unknown = Object.keys(overrides).filter(
+    (key) => !PERSONA_OVERRIDE_FIELDS.has(key),
+  );
+  if (unknown.length) {
+    throw new TypeError(`persona.overrides 包含不允许的字段：${unknown.join(", ")}`);
+  }
+  if (overrides.name !== undefined) {
+    if (
+      typeof overrides.name !== "string" ||
+      !overrides.name.trim() ||
+      overrides.name.trim().length > 80
+    ) {
+      throw new TypeError("persona.overrides.name 必须是 1..80 字符的非空字符串");
+    }
+  }
+  if (overrides.systemPrompt !== undefined) {
+    if (
+      typeof overrides.systemPrompt !== "string" ||
+      !overrides.systemPrompt.trim() ||
+      overrides.systemPrompt.trim().length > 20000
+    ) {
+      throw new TypeError(
+        "persona.overrides.systemPrompt 必须是 1..20000 字符的非空字符串",
+      );
+    }
+  }
+  for (const key of ["preferences", "opinions"]) {
+    const value = overrides[key];
+    if (value === undefined) continue;
+    if (
+      !Array.isArray(value) ||
+      value.length > 8 ||
+      value.some(
+        (item) => typeof item !== "string" || !item.trim() || item.trim().length > 120,
+      )
+    ) {
+      throw new TypeError(
+        `persona.overrides.${key} 必须是最多 8 条、每条 1..120 字符的字符串数组`,
+      );
+    }
+  }
+}
+
 function validateConfig(config) {
   for (const key of [
     "port",
@@ -497,6 +572,7 @@ function validateConfig(config) {
     "followUp",
     "conversationState",
     "userUnderstanding",
+    "chat",
     "persona",
     "identityLinks",
     "access",
@@ -937,6 +1013,12 @@ function validateConfig(config) {
   ) {
     throw new TypeError("userUnderstanding.judgeModel 必须是字符串");
   }
+  if (!isPlainObject(config.chat)) {
+    throw new TypeError("chat 必须是对象");
+  }
+  if (!["cost", "review"].includes(config.chat.qualityMode)) {
+    throw new TypeError("chat.qualityMode 必须是 cost 或 review");
+  }
   if (
     !isPlainObject(config.persona) ||
     typeof config.persona.name !== "string" ||
@@ -955,6 +1037,8 @@ function validateConfig(config) {
       throw new TypeError(`persona.${key} 必须是最多 8 条、每条 1..120 字符的字符串数组`);
     }
   }
+  assertPersonaPackagePath(config.persona.package);
+  validatePersonaOverrides(config.persona.overrides);
   if (!isPlainObject(config.identityLinks)) {
     throw new TypeError("identityLinks 必须是对象");
   }
