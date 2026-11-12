@@ -272,6 +272,7 @@ export class QzoneCommentsManager {
     isReady = null,
     canInteractUser = null,
     stage3 = null,
+    route = null,
   } = {}) {
     if (!root) throw new TypeError("QzoneCommentsManager 需要 root");
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
@@ -291,7 +292,11 @@ export class QzoneCommentsManager {
     this.getConfig = getConfig;
     this.onebot = onebot;
     this.canInteractUser = canInteractUser;
+    if (route !== null && !isPlainObject(route)) {
+      throw new TypeError("route 必须是普通对象或 null");
+    }
     this.stage3 = stage3;
+    this.route = route;
     this.logger = logger;
     this.chat = chat;
     this.now = now;
@@ -1008,7 +1013,7 @@ export class QzoneCommentsManager {
     const route =
       isPlainObject(event?.fact) && isPlainObject(event.fact.route)
         ? event.fact.route
-        : undefined;
+        : this.route ?? undefined;
     const sourceEventIds = [];
     if (Array.isArray(event?.sourceEventIds)) {
       for (const id of event.sourceEventIds) {

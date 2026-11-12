@@ -446,6 +446,12 @@ export class OneBotAdapter {
     });
   }
 
+  // 只读暴露真实 bot 账号 id，供组装侧构造空间/后台工作 route。
+  // Web status() 仍然输出掩码后的 selfId，避免把账号 id 带进接口。
+  get selfId() {
+    return this._selfId || null;
+  }
+
   status() {
     const restricted = this._refreshRestrictionState();
     return {

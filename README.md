@@ -668,6 +668,9 @@ releases/                    历史发布包
 - `AGENTS.md`：后续 AI/开发者的最短入口说明。
 - `docs/MAINTENANCE.md`：面向后续 AI/开发者的完整维护指南。
 - `docs/ARCHITECTURE.md`：架构摘要。
+- [协作约定](docs/WORKING-AGREEMENTS.md)：git、文档、DeepSeek max 委派与必要验证边界。
+- [阶段2记录](docs/STAGE-2.md)：身份、名单、来源权限和撤回删除治理。
+- [阶段3记录](docs/STAGE-3.md)：预算、关系作息、统一动作和 debug；实施与验证状态以记录为准。
 - `docs/TROUBLESHOOTING.md`：常见故障排查。
 - `docs/HUMANLIKE-CHECKLIST.md`：15 项拟人化目标的代码、测试与边界验收矩阵。
 

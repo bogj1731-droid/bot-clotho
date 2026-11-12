@@ -8,7 +8,11 @@ import { Autonomy } from "./autonomy.js";
 import { ChatActivityTracker, IdleExitScheduler } from "./chat-activity.js";
 import { ChatExitManager } from "./chat-exit.js";
 import { defaultConfig, loadConfig, saveConfig } from "./config.js";
-import { ConversationState } from "./conversation-state.js";
+import {
+  ConversationState,
+  personStateKey,
+  relationshipSubject,
+} from "./conversation-state.js";
 import {
   ConversationDeliveryQueue,
   calculateReplyDelay,
@@ -39,12 +43,16 @@ import {
   routeIdForEvent,
 } from "./core/conversation.js";
 import { ActionService } from "./hub/actions.js";
+import { ActivityService } from "./hub/activity.js";
 import { BudgetService } from "./hub/budget.js";
 import {
   createBudgetedChat,
   createBudgetedWebSearch,
 } from "./hub/budgeted-calls.js";
 import { DebugController } from "./hub/debug-controller.js";
+import { RhythmService } from "./hub/rhythm.js";
+import { Stage3Hub } from "./hub/stage3.js";
+import { RelationshipService } from "./memory/relationships.js";
 import {
   createEventRuntimeContext,
   currentRuntimeContext,
@@ -55,8 +63,11 @@ import { LocalChatService } from "./hub/local-chat.js";
 import {
   canCollectEvent,
   canInteractEvent,
+  listRestrictedSupportSource,
   loadRuntimeGate,
 } from "./hub/runtime-policy.js";
+import { classifySupport } from "./hub/support.js";
+import { applyRelationshipSplit } from "./hub/identity-relationships.js";
 import { BindingCommandRouter } from "./hub/binding-commands.js";
 import { FriendRequestService } from "./hub/friend-requests.js";
 import { GovernanceHub } from "./hub/governance.js";
@@ -117,6 +128,27 @@ function safeLog(logger, level, message, error) {
   }
 }
 
+// 受限危险来源的唯一受控例外：已被采集门合法登记、但互动名单拒绝的危险
+// 消息只允许走本地支持文本；普通名单拒绝、未采集、self/bot/@ 不满足、
+// pause/restore/platform 拒绝均不在此例外内。
+const RESTRICTED_SUPPORT_LIST_REASONS = new Set([
+  "denylist_match",
+  "allowlist_empty",
+  "allowlist_miss",
+]);
+
+function restrictedLocalSupportDanger(event, config) {
+  if (!listRestrictedSupportSource(config, event)) return false;
+  try {
+    return (
+      classifySupport({ text: String(event?.text ?? "") })
+        .bypassOrdinaryGates === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function createReplyFlow({
   getConfig,
   engine,
@@ -129,6 +161,7 @@ export function createReplyFlow({
   journal = null,
   governance = null,
   readGate = null,
+  runPassive = null,
 }) {
   if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
   if (!engine || typeof engine.handle !== "function") {
@@ -178,7 +211,14 @@ export function createReplyFlow({
       }
     };
     const latest = getConfig();
-    if (latest.policy?.paused || !conversationAllowed(event, latest.policy)) {
+    const isRestrictedSupport = (config) =>
+      reply?.stage3Support === "local" &&
+      restrictedLocalSupportDanger(event, config);
+    const restrictedSupport = () => isRestrictedSupport(latest);
+    if (
+      latest.policy?.paused ||
+      (!conversationAllowed(event, latest.policy) && !restrictedSupport())
+    ) {
       notify("suppressed");
       return { status: "suppressed", sentSegments: [] };
     }
@@ -187,7 +227,13 @@ export function createReplyFlow({
         config: latest,
         gate: governance.gate ?? null,
       });
-      if (!decision.allowed) {
+      if (
+        !decision.allowed &&
+        !(
+          restrictedSupport() &&
+          RESTRICTED_SUPPORT_LIST_REASONS.has(decision.reason)
+        )
+      ) {
         notify("suppressed", { reason: decision.reason ?? "governance" });
         return { status: "suppressed", sentSegments: [] };
       }
@@ -240,7 +286,11 @@ export function createReplyFlow({
       send: (target, segmentReply) => adapter.send(target, segmentReply),
       isAllowed: () => {
         const current = getConfig();
-        if (current.policy?.paused || !conversationAllowed(event, current.policy)) {
+        if (current.policy?.paused) return false;
+        if (
+          !conversationAllowed(event, current.policy) &&
+          !isRestrictedSupport(current)
+        ) {
           return false;
         }
         if (governance?.hub) {
@@ -252,9 +302,10 @@ export function createReplyFlow({
       verifyAllowed: readGate
         ? async () => {
             const current = getConfig();
+            if (current.policy?.paused) return false;
             if (
-              current.policy?.paused ||
-              !conversationAllowed(event, current.policy)
+              !conversationAllowed(event, current.policy) &&
+              !isRestrictedSupport(current)
             ) {
               return false;
             }
@@ -289,7 +340,14 @@ export function createReplyFlow({
           ),
           signal,
         ),
-      beforeFirstSend: beforeSend,
+      beforeFirstSend: async () => {
+        if (beforeSend) await beforeSend();
+        // 生成时捕获的 stage3 scope 在真正发送前再复检一次 debug/来源/权限；
+        // 抛错让 delivery 放弃发送，绝不把已过期草稿发出去。
+        if (typeof engine?.beforeDelivery === "function") {
+          await engine.beforeDelivery(reply);
+        }
+      },
       afterSegmentSent,
       onStatus: notify,
     });
@@ -310,7 +368,7 @@ export function createReplyFlow({
     return outcome;
   }
 
-  async function processEvent(
+  async function processEventInner(
     adapter,
     event,
     {
@@ -326,7 +384,14 @@ export function createReplyFlow({
     const stopTyping = typing.start(event);
     try {
       const latest = getConfig();
-      if (latest.policy?.paused || !conversationAllowed(event, latest.policy)) {
+      const restrictedSupport = restrictedLocalSupportDanger(event, latest);
+      if (latest.policy?.paused) {
+        return { status: "suppressed" };
+      }
+      if (
+        !conversationAllowed(event, latest.policy) &&
+        !restrictedSupport
+      ) {
         return { status: "suppressed" };
       }
       if (governance?.hub) {
@@ -334,7 +399,15 @@ export function createReplyFlow({
           config: latest,
           gate: governance.gate ?? null,
         });
-        if (!decision.allowed) return { status: "suppressed" };
+        if (
+          !decision.allowed &&
+          !(
+            restrictedSupport &&
+            RESTRICTED_SUPPORT_LIST_REASONS.has(decision.reason)
+          )
+        ) {
+          return { status: "suppressed" };
+        }
       }
       if (signal?.aborted) throw new BatchCancelledError();
 
@@ -478,7 +551,67 @@ export function createReplyFlow({
     }
   }
 
+  // 主回复的真实生命周期必须包在同一个 passive 候选里：typing、生成、真实
+  // 发送与事实提交都发生在 runWork 的 scope/调试上下文之内，ActionService 的
+  // 全局+同 route 槽在真正结算后才释放；引擎内部 joinExisting 复用该候选。
+  // 仅父会话生产装配传入 runPassive，测试夹具可省略而保持原行为。
+  async function processEvent(adapter, event, options = {}) {
+    if (typeof runPassive !== "function") {
+      return processEventInner(adapter, event, options);
+    }
+    if (options?.signal?.aborted) throw new BatchCancelledError();
+    try {
+      return await runPassive(event, () =>
+        processEventInner(adapter, event, options),
+      );
+    } catch (error) {
+      if (isBatchCancelled(error) || options?.signal?.aborted) {
+        throw new BatchCancelledError();
+      }
+      if (error?.skip === true) {
+        return { status: "suppressed" };
+      }
+      safeLog(logger, "error", "stage3 passive work failed", error);
+      return { status: "failed" };
+    }
+  }
+
   return { conversationAllowed, deliverReply, processEvent };
+}
+
+// 部分消费者在 ActionService/OneBot 就绪前就要构造。给它们一个晚绑定的
+// stage3 视图：方法总是委托给最终实例，避免为了顺序把恢复门拆散。
+function createLateStage3(state, logger = console) {
+  const requireInstance = () => {
+    if (state.instance) return state.instance;
+    const error = new Error("阶段3统一工作尚未装配");
+    error.code = "STAGE3_BLOCKED";
+    throw error;
+  };
+  return {
+    captureWork: (options) => requireInstance().captureWork(options),
+    currentWork: () => state.instance?.currentWork() ?? null,
+    runWork: (options, work) => requireInstance().runWork(options, work),
+    canLearn: (origin) => requireInstance().canLearn(origin),
+    cancelForDebug: (options) =>
+      state.instance?.cancelForDebug(options) ??
+      Promise.resolve({ cancelled: 0, aborting: 0, sessionId: null, routeIds: [] }),
+    close: () =>
+      state.instance?.close() ??
+      Promise.resolve({ closed: true, cancelled: 0, aborted: 0 }),
+    get relationships() {
+      return state.instance?.relationships ?? null;
+    },
+    get rhythm() {
+      return state.instance?.rhythm ?? null;
+    },
+    get activity() {
+      return state.instance?.activity ?? null;
+    },
+    get ready() {
+      return Boolean(state.instance);
+    },
+  };
 }
 
 async function main() {
@@ -550,13 +683,32 @@ async function main() {
   });
   const readGate = new ReadGate({ hub, storage, logger });
   const perception = new Perception({ logger });
+  // stage3 的三份持久服务必须先于派生状态与投影 hook 构造：hook 在 hub.init()
+  // 重放删除/撤权投影时就要能失效关系与活动派生。
+  const stage3State = { instance: null };
+  const stage3 = createLateStage3(stage3State, logger);
+  const stage3Activity = new ActivityService(storage);
+  const stage3ActivityRecovery = await stage3Activity.recover();
+  if (!stage3ActivityRecovery.ok) {
+    throw new Error(
+      `活动状态恢复失败：${stage3ActivityRecovery.message ?? stage3ActivityRecovery.code}`,
+    );
+  }
+  const relationships = new RelationshipService(storage, { getPolicy: () => ({}) });
+  const rhythm = new RhythmService(storage);
+  const activityRef = { current: stage3Activity };
   let engine = null;
   let stickerLibrary = null;
   let qzonePublisher = null;
   const pendingStickerCleanup = new Set();
   const pendingQzoneCleanup = new Set();
   // 派生状态必须先于 hook/恢复构造：恢复投影也要走同一条真实清理链。
-  const conversationState = new ConversationState({ root: stateRoot, logger, sources });
+  const conversationState = new ConversationState({
+    root: stateRoot,
+    logger,
+    sources,
+    stage3,
+  });
   await conversationState.init();
   const userUnderstanding = new UserUnderstanding({
     root: stateRoot,
@@ -564,6 +716,7 @@ async function main() {
     chat: budgetedChat,
     logger,
     sources,
+    stage3,
   });
   await userUnderstanding.init();
   // 投影 hook 必须先于待恢复操作/ready 安装：删除清原文与派生，撤权/撤回
@@ -588,6 +741,22 @@ async function main() {
           sourceKeys: affectedSourceKeys,
           routeIds: affectedRouteIds,
         });
+        const relationshipInvalidated = await relationships.invalidateSourceKeys(
+          affectedSourceKeys,
+        );
+        if (!relationshipInvalidated?.ok) {
+          throw new Error(
+            `关系来源失效投影失败：${relationshipInvalidated?.code ?? "unknown"}`,
+          );
+        }
+        const activityInvalidated = await stage3Activity.invalidateSourceKeys(
+          affectedSourceKeys,
+        );
+        if (!activityInvalidated?.ok) {
+          throw new Error(
+            `活动来源失效投影失败：${activityInvalidated?.code ?? "unknown"}`,
+          );
+        }
         if (operation?.kind === "delete") {
           await cleanupDeletedSources({
             storage,
@@ -648,17 +817,50 @@ async function main() {
     safeLog(logger, "warn", "旧身份/名单导入存在受限条目，未扩大权限");
   }
   await hub.refreshBlockedRoutes();
+  // 旧 JSON 画像的 ownerKey 是哈希，只对 identityLinks 能明确映射的主体做 known
+  // 接续；其余跳过，绝不从哈希猜 userId。迁移幂等且不改分数、不重开印象。
+  try {
+    const subjects = {};
+    for (const key of Object.keys(initialConfig.identityLinks ?? {})) {
+      const splitAt = key.indexOf(":");
+      if (splitAt <= 0 || splitAt >= key.length - 1) continue;
+      const channel = key.slice(0, splitAt);
+      const userId = key.slice(splitAt + 1);
+      const subject = relationshipSubject({ channel, userId }, initialConfig);
+      if (!subject?.id) continue;
+      subjects[personStateKey({ channel, userId }, initialConfig)] = subject;
+    }
+    const migrated = await conversationState.migrateKnownContacts({
+      relationships,
+      subjects,
+    });
+    safeLog(
+      logger,
+      "info",
+      `known relationships migrated: checked=${migrated.checked} known=${migrated.known} skipped=${migrated.skipped} errors=${migrated.errors}`,
+    );
+  } catch (error) {
+    safeLog(logger, "warn", "known relationship migration failed", error);
+  }
   hub.registerRouteCancel(({ routeIds }) => {
     for (const routeId of routeIds) delivery.cancel(routeId);
   });
 
   // 恢复门之前的最后一步：动作候选与预算遗留必须已经收敛，debug 只存在
   // 内存中。顺序不能放到 setReady 之后，否则启动窗口内可能重放旧执行。
-  const activityRef = { current: null };
+  // ActionService 的 takeover 校验必须看到同一份 hub 活动状态；旧
+  // ChatActivityTracker 只负责空闲终止/回访，不暴露 get()。
   let actions = null;
   const debugSessions = new DebugController({
     onInvalidate: async ({ sessionId, scope, reason }) => {
       const routeIds = new Set();
+      // 先结束统一工作的等待方（业务 promise），再撤动作候选/投递草稿。
+      try {
+        const stage3Result = await stage3.cancelForDebug({ sessionId, scope, reason });
+        for (const routeId of stage3Result?.routeIds ?? []) routeIds.add(routeId);
+      } catch (error) {
+        safeLog(logger, "warn", "stage3 debug cancel failed", error);
+      }
       if (actions) {
         const result = await actions.cancelForDebug({ sessionId, scope, reason });
         if (result.ok) {
@@ -746,15 +948,15 @@ async function main() {
     getConfig,
     debug: debugSessions,
   });
-  const chatExit = new ChatExitManager({ root: stateRoot, logger });
+  const chatExit = new ChatExitManager({ root: stateRoot, logger, stage3 });
   await chatExit.init();
   const activity = new ChatActivityTracker({ root: stateRoot, logger });
   await activity.init();
-  activityRef.current = activity;
   const stickers = new StickerLibrary({
     root: stateRoot,
     getConfig,
     logger,
+    stage3,
     verifySources: async (keys) => {
       try {
         const result = await sources.sourceRecords(keys);
@@ -785,8 +987,23 @@ async function main() {
     }
   }
 
-  const sendGuard = async (event) =>
-    hub.canDeliver(event, { config: getConfig(), gate });
+  const sendGuard = async (event, reply, meta = {}) => {
+    const current = getConfig();
+    const decision = await hub.canDeliver(event, { config: current, gate });
+    if (decision.allowed) return decision;
+    // 发送层与入口/交付层保持同一受控例外：只有已生成的 stage3 本地支持
+    // 文本、且来源仍是“已合法采集但被互动名单拒绝”的危险消息才可放行；
+    // pause/restore/route/platform/身份失败等拒绝原因不放行。
+    if (
+      (meta?.action ?? "send") === "send" &&
+      reply?.stage3Support === "local" &&
+      RESTRICTED_SUPPORT_LIST_REASONS.has(decision.reason) &&
+      restrictedLocalSupportDanger(event, current)
+    ) {
+      return { allowed: true, reason: "restricted_local_support" };
+    }
+    return decision;
+  };
   const actionGuard = async (action, params) => {
     const current = getConfig();
     if (current.policy?.paused || !gate.isOutboundEnabled(current)) {
@@ -826,6 +1043,128 @@ async function main() {
     guardSend: sendGuard,
     guardAction: actionGuard,
   });
+  // 空间/定时工作没有入站事件，只能使用真实 bot 账号构造的合法 qzone route；
+  // selfId 在 OneBot 连接/首事件后才可用，未连接时保留空字段由 facade 明确 skip。
+  const botRoute = {
+    platform: "onebot",
+    namespace: "default",
+    botAccountId: "",
+    conversationType: "qzone_thread",
+    conversationId: "",
+  };
+  const refreshBotRoute = () => {
+    const selfId = onebot.selfId;
+    if (!selfId) return false;
+    botRoute.botAccountId = String(selfId);
+    botRoute.conversationId = String(selfId);
+    return true;
+  };
+  refreshBotRoute();
+  stage3State.instance = new Stage3Hub({
+    actions,
+    budgetedChat,
+    budgetedWebSearch: webSearch,
+    budget,
+    getConfig,
+    debug: debugSessions,
+    readGate,
+    relationships,
+    rhythm,
+    activity: stage3Activity,
+    isRouteBlocked: (routeId) => hub.isRouteBlocked(routeId) === true,
+    isPlatformReady: (route) => {
+      if (route?.platform === "onebot") return onebot.status().ready === true;
+      return true;
+    },
+    isRestoreReady: () => gate.isBusinessReadEnabled() === true,
+    logger,
+  });
+
+  // 身份合并/拆分是关系主体的治理边界：合并后把旧主体的关系来源移到 survivor；
+  // 拆分只用“原始来源可证明归属于被拆 link”的来源键迁移关系，绝不按身份 id
+  // 猜测归属，也不搬移其他 link 的来源。无法证明时保留受限 legacy 关系。
+  const mergeIdentitiesBase = hub.mergeIdentities.bind(hub);
+  hub.mergeIdentities = async (linkIds, options = {}) => {
+    const previousIdentityIds = new Set();
+    for (const linkId of Array.isArray(linkIds) ? linkIds : []) {
+      try {
+        const row = storage.main
+          ?.prepare("SELECT identity_id FROM platform_links WHERE id = ?")
+          .get(String(linkId));
+        if (row?.identity_id) previousIdentityIds.add(row.identity_id);
+      } catch {
+        // 查询失败不阻断治理操作本身。
+      }
+    }
+    const result = await mergeIdentitiesBase(linkIds, options);
+    if (result?.ok) {
+      const toId = result.value?.identityId;
+      const fromIds = [...previousIdentityIds].filter((id) => id !== toId);
+      if (toId && fromIds.length > 0) {
+        const operationId =
+          options.operationId ??
+          `identity-merge:${(Array.isArray(linkIds) ? [...linkIds] : []).sort().join(",")}`;
+        try {
+          const merged = await relationships.mergeUsers({ operationId, fromIds, toId });
+          if (!merged?.ok) {
+            safeLog(
+              logger,
+              "warn",
+              `relationship merge after identity merge failed: ${merged?.code ?? "unknown"}`,
+            );
+          }
+        } catch (error) {
+          safeLog(logger, "warn", "relationship merge after identity merge failed", error);
+        }
+      }
+    }
+    return result;
+  };
+  const splitIdentityBase = hub.splitIdentity.bind(hub);
+  hub.splitIdentity = async (linkId, options = {}) => {
+    let previousIdentityId = null;
+    try {
+      previousIdentityId =
+        storage.main
+          ?.prepare("SELECT identity_id FROM platform_links WHERE id = ?")
+          .get(String(linkId))?.identity_id ?? null;
+    } catch {
+      // 查询失败不阻断治理操作本身。
+    }
+    const result = await splitIdentityBase(linkId, options);
+    if (result?.ok && previousIdentityId && result.value?.identityId) {
+      const newIdentityId = result.value.identityId;
+      if (newIdentityId === previousIdentityId) {
+        // 同一 operationId 重放：身份与关系都已拆分，保持幂等。
+        return result;
+      }
+      try {
+        await applyRelationshipSplit({
+          db: storage.main,
+          relationships,
+          logger: {
+            info: (message) => safeLog(logger, "info", message),
+            warn: (message) => safeLog(logger, "warn", message),
+          },
+          linkId,
+          previousIdentityId,
+          newIdentityId,
+          operationId: options.operationId
+            ? `${options.operationId}:relationships`
+            : `identity-split:${linkId}:${previousIdentityId}->${newIdentityId}`,
+        });
+      } catch (error) {
+        safeLog(
+          logger,
+          "warn",
+          "relationship split after identity split failed",
+          error,
+        );
+      }
+    }
+    return result;
+  };
+
   const friendRequests = new FriendRequestService({
     storage,
     identity,
@@ -851,6 +1190,9 @@ async function main() {
     root: stateRoot,
     getConfig,
     onebot,
+    chat: budgetedChat,
+    stage3,
+    route: botRoute,
     logger,
     canInteractUser: async (uin) => {
       const decision = await hub.checkContact({
@@ -869,6 +1211,8 @@ async function main() {
     getConfig,
     logger,
     onebot,
+    stage3,
+    route: botRoute,
     onSent: () => qzoneComments.noteActivity(),
   });
   qzonePublisher = qzone;
@@ -889,6 +1233,7 @@ async function main() {
     store,
     logger,
     chat: budgetedChat,
+    stage3,
   });
   let autonomy = null;
   let idleExit = null;
@@ -898,6 +1243,7 @@ async function main() {
     state: chatExit.state,
     store,
     conversationState,
+    stage3,
     deliver: (event, reply) =>
       replyFlow.deliverReply(onebot, event, reply, { segmentation: false }),
     isReady: () => onebot.status().ready === true,
@@ -951,6 +1297,7 @@ async function main() {
         }
         return publishQzone(text, options);
       },
+      stage3,
       stickers,
       memory,
       userUnderstanding,
@@ -1013,6 +1360,23 @@ async function main() {
     governance: { hub, gate },
     readGate,
     logger,
+    runPassive: (event, work) =>
+      // 本机网页聊天不经过平台被动入口，Engine 自身也跳过 stage3；不要为
+      // 它虚构 passive 候选或占用真实 route 槽。
+      event?.channel === "local"
+        ? work(event)
+        : stage3State.instance.runWork(
+            {
+              type: "passive",
+              event,
+              route: routeForEvent(event),
+              sourceEventIds: eventSourceIds(event),
+              // 接收层已通过 ingress.accept 完成采集；之后的互动名单拒绝不能
+              // 反推为“未采集”，否则受限危险支持会被错当成 suppressed。
+              collectionAllowed: true,
+            },
+            work,
+          ),
   });
   const binding = new BindingService(identity);
   const bindingRouter = new BindingCommandRouter({
@@ -1080,6 +1444,29 @@ async function main() {
     silentMs: getConfig().inputDelayMs,
     logger,
   });
+
+  // 入站消息同时记入 hub ActivityService（care/takeover/夜间联系的真实来源）。
+  // 按 eventId 幂等；没有合法 sourceKey/route 时明确跳过，不伪造来源。
+  async function noteStage3User(event) {
+    if (!event?.fact?.route || event.fact.route.platform === "local") return;
+    const routeId = routeIdForEvent(event);
+    if (!routeId) return;
+    const ids = eventSourceIds(event);
+    if (!ids.length) return;
+    const keys = await readGate.sourceKeysForEventIds(ids);
+    const sourceKey = Array.isArray(keys) ? keys[0] : null;
+    if (!sourceKey) return;
+    const result = await stage3Activity.noteUser({
+      routeId,
+      eventId: event.ledgerEventId ?? ids[0],
+      sourceKey,
+      text: String(event.text ?? ""),
+      effective: event.interactionEligible !== false,
+    });
+    if (!result?.ok) {
+      safeLog(logger, "warn", `stage3 activity noteUser skipped: ${result?.code ?? "unknown"}`);
+    }
+  }
 
   async function receive(adapter, event) {
     if (event?.fact?.kind === "recall") {
@@ -1163,22 +1550,39 @@ async function main() {
           return { status: "failed" };
         }
       }
+      const gateConfig = getConfig();
+      const restrictedSupport = restrictedLocalSupportDanger(event, gateConfig);
       if (
-        event.interactionEligible === false ||
-        !canInteractEvent(getConfig(), event)
+        (event.interactionEligible === false ||
+          !canInteractEvent(gateConfig, event)) &&
+        !restrictedSupport
       ) {
         await markProcessed(ledgerEventId, "suppressed");
         return { status: "suppressed" };
       }
     }
     const current = getConfig();
-    if (current.policy?.paused || !replyFlow.conversationAllowed(event, current.policy)) {
+    const restrictedSupport = restrictedLocalSupportDanger(event, current);
+    if (current.policy?.paused) {
+      await markProcessed(ledgerEventId, "suppressed");
+      return { status: "suppressed" };
+    }
+    if (
+      !replyFlow.conversationAllowed(event, current.policy) &&
+      !restrictedSupport
+    ) {
       await markProcessed(ledgerEventId, "suppressed");
       return { status: "suppressed" };
     }
     if (event?.fact) {
       const decision = await hub.canDeliver(event, { config: current, gate });
-      if (!decision.allowed) {
+      if (
+        !decision.allowed &&
+        !(
+          restrictedSupport &&
+          RESTRICTED_SUPPORT_LIST_REASONS.has(decision.reason)
+        )
+      ) {
         await markProcessed(ledgerEventId, "suppressed");
         return { status: "suppressed" };
       }
@@ -1191,6 +1595,11 @@ async function main() {
           await activity.noteUser(event);
         } catch (error) {
           safeLog(logger, "warn", "chat activity update failed", error);
+        }
+        try {
+          await noteStage3User(event);
+        } catch (error) {
+          safeLog(logger, "warn", "stage3 activity noteUser failed", error);
         }
       } else if (result.status === "duplicate" || result.status === "cancelled") {
         await markProcessed(ledgerEventId, "suppressed");
@@ -1259,7 +1668,15 @@ async function main() {
     };
   }
 
-  autonomy = new Autonomy({ root: stateRoot, getConfig, qzone, logger });
+  refreshBotRoute();
+  autonomy = new Autonomy({
+    root: stateRoot,
+    getConfig,
+    qzone,
+    logger,
+    stage3,
+    route: botRoute,
+  });
   await autonomy.init();
 
   async function persistConfig(root, patch) {
@@ -1361,6 +1778,7 @@ async function main() {
       qzone.stop(),
     ]);
     await Promise.allSettled([...inflightEvents.values()]);
+    await stage3.close();
     await debugSessions.close();
     if (actions) await actions.close();
     await Promise.allSettled([

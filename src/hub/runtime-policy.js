@@ -220,6 +220,33 @@ export function canInteractEvent(config, event) {
 }
 
 /**
+ * 受限危险本地支持的来源例外：事实已按采集门合法登记，互动被名单/@ 范围
+ * 拒绝，但消息本身仍是真实入站、非 self/bot、群内已 @ 的来源。该函数只
+ * 证明“这是被名单挡住的合法采集消息”，不授予普通互动、历史、工具或学习
+ * 资格；危险分类由调用方另行判定。
+ *
+ * @param {object} config
+ * @param {object} event fact 或携带 .fact 的回调 event
+ * @returns {boolean}
+ */
+export function listRestrictedSupportSource(config, event) {
+  if (!isPlainObject(config)) return false;
+  const fact = resolveFact(event);
+  if (!fact || !validRoute(fact.route)) return false;
+  if (fact.kind !== "message" || fact.direction !== "in") return false;
+  if (isSelfFact(fact)) return false;
+  const senderId = factSenderId(fact);
+  if (senderId === null) return false;
+  if (isBotSender(config, fact, senderId)) return false;
+  if (!isGroupMentionSatisfied(fact)) return false;
+  if (policyOf(config).paused === true) return false;
+  if (!canCollectEvent(config, event)) return false;
+  // 仅“已采集但互动名单未放行”的来源；其它互动原因（paused/self/bot/@）
+  // 已在上面排除，避免把更宽的拒绝误当成本地支持例外。
+  return canInteractEvent(config, event) === false;
+}
+
+/**
  * 读取 stateRoot/data/restore-state.json 并返回启动外发门。
  *
  * marker 不存在表示非恢复；存在且 outboundDisabled=true 时即使 setReady(true)

@@ -232,7 +232,7 @@ test("备份主库、两年库、资源与安全配置并通过完整校验", as
     ].sort(),
   );
   assert.equal(entries.get("data/main.sqlite").role, "main-db");
-  assert.equal(entries.get("data/main.sqlite").schemaVersion, 5);
+  assert.equal(entries.get("data/main.sqlite").schemaVersion, 8);
   assert.equal(entries.get("data/events/2025.sqlite").role, "year-db");
   assert.equal(entries.get("data/events/2025.sqlite").year, 2025);
   assert.equal(entries.get("data/config.json").role, "config");
