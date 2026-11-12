@@ -6,6 +6,17 @@ import {
 } from "./conversation-state.js";
 import { buildStyleFlags } from "./conversation-style.js";
 import {
+  buildContext,
+  chatRequestChars,
+  contextMaxChars,
+  fitChatMessages,
+} from "./chat/context.js";
+import {
+  historyLimitFor,
+  loadBatchEvents,
+  projectBatchText,
+} from "./chat/history.js";
+import {
   conversationKeyFor,
   eventSourceIds,
   routeForEvent,
@@ -18,7 +29,6 @@ const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 6;
 const DEFAULT_MAX_WEB_CALLS_PER_TURN = 4;
 const DEDUPE_LIMIT = 1000;
 const DEDUPE_IMAGE_CHARS = 256 * 1024;
-const DEFAULT_AI_HISTORY_MESSAGES = 30;
 const TRANSIENT_RESULT = Symbol("transient-result");
 const MEMORY_TYPE_LABELS = {
   personal: "个人",
@@ -606,13 +616,18 @@ export class Engine {
       draft_reply: draftText,
       style_flags: styleFlags,
     };
+    const reviewMessages = [
+      { role: "system", content: CONVERSATION_REVIEW_CONTRACT },
+      { role: "user", content: JSON.stringify(payload) },
+    ];
+    // 审校请求与主请求使用同一字符预算，避免旧审校路径绕过 4A 上限。
+    if (chatRequestChars(reviewMessages, []) > contextMaxChars(config)) {
+      return null;
+    }
     try {
       const reviewed = await reviewer({
         config: { ...config.ai, model },
-        messages: [
-          { role: "system", content: CONVERSATION_REVIEW_CONTRACT },
-          { role: "user", content: JSON.stringify(payload) },
-        ],
+        messages: reviewMessages,
         timeoutMs: config.conversationState.judgeTimeoutMs,
         fetchImpl: this.services.fetchImpl,
         signal,
@@ -1494,42 +1509,8 @@ export class Engine {
         this._logWarning("读取会话短期状态失败");
       }
     }
-    const configuredHistoryLimit = config.ai?.historyMessages;
-    const historyLimit =
-      Number.isInteger(configuredHistoryLimit) && configuredHistoryLimit >= 0
-        ? configuredHistoryLimit
-        : DEFAULT_AI_HISTORY_MESSAGES;
-    const usedHistory = historyLimit === 0 ? history : history.slice(-historyLimit);
-    const contextHistory = usedHistory.map((message) => ({
-      role: message.role,
-      content: message.content,
-    }));
+    const historyLimit = historyLimitFor(config);
     let sourceSnapshot = evidenceSnapshot;
-    if (this.readGate && access) {
-      const artifactIds = [
-        ...(typeof this.conversationState?.artifactIdsForInjection === "function"
-          ? this.conversationState.artifactIdsForInjection({ event, config })
-          : []),
-        ...(typeof this.understanding?.artifactIdsFor === "function"
-          ? this.understanding.artifactIdsFor(event, config)
-          : []),
-      ];
-      const readSnapshot = await this.readGate.captureSnapshot({
-        historyRows: usedHistory,
-        memoryRows: memories,
-        artifactIds,
-      });
-      sourceSnapshot = this.readGate.mergeSnapshots(evidenceSnapshot, readSnapshot);
-      if (!(await this.readGate.snapshotIsCurrent(sourceSnapshot))) {
-        return {
-          text: "",
-          faces: [],
-          images: [],
-          suppressed: true,
-          reason: "stale_sources",
-        };
-      }
-    }
     const memoryEnabled = config.memory?.enabled !== false;
     const memoryText = memories.length
       ? memories
@@ -1746,6 +1727,87 @@ export class Engine {
         understandingContext = "";
       }
     }
+    const toolsForChat =
+      support?.allowTools === false
+        ? []
+        : this._toolsFor(event, config, scope);
+    const isGroup = event.scope === "group";
+    const batchEvents = isGroup
+      ? await loadBatchEvents({ store: this.store, access, event })
+      : [];
+    const userTextForContext = projectBatchText({
+      event,
+      batchEvents,
+      group: isGroup,
+    });
+    const contextLimit = contextMaxChars(config);
+    const built = buildContext({
+      systemPrompt,
+      understanding: understandingContext,
+      dynamicContext,
+      history,
+      historyLimit,
+      userText: userTextForContext,
+      timeText: currentTimeLabel(config),
+      tools: toolsForChat,
+      maxChars: contextLimit,
+    });
+    const sourceEventIdList = eventSourceIds(event);
+    const contextRefs = {
+      routeId: access?.routeId ?? null,
+      accessPurpose: access?.purpose ?? null,
+      identityVersion: access?.identityVersion ?? null,
+      permissionVersion: access?.permissionVersion ?? null,
+      sourceEventIds: sourceEventIdList,
+      sourceSnapshot,
+      evidenceSnapshot,
+      contextMaxChars: contextLimit,
+      requestChars: built.stats.requestChars,
+      historyLimit,
+      historyMessages: config.ai?.historyMessages ?? null,
+      historyCount: built.stats.historyCount,
+      toolRounds: 0,
+      tooLong: built.tooLong,
+    };
+    if (built.tooLong) {
+      // 必需输入已超限：不调用模型、不写历史，也不改原来源账本。
+      return {
+        text: "",
+        faces: [],
+        images: [],
+        suppressed: true,
+        reason: "context_too_long",
+        contextRefs,
+      };
+    }
+    const usedHistory = built.historyRows;
+    if (this.readGate && access) {
+      const artifactIds = [
+        ...(typeof this.conversationState?.artifactIdsForInjection === "function"
+          ? this.conversationState.artifactIdsForInjection({ event, config })
+          : []),
+        ...(typeof this.understanding?.artifactIdsFor === "function"
+          ? this.understanding.artifactIdsFor(event, config)
+          : []),
+      ];
+      const readSnapshot = await this.readGate.captureSnapshot({
+        historyRows: usedHistory,
+        memoryRows: memories,
+        artifactIds,
+      });
+      sourceSnapshot = this.readGate.mergeSnapshots(evidenceSnapshot, readSnapshot);
+      contextRefs.sourceSnapshot = sourceSnapshot;
+      if (!(await this.readGate.snapshotIsCurrent(sourceSnapshot))) {
+        return {
+          text: "",
+          faces: [],
+          images: [],
+          suppressed: true,
+          reason: "stale_sources",
+          contextRefs,
+        };
+      }
+    }
     if (this.perception && access) {
       try {
         // 真正进入模型的是截取后的历史；只把这些标为已见，且使用 ledger 事件 ID。
@@ -1753,23 +1815,14 @@ export class Engine {
           event,
           access,
           history: usedHistory,
-          sourceEventIds: eventSourceIds(event),
+          sourceEventIds: sourceEventIdList,
         });
       } catch {
         this._logWarning("记录已读上下文失败");
       }
     }
-    const messages = [
-      { role: "system", content: systemPrompt },
-      ...(understandingContext
-        ? [{ role: "system", content: understandingContext }]
-        : []),
-      ...contextHistory,
-      {
-        role: "user",
-        content: `${dynamicContext}\n\n【用户消息】\n${event.text || "（无文字）"}\n\n【当前时间】\n${currentTimeLabel(config)}`,
-      },
-    ];
+    let messages = built.messages;
+    let historySpan = built.historySpan;
     const faces = [];
     const actionResults = [];
     const inputImages = this._images(event);
@@ -1800,6 +1853,26 @@ export class Engine {
 
     for (let round = 0; round < maxToolCalls + 1; round += 1) {
       if (signal?.aborted) throw cancelledError();
+      const fitted = fitChatMessages({
+        messages,
+        tools: toolsForChat,
+        maxChars: contextLimit,
+        historySpan,
+      });
+      if (!fitted.ok) {
+        return {
+          text: "",
+          faces,
+          images: replyImages,
+          suppressed: true,
+          reason: "context_too_long",
+          contextRefs,
+        };
+      }
+      messages = fitted.messages;
+      historySpan = fitted.historySpan;
+      contextRefs.requestChars = fitted.size;
+      contextRefs.toolRounds = toolCalls;
       let reply;
       try {
         const chatFn =
@@ -1808,10 +1881,7 @@ export class Engine {
           config: config.ai,
           messages,
           imageUrls: round === 0 ? inputImages : [],
-          tools:
-            support?.allowTools === false
-              ? []
-              : this._toolsFor(event, config, scope),
+          tools: toolsForChat,
           timeoutMs: 30000,
           fetchImpl: this.services.fetchImpl,
           signal,
@@ -1847,6 +1917,7 @@ export class Engine {
             images: replyImages,
             stickerOnly: false,
             stage3Support: "local_fallback",
+            contextRefs,
             turn: this._turnFor({
               conversationKey,
               stateKey,
@@ -1863,6 +1934,7 @@ export class Engine {
               sourceSnapshot,
               evidenceSnapshot,
               evidenceKeys,
+              contextRefs,
             }),
           };
         }
@@ -1951,6 +2023,7 @@ export class Engine {
           styleFlags,
           ...(actionSideEffect ? { actionExecuted: true } : {}),
           ...(reviewed.silent ? { suppressed: true, silent: true } : {}),
+          contextRefs,
           turn: this._turnFor({
             conversationKey,
             stateKey,
@@ -1969,6 +2042,7 @@ export class Engine {
             sourceSnapshot,
             evidenceSnapshot,
             evidenceKeys,
+            contextRefs,
           }),
         };
       }
@@ -2240,6 +2314,7 @@ export class Engine {
       ...pacing,
       styleFlags,
       ...(actionSideEffect ? { actionExecuted: true } : {}),
+      contextRefs,
       turn: this._turnFor({
         conversationKey,
         stateKey,
@@ -2258,6 +2333,7 @@ export class Engine {
         sourceSnapshot,
         evidenceSnapshot,
         evidenceKeys,
+        contextRefs,
       }),
     };
   }
@@ -2356,6 +2432,7 @@ export class Engine {
     sourceSnapshot = null,
     evidenceSnapshot = null,
     evidenceKeys = [],
+    contextRefs = null,
   }) {
     return {
       conversationKey,
@@ -2374,6 +2451,7 @@ export class Engine {
       evidenceSnapshot,
       evidenceKeys: Array.isArray(evidenceKeys) ? [...evidenceKeys] : [],
       sourceEventIds: eventSourceIds(event),
+      contextRefs,
       ...(pacing ?? {}),
       ...(actionExecuted ? { actionExecuted: true } : {}),
     };

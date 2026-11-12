@@ -120,6 +120,7 @@ export const defaultConfig = deepFreeze({
     temperature: 0.8,
     reasoningEffort: "high",
     historyMessages: 30,
+    contextMaxChars: 32000,
   },
   generation: {
     maxConcurrent: 2,
@@ -544,6 +545,13 @@ function validateConfig(config) {
     config.ai.historyMessages > 1000
   ) {
     throw new TypeError("ai.historyMessages 必须是 0..1000 的整数");
+  }
+  if (
+    !Number.isInteger(config.ai.contextMaxChars) ||
+    config.ai.contextMaxChars < 8000 ||
+    config.ai.contextMaxChars > 128000
+  ) {
+    throw new TypeError("ai.contextMaxChars 必须是 8000..128000 的整数");
   }
   if (
     !isPlainObject(config.qq) ||
