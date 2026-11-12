@@ -31,19 +31,21 @@ async function harness(t) {
   return { root, storage };
 }
 
-test("006/007/008 由 SqliteStorage.init 注册且可重复初始化", async (t) => {
+test("006/007/008/009 由 SqliteStorage.init 注册且可重复初始化", async (t) => {
   const { root, storage } = await harness(t);
   const versions = storage.main
     .prepare("SELECT version FROM schema_migrations ORDER BY version")
     .all()
     .map((row) => row.version);
-  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
   for (const table of [
     "budget_requests",
     "relationships",
     "rhythm_days",
     "action_candidates",
+    "learning_inputs",
+    "learning_documents",
   ]) {
     const exists = storage.main
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
@@ -58,7 +60,7 @@ test("006/007/008 由 SqliteStorage.init 注册且可重复初始化", async (t)
     .prepare("SELECT version FROM schema_migrations ORDER BY version")
     .all()
     .map((row) => row.version);
-  assert.deepEqual(again, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(again, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
   await reopened.close();
 });
 

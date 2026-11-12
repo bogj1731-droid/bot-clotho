@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
+
 import { chat as defaultChat } from "./ai.js";
 import { memoryDefaults } from "./config.js";
 import { MEMORY_TYPES } from "./store.js";
+import { understandingScopeKey } from "./user-understanding.js";
 
 const REMEMBER_PATTERN =
   /(?:帮我|请|麻烦|给我)?\s*(?:记住|记一下|记下来|别忘了|备注(?:一下)?|存一下)/u;
@@ -227,6 +230,10 @@ export class MemoryManager {
     logger = console,
     fetchImpl,
     stage3 = null,
+    learning = null,
+    sources = null,
+    readGate = null,
+    now = () => Date.now(),
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
     if (!store) throw new TypeError("store 不能为空");
@@ -239,12 +246,26 @@ export class MemoryManager {
     ) {
       throw new TypeError("stage3 必须提供 captureWork/runWork/canLearn");
     }
+    if (
+      learning !== null &&
+      learning !== undefined &&
+      (typeof learning.getEpoch !== "function" ||
+        typeof learning.registerInput !== "function" ||
+        typeof learning.pendingInputs !== "function" ||
+        typeof learning.claimJob !== "function")
+    ) {
+      throw new TypeError("learning 必须提供增量学习仓库接口");
+    }
     this.getConfig = getConfig;
     this.store = store;
     this.chat = chat;
     this.logger = logger;
     this.fetchImpl = fetchImpl;
     this.stage3 = stage3 ?? null;
+    this.learning = learning ?? null;
+    this.sources = sources ?? null;
+    this.readGate = readGate ?? null;
+    this.now = typeof now === "function" ? now : () => Date.now();
     this._queues = new Map();
     this._pending = new Set();
   }
@@ -394,13 +415,37 @@ export class MemoryManager {
     if (!text) return null;
     const explicit = explicitMemoryDirective(text);
     if (explicit.kind === "forget") return null;
-    // cost 档不调用记忆判定模型；只有用户明确要求记住时走本地 explicit 路径。
-    if (!allowModel && explicit.kind !== "remember") return null;
 
-    // 调试/来源失效的 origin 在最贵的判断甚至显式记忆写入前就被跳过。
+    // 调试/来源失效的 origin 在最贵的判断甚至本地登记前就被跳过。
     if (this.stage3 && origin && !(await this._canLearnInStage3(origin))) {
       return null;
     }
+
+    if (this.learning) {
+      const registered = await this._registerMaterial({
+        event,
+        memoryKey,
+        history,
+        config,
+        access,
+        audience,
+        sourceEventIds,
+        evidenceKeys,
+        evidenceSnapshot,
+        explicit,
+      });
+      if (!registered) return null;
+      if (explicit.kind === "remember") {
+        return this._saveExplicitLearning(registered.input, { config, memory, readGate, access, audience });
+      }
+      if (!allowModel) return null;
+      await this._drainLearning({ memoryKey, config, readGate, access });
+      return null;
+    }
+
+    // cost 档不调用记忆判定模型；只有用户明确要求记住时走本地 explicit 路径。
+    if (!allowModel && explicit.kind !== "remember") return null;
+
     const learn = (scope) =>
       this._learnTurn({
         event,
@@ -441,6 +486,545 @@ export class MemoryManager {
       throw error;
     }
   }
+
+  async _registerMaterial({
+    event,
+    memoryKey,
+    history,
+    config,
+    access,
+    audience,
+    sourceEventIds,
+    evidenceKeys,
+    evidenceSnapshot,
+    explicit,
+  }) {
+    if (!this.learning || !event) return null;
+    const text = String(event.text ?? "").trim();
+    if (!text) return null;
+    const sourceEventId = sourceEventIds[0] ?? null;
+    const sourceKey = this._learningSourceKey(event, text, sourceEventId);
+    const profileScope = understandingScopeKey(event, config);
+    const payload = {
+      event: this._serializableEvent(event),
+      memoryKey,
+      profileScope,
+      text,
+      history: Array.isArray(history) ? history.slice(-6) : [],
+      access: access ?? null,
+      audience: audience ?? { kind: "none" },
+      sourceEventIds: [...sourceEventIds],
+      evidenceKeys: [...evidenceKeys],
+      evidenceSnapshot: evidenceSnapshot ?? null,
+      sourceKeys: this._payloadSourceKeys(evidenceKeys, evidenceSnapshot),
+      profileSourceKeys: this._payloadSourceKeys(evidenceKeys, evidenceSnapshot),
+      explicitKind: explicit.kind,
+      epochs: {
+        memory: this.learning.getEpoch(this._memoryEpochScope(memoryKey)),
+        profile: this.learning.getEpoch(profileScope),
+      },
+      registeredAt: this.now(),
+    };
+    const result = await this.learning.registerInput({
+      pipeline: "memory",
+      scopeKey: memoryKey,
+      day: this._dayKey(),
+      sourceKey,
+      sourceVersion: 1,
+      sourceEventId,
+      payload,
+    });
+    if (!result?.id) return null;
+    if (!result.inserted) {
+      // 同一材料重复登记时沿用已存 payload/epoch，避免用新 epoch 洗白旧任务。
+      const stored = this.learning.getInput?.(result.id);
+      if (stored) return { input: stored, inserted: false };
+    }
+    return { input: { id: result.id, payload, scopeKey: memoryKey }, inserted: result.inserted };
+  }
+
+  _learningSourceKey(event, text, sourceEventId) {
+    if (sourceEventId) return `event:${sourceEventId}`;
+    const base = [
+      event?.channel ?? "local",
+      event?.scope ?? "",
+      event?.userId ?? "",
+      event?.timestamp ?? "",
+      text,
+    ].join("\u0000");
+    return `turn:${this._fingerprint(base)}`;
+  }
+
+  _serializableEvent(event) {
+    try {
+      return JSON.parse(JSON.stringify(event));
+    } catch {
+      return {
+        id: event?.id ?? null,
+        channel: event?.channel ?? null,
+        scope: event?.scope ?? null,
+        userId: event?.userId ?? null,
+        groupId: event?.groupId ?? null,
+        conversationId: event?.conversationId ?? null,
+        text: event?.text ?? "",
+        timestamp: event?.timestamp ?? null,
+        fact: event?.fact?.route ? { route: event.fact.route } : {},
+      };
+    }
+  }
+
+  _payloadSourceKeys(evidenceKeys, evidenceSnapshot) {
+    const keys = new Set(
+      (Array.isArray(evidenceKeys) ? evidenceKeys : []).filter(
+        (key) => typeof key === "string" && key,
+      ),
+    );
+    for (const key of evidenceSnapshot?.keys ?? []) {
+      if (typeof key === "string" && key) keys.add(key);
+    }
+    return [...keys];
+  }
+
+  _memoryEpochScope(memoryKey) {
+    return `memory:${memoryKey}`;
+  }
+
+  _dayKey() {
+    return new Date(this.now()).toISOString().slice(0, 10);
+  }
+
+  _fingerprint(value) {
+    return createHash("sha256").update(String(value)).digest("hex").slice(0, 32);
+  }
+
+  async _materialCurrent(payload, readGate = this.readGate) {
+    const access = payload?.access;
+    if (access && readGate?.access) {
+      try {
+        const fresh = await readGate.access({
+          event: payload.event,
+          purpose: "memory",
+        });
+        if (!fresh) return false;
+        if ((access.routeId ?? null) !== (fresh.routeId ?? null)) return false;
+        if ((access.identityVersion ?? null) !== (fresh.identityVersion ?? null)) {
+          return false;
+        }
+        if ((access.permissionVersion ?? null) !== (fresh.permissionVersion ?? null)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (payload?.sourceEventIds?.length && readGate?.isCurrentForEventIds) {
+      try {
+        if (!(await readGate.isCurrentForEventIds(payload.sourceEventIds))) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (payload?.evidenceSnapshot && readGate?.snapshotIsCurrent) {
+      try {
+        if (!(await readGate.snapshotIsCurrent(payload.evidenceSnapshot))) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async _learningCommitCurrent(payload) {
+    try {
+      const epochs = this.learning.getEpochs([
+        this._memoryEpochScope(payload.memoryKey),
+        payload.profileScope,
+      ]);
+      if (
+        !payload.epochs ||
+        epochs[this._memoryEpochScope(payload.memoryKey)] !== payload.epochs.memory ||
+        epochs[payload.profileScope] !== payload.epochs.profile
+      ) {
+        return false;
+      }
+      return this._materialCurrent(payload);
+    } catch {
+      return false;
+    }
+  }
+
+  async _drainLearning({ memoryKey, config, readGate, access }) {
+    if (!this.learning) return null;
+    const inputs = this.learning.pendingInputs({
+      pipeline: "memory",
+      scopeKey: memoryKey,
+      limit: 10,
+    });
+    let saved = null;
+    for (const input of inputs) {
+      const result = await this._processLearningInput(input, config, readGate);
+      if (result) saved = result;
+    }
+    return saved;
+  }
+
+  async _processLearningInput(input, config, readGate) {
+    const payload = input?.payload ?? {};
+    const memoryKey = payload.memoryKey ?? input?.scopeKey;
+    if (!memoryKey) return null;
+    const memory = { ...memoryDefaults, ...(config.memory ?? {}) };
+    if (!memory.enabled || !memory.autoExtract) return null;
+    if (payload.explicitKind === "remember") {
+      // 明确“记住”只做本地保存；崩溃后遗留的待处理输入也不改走模型。
+      return this._saveExplicitLearning(input, {
+        config,
+        memory,
+        readGate,
+        access: payload.access ?? null,
+        audience: payload.audience,
+      });
+    }
+    const epochs = {
+      memory: this.learning.getEpoch(this._memoryEpochScope(memoryKey)),
+      profile: this.learning.getEpoch(payload.profileScope ?? ""),
+    };
+    if (
+      !payload.epochs ||
+      epochs.memory !== payload.epochs.memory ||
+      epochs.profile !== payload.epochs.profile
+    ) {
+      await this._markInput(input.id, "skipped");
+      return null;
+    }
+    if (!(await this._materialCurrent(payload, readGate))) {
+      await this._markInput(input.id, "skipped");
+      return null;
+    }
+    const jobKey = this._learningJobKey({
+      pipeline: "memory",
+      scopeKey: memoryKey,
+      epochs,
+      inputIds: [input.id],
+      payload,
+    });
+    const existing = this.learning.getJob(jobKey);
+    if (existing) {
+      await this._markInput(input.id, existing.status === "committed" ? "processed" : "skipped");
+      return null;
+    }
+    const claimed = await this.learning.claimJob({
+      jobKey,
+      pipeline: "memory",
+      scopeKey: memoryKey,
+      epochs,
+      inputHash: this._fingerprint(JSON.stringify(payload)),
+    });
+    if (!claimed) {
+      await this._markInput(input.id, "skipped");
+      return null;
+    }
+    let outcome;
+    try {
+      outcome = await this._runLearningWork(payload, config, jobKey);
+    } catch (error) {
+      await this.learning.finishJob(jobKey, "unknown");
+      await this._markInput(input.id, "skipped");
+      this._warn("增量记忆判断失败，保留已登记事实不回放", payload.event, error);
+      return null;
+    }
+    if (outcome?.status === "saved" || outcome?.status === "no-memory") {
+      await this.learning.finishJob(jobKey, "committed", {
+        status: outcome.status,
+        memoryId: outcome.saved?.id ?? null,
+      });
+      await this._markInput(input.id, "processed");
+      await this.learning.setWatermark("memory", memoryKey, {
+        lastInputId: input.id,
+        lastSourceKey: input.sourceKey,
+        lastSourceVersion: input.sourceVersion,
+        processedAt: this.now(),
+        status: outcome.status,
+      });
+      return outcome.saved ?? null;
+    }
+    await this.learning.finishJob(jobKey, "skipped");
+    await this._markInput(input.id, "skipped");
+    return null;
+  }
+
+  async _markInput(id, status) {
+    try {
+      await this.learning.markInputs([id], status);
+    } catch {
+      // 状态记录失败不会把已完成的判断重新变成可重放。
+    }
+  }
+
+  _learningJobKey({ pipeline, scopeKey, epochs, inputIds, payload }) {
+    return this._fingerprint(
+      JSON.stringify({
+        pipeline,
+        scopeKey,
+        epochs,
+        inputIds: inputIds ?? [],
+        payload: payload?.sourceEventIds ?? [],
+      }),
+    );
+  }
+
+  async _saveExplicitLearning(input, { config, memory, readGate, access, audience }) {
+    const payload = input?.payload ?? {};
+    const memoryKey = payload.memoryKey ?? input?.scopeKey;
+    if (!payload.explicitKind || !payload.text) {
+      await this._markInput(input.id, "skipped");
+      return null;
+    }
+    const content = explicitMemoryDirective(payload.text).content;
+    if (!content) {
+      await this._markInput(input.id, "skipped");
+      return null;
+    }
+    const epochs = {
+      memory: this.learning.getEpoch(this._memoryEpochScope(memoryKey)),
+      profile: this.learning.getEpoch(payload.profileScope ?? ""),
+    };
+    const jobKey = this._learningJobKey({
+      pipeline: "memory",
+      scopeKey: memoryKey,
+      epochs,
+      inputIds: [input.id],
+      payload,
+    });
+    const existing = this.learning.getJob(jobKey);
+    if (existing) {
+      await this._markInput(input.id, existing.status === "committed" ? "processed" : "skipped");
+      return null;
+    }
+    const claimed = await this.learning.claimJob({
+      jobKey,
+      pipeline: "memory",
+      scopeKey: memoryKey,
+      epochs,
+      inputHash: this._fingerprint(JSON.stringify(payload)),
+    });
+    if (!claimed) {
+      await this._markInput(input.id, "skipped");
+      return null;
+    }
+    if (!(await this._learningCommitCurrent(payload))) {
+      await this.learning.finishJob(jobKey, "skipped");
+      await this._markInput(input.id, "skipped");
+      return null;
+    }
+    const decision = {
+      shouldRemember: true,
+      type: "fact",
+      content,
+      importance: 9,
+      reason: "用户明确要求记住",
+    };
+    let saved = null;
+    try {
+      saved = await this._commitMemoryDecision({
+        decision,
+        memoryKey,
+        memory,
+        access: access ?? payload.access,
+        readGate,
+        audience: audience ?? payload.audience,
+        sourceEventIds: payload.sourceEventIds,
+        evidenceKeys: payload.evidenceKeys,
+        evidenceSnapshot: payload.evidenceSnapshot,
+        attachEvidence: this.sources?.attachEvidence
+          ? (args) => this.sources.attachEvidence(args)
+          : null,
+        commitCheck: () => this._learningCommitCurrent(payload),
+        event: payload.event,
+        explicitKind: "remember",
+      });
+    } catch (error) {
+      await this.learning.finishJob(jobKey, "unknown");
+      await this._markInput(input.id, "skipped");
+      this._warn("显式记忆写入失败", payload.event, error);
+      return null;
+    }
+    if (saved) {
+      await this.learning.finishJob(jobKey, "committed", { status: "explicit", memoryId: saved.id });
+      await this._markInput(input.id, "processed");
+      await this.learning.setWatermark("memory", memoryKey, {
+        lastInputId: input.id,
+        lastSourceKey: input.sourceKey,
+        lastSourceVersion: input.sourceVersion,
+        processedAt: this.now(),
+        status: "explicit",
+      });
+    } else {
+      await this.learning.finishJob(jobKey, "skipped");
+      await this._markInput(input.id, "skipped");
+    }
+    return saved;
+  }
+
+  async _runLearningWork(payload, config, jobKey) {
+    const memory = { ...memoryDefaults, ...(config.memory ?? {}) };
+    let origin = null;
+    if (this.stage3) {
+      try {
+        origin = this.stage3.captureWork({
+          type: "memory",
+          event: payload.event,
+          ...(payload.access ? { access: payload.access } : {}),
+          ...(payload.sourceEventIds?.length
+            ? { sourceEventIds: payload.sourceEventIds }
+            : {}),
+          ...(payload.evidenceSnapshot
+            ? { sourceSnapshot: payload.evidenceSnapshot }
+            : {}),
+        });
+      } catch (error) {
+        this._warn("增量记忆来源捕获失败", payload.event, error);
+        return { status: "skipped" };
+      }
+      if (!(await this._canLearnInStage3(origin))) {
+        return { status: "skipped" };
+      }
+    }
+    const work = async (scope) => {
+      if (!(await this._learningCommitCurrent(payload))) {
+        return { status: "skipped" };
+      }
+      const decision = await this._judgeLearning(payload, config, memory, scope);
+      if (!decision?.shouldRemember || !decision.content) {
+        return { status: "no-memory" };
+      }
+      if (!(await this._learningCommitCurrent(payload))) {
+        return { status: "skipped" };
+      }
+      const saved = await this._commitMemoryDecision({
+        decision,
+        memoryKey: payload.memoryKey,
+        memory,
+        access: payload.access,
+        readGate: this.readGate,
+        audience: payload.audience,
+        sourceEventIds: payload.sourceEventIds,
+        evidenceKeys: payload.evidenceKeys,
+        evidenceSnapshot: payload.evidenceSnapshot,
+        attachEvidence: this.sources?.attachEvidence
+          ? (args) => this.sources.attachEvidence(args)
+          : null,
+        commitCheck: () => this._learningCommitCurrent(payload),
+        origin,
+        scope,
+        event: payload.event,
+        explicitKind: payload.explicitKind,
+      });
+      return saved ? { status: "saved", saved } : { status: "skipped" };
+    };
+    if (!this.stage3 || !origin) return work(null);
+    try {
+      return await this.stage3.runWork(
+        {
+          type: "memory",
+          origin,
+          event: payload.event,
+          ...(payload.access ? { access: payload.access } : {}),
+          ...(payload.sourceEventIds?.length
+            ? { sourceEventIds: payload.sourceEventIds }
+            : {}),
+          ...(payload.evidenceSnapshot
+            ? { sourceSnapshot: payload.evidenceSnapshot }
+            : {}),
+          dedupeKey: jobKey,
+        },
+        work,
+      );
+    } catch (error) {
+      if (isStage3Skip(error)) return { status: "skipped" };
+      throw error;
+    }
+  }
+
+  async _judgeLearning(payload, config, memory, scope) {
+    const plain = String(payload.text ?? "").replace(/[\s\p{P}\p{S}]/gu, "");
+    if (plain.length < 2) return null;
+    const existing = await this.store.memories(payload.memoryKey, {
+      limit: 20,
+      access: payload.access,
+      gate: this.readGate,
+      extraKeys: payload.access?.legacyMemoryKeys ?? [],
+    });
+    const messages = buildJudgeMessages({
+      text: payload.text,
+      history: payload.history,
+      existing,
+      scope: payload.event?.scope,
+      groupId: payload.event?.groupId,
+      userId: payload.event?.userId,
+    });
+    const request = {
+      config: {
+        ...config.ai,
+        model: memory.judgeModel?.trim() || config.ai.model,
+        temperature: 0.1,
+      },
+      messages,
+      timeoutMs: memory.judgeTimeoutMs,
+      maxTokens: 300,
+      thinking: "disabled",
+      fetchImpl: this.fetchImpl,
+    };
+    const reply = scope ? await scope.chat(request) : await this.chat(request);
+    return parseMemoryDecision(reply.content);
+  }
+
+  /**
+   * 明确纠正/忘记入口调用：持久提升记忆与画像 epoch，并作废尚未处理的旧材料。
+   * 已完成处理的事实仍由原删除/墓碑语义负责，不会被重新学回来。
+   */
+  async noteCorrection({ memoryKey = null, profileScope = null, reason = "correction" } = {}) {
+    if (!this.learning) return { ok: false, bumped: [] };
+    const bumped = [];
+    try {
+      if (memoryKey) {
+        const scope = this._memoryEpochScope(memoryKey);
+        await this.learning.bumpEpoch(scope, reason);
+        await this.learning.markInputsSupersededByScope({
+          pipeline: "memory",
+          scopeKey: memoryKey,
+        });
+        bumped.push(scope);
+      }
+      if (profileScope) {
+        await this.learning.bumpEpoch(profileScope, reason);
+        await this.learning.markInputsSupersededByScope({
+          pipeline: "profile",
+          scopeKey: profileScope.replace(/^profile:/u, ""),
+        });
+        bumped.push(profileScope);
+      }
+      return { ok: true, bumped };
+    } catch {
+      return { ok: false, bumped };
+    }
+  }
+
+  async invalidateDerived({ sourceKeys = [] } = {}) {
+    if (!this.learning || !sourceKeys.length) return 0;
+    try {
+      return await this.learning.markInputsSupersededBySources({
+        pipeline: "memory",
+        sourceKeys,
+      });
+    } catch {
+      return 0;
+    }
+  }
+
 
   async _learnTurn({
     event,
@@ -516,8 +1100,44 @@ export class MemoryManager {
       decision = parseMemoryDecision(reply.content);
     }
 
+    return this._commitMemoryDecision({
+      decision,
+      memoryKey,
+      memory,
+      access,
+      readGate,
+      audience,
+      sourceEventIds,
+      evidenceKeys,
+      evidenceSnapshot,
+      attachEvidence,
+      commitCheck,
+      origin,
+      scope,
+      event,
+      explicitKind: explicit.kind,
+    });
+  }
+
+  async _commitMemoryDecision({
+    decision,
+    memoryKey,
+    memory,
+    access = null,
+    readGate = null,
+    audience = { kind: "none" },
+    sourceEventIds = [],
+    evidenceKeys = [],
+    evidenceSnapshot = null,
+    attachEvidence = null,
+    commitCheck = null,
+    origin = null,
+    scope = null,
+    event = null,
+    explicitKind = null,
+  }) {
     if (!decision?.shouldRemember || !decision.content) return null;
-    if (explicit.kind !== "remember" && decision.importance < memory.minImportance) {
+    if (explicitKind !== "remember" && decision.importance < memory.minImportance) {
       return null;
     }
     if (commitCheck) {

@@ -6,6 +6,11 @@ import { chat as defaultChat } from "./ai.js";
 import {
   userUnderstandingDefaults as USER_UNDERSTANDING_DEFAULTS,
 } from "./config.js";
+import {
+  fingerprintSnapshot,
+  readLegacySnapshot,
+  relativeSourceFile,
+} from "./storage/legacy-import.js";
 
 export { USER_UNDERSTANDING_DEFAULTS };
 
@@ -286,6 +291,11 @@ function identityKey(event, config) {
   return hashedIdentity(["user", event.channel, event.userId]);
 }
 
+// 记忆与画像共享同一身份纠正 scope；记忆抽取据此在用户纠正后作废旧任务。
+export function understandingScopeKey(event, config = {}) {
+  return `profile:${identityKey(event, config)}`;
+}
+
 function validUserId(value) {
   return (
     typeof value === "string" &&
@@ -487,6 +497,8 @@ export class UserUnderstanding {
     setIntervalImpl = (callback, delay) => setInterval(callback, delay),
     clearIntervalImpl = (timer) => clearInterval(timer),
     stage3 = null,
+    learning = null,
+    canImport = false,
   } = {}) {
     if (typeof root !== "string" || !root.trim()) {
       throw new TypeError("root 不能为空");
@@ -506,6 +518,15 @@ export class UserUnderstanding {
     ) {
       throw new TypeError("stage3 必须提供 captureWork/runWork/canLearn");
     }
+    if (
+      learning !== null &&
+      learning !== undefined &&
+      (typeof learning.getDocument !== "function" ||
+        typeof learning.putDocument !== "function" ||
+        typeof learning.registerInput !== "function")
+    ) {
+      throw new TypeError("learning 必须提供增量学习仓库接口");
+    }
     this.root = path.resolve(root);
     this.file = path.join(this.root, "data", "user-understanding.json");
     this.getConfig = getConfig;
@@ -516,6 +537,8 @@ export class UserUnderstanding {
     this.now = now;
     this.setIntervalImpl = setIntervalImpl;
     this.clearIntervalImpl = clearIntervalImpl;
+    this.learning = learning ?? null;
+    this.canImport = canImport === true;
     this._state = emptyState();
     this._initPromise = null;
     this._mutationQueue = Promise.resolve();
@@ -610,6 +633,10 @@ export class UserUnderstanding {
   }
 
   async _load() {
+    if (this.learning) {
+      await this._loadLearning();
+      return;
+    }
     try {
       const parsed = JSON.parse(await readFile(this.file, "utf8"));
       if (
@@ -635,6 +662,43 @@ export class UserUnderstanding {
     }
   }
 
+  async _loadLearning() {
+    const stored = this.learning.getDocument("user-understanding", "root");
+    const payload = stored?.payload;
+    if (
+      isPlainObject(payload) &&
+      payload.version === STATE_VERSION &&
+      isPlainObject(payload.users)
+    ) {
+      this._state = payload;
+      return;
+    }
+    this._state = emptyState();
+    // 恢复治理未完成时只加载不导入，避免启动即把待治理内容复活。
+    if (!this.canImport) return;
+    try {
+      const snapshot = (await readLegacySnapshot(this.file))?.parsed;
+      if (
+        !isPlainObject(snapshot) ||
+        snapshot.version !== STATE_VERSION ||
+        !isPlainObject(snapshot.users)
+      ) {
+        throw new TypeError("state schema");
+      }
+      await this.learning.importDocument({
+        kind: "user-understanding",
+        docKey: "root",
+        payload: snapshot,
+        sourceFile: relativeSourceFile(this.root, this.file),
+        fingerprint: fingerprintSnapshot(snapshot),
+      });
+      this._state = snapshot;
+    } catch (error) {
+      if (error?.code !== "ENOENT") this._log("LEGACY_IMPORT_FAILED");
+      this._state = emptyState();
+    }
+  }
+
   _log(code) {
     try {
       this.logger?.warn?.(`User understanding error [${code}]`);
@@ -647,6 +711,11 @@ export class UserUnderstanding {
     const run = async () => {
       const next = structuredClone(this._state);
       const result = await operation(next);
+      if (this.learning) {
+        await this.learning.putDocument("user-understanding", "root", next);
+        this._state = next;
+        return result;
+      }
       await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
       const temporary = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
       try {
@@ -671,7 +740,21 @@ export class UserUnderstanding {
     return current;
   }
 
+  _globalEpochScope() {
+    return "profile:__global__";
+  }
+
+  _userEpochScope(userKey) {
+    return `profile:${userKey}`;
+  }
+
   _epochs(userKey) {
+    if (this.learning) {
+      return {
+        global: this.learning.getEpoch(this._globalEpochScope()),
+        user: this.learning.getEpoch(this._userEpochScope(userKey)),
+      };
+    }
     return {
       global: this._epoch,
       user: this._userEpochs.get(userKey) ?? 0,
@@ -679,6 +762,12 @@ export class UserUnderstanding {
   }
 
   _epochStillValid(userKey, captured) {
+    if (this.learning) {
+      return (
+        captured.global === this.learning.getEpoch(this._globalEpochScope()) &&
+        captured.user === this.learning.getEpoch(this._userEpochScope(userKey))
+      );
+    }
     return (
       captured.global === this._epoch &&
       captured.user === (this._userEpochs.get(userKey) ?? 0)
@@ -886,7 +975,7 @@ export class UserUnderstanding {
     if (!accepted.length) return false;
 
     try {
-      await this._mutate((state) => {
+      await this._mutate(async (state) => {
         let user = state.users[userKey];
         if (!isPlainObject(user)) {
           user = {
@@ -912,9 +1001,36 @@ export class UserUnderstanding {
           target.stats.seenChars += message.content.length;
           if (message.role === "user") target.stats.userMessages += 1;
           else target.stats.assistantMessages += 1;
-          target.rawMessages.push(structuredClone(message));
         }
-        this._boundRaw(target);
+        if (this.learning) {
+          // 新管线只登记一条增量输入；原始消息不再写入 JSON 主状态。
+          await this.learning.registerInput({
+            pipeline: "profile",
+            scopeKey: userKey,
+            day,
+            sourceKey: this._profileSourceKey(event, atMs, accepted),
+            sourceVersion: 1,
+            sourceEventId:
+              typeof event.ledgerEventId === "string"
+                ? event.ledgerEventId
+                : null,
+            payload: {
+              messages: accepted,
+              refs,
+              sourceKeys: refs.map((source) => source.key),
+              day,
+              at: atMs,
+              event: this._serializableEvent(event),
+              access,
+              epochs: this._epochs(userKey),
+            },
+          });
+        } else {
+          for (const message of accepted) {
+            target.rawMessages.push(structuredClone(message));
+          }
+          this._boundRaw(target);
+        }
         this._prune(state, dayAt(this.now(), conf.timezone), config);
       });
       this._rememberWorkOrigin(userKey, day, origin);
@@ -922,6 +1038,39 @@ export class UserUnderstanding {
     } catch {
       this._log("RECORD_WRITE_FAILED");
       return false;
+    }
+  }
+
+  _profileSourceKey(event, atMs, accepted) {
+    const explicit = event?.ledgerEventId ?? event?.sourceEventId ?? event?.id;
+    if (typeof explicit === "string" && explicit) return `event:${explicit}`;
+    const digest = createHash("sha256")
+      .update(
+        JSON.stringify({
+          channel: event?.channel ?? "",
+          scope: event?.scope ?? "",
+          userId: String(event?.userId ?? ""),
+          at: atMs,
+          messages: accepted,
+        }),
+      )
+      .digest("hex");
+    return `turn:${digest}`;
+  }
+
+  _serializableEvent(event) {
+    try {
+      return JSON.parse(JSON.stringify(event));
+    } catch {
+      return {
+        id: typeof event?.id === "string" ? event.id : null,
+        channel: event?.channel ?? null,
+        scope: event?.scope ?? null,
+        userId:
+          typeof event?.userId === "string" ? event.userId : null,
+        timestamp: Number.isFinite(event?.timestamp) ? event.timestamp : null,
+        ...(event?.fact?.route ? { fact: { route: event.fact.route } } : {}),
+      };
     }
   }
 
@@ -1150,6 +1299,9 @@ export class UserUnderstanding {
   }
 
   async _processDailyUnscoped(userKey, day, config, scope = null, origin = null) {
+    if (this.learning) {
+      return this._processDailyLearning(userKey, day, config, scope, origin);
+    }
     const conf = settings(config);
     const captured = this._epochs(userKey);
     const user = this._state.users[userKey];
@@ -1254,6 +1406,213 @@ export class UserUnderstanding {
     }
   }
 
+  async _processDailyLearning(userKey, day, config, scope = null, origin = null) {
+    const conf = settings(config);
+    const captured = this._epochs(userKey);
+    const user = this._state.users[userKey];
+    const entry = user?.days?.[day];
+    if (!isPlainObject(entry)) return false;
+    const inputs = this.learning.pendingInputs({
+      pipeline: "profile",
+      scopeKey: userKey,
+      day,
+      limit: 500,
+    });
+    if (!inputs.length) return false;
+    const usable = [];
+    const mergedRefs = new Map();
+    let anyUserMessage = false;
+    for (const input of inputs) {
+      const payload = input.payload ?? {};
+      if (!this._dailyInputCurrent(payload, captured)) {
+        await this.learning.markInputs([input.id], "skipped");
+        continue;
+      }
+      if (this.sources) {
+        const refs = Array.isArray(payload.refs) ? payload.refs : [];
+        if (!refs.length || !(await this._sourcesCurrent([refs]))) {
+          await this.learning.markInputs([input.id], "skipped");
+          continue;
+        }
+        for (const source of refs) {
+          if (!source?.key) continue;
+          const previous = mergedRefs.get(source.key);
+          mergedRefs.set(
+            source.key,
+            previous === undefined
+              ? source.version
+              : Math.min(previous, source.version),
+          );
+        }
+      }
+      for (const message of payload.messages ?? []) {
+        if (!isPlainObject(message) || typeof message.content !== "string") {
+          continue;
+        }
+        if (
+          this.sources &&
+          (!Array.isArray(message.sources) ||
+            !(await this._sourcesCurrent([message.sources])))
+        ) {
+          continue;
+        }
+        usable.push({
+          role: message.role,
+          content: message.content,
+          ...(Array.isArray(message.sources)
+            ? { sources: structuredClone(message.sources) }
+            : {}),
+        });
+        if (message.role === "user") anyUserMessage = true;
+      }
+    }
+    const inputIds = inputs.map((input) => input.id);
+    if (!anyUserMessage) {
+      await this.learning.markInputs(inputIds, "skipped");
+      await this._mutate((state) => {
+        if (!this._epochStillValid(userKey, captured)) return;
+        const target = state.users[userKey]?.days?.[day];
+        if (target && !target.daily) {
+          target.dailySkipped = true;
+          target.rawMessages = [];
+        }
+      });
+      this._forgetWorkOrigin(userKey, day);
+      return false;
+    }
+    const refs = [...mergedRefs.entries()].map(([key, version]) => ({
+      key,
+      version,
+    }));
+    if (!this._aiConfig(conf, config)) return false;
+    const jobKey = createHash("sha256")
+      .update(
+        JSON.stringify({
+          pipeline: "profile",
+          scopeKey: userKey,
+          day,
+          epochs: captured,
+          inputIds,
+        }),
+      )
+      .digest("hex");
+    const existing = this.learning.getJob(jobKey);
+    if (existing) {
+      // 崩溃/结果未知的旧作业不无条件重放同一批材料。
+      if (existing.status === "committed") {
+        await this.learning.markInputs(inputIds, "processed");
+      } else {
+        await this.learning.markInputs(inputIds, "skipped");
+        if (existing.status === "started") {
+          await this.learning.finishJob(jobKey, "unknown");
+        }
+      }
+      return false;
+    }
+    if (
+      !(await this.learning.claimJob({
+        jobKey,
+        pipeline: "profile",
+        scopeKey: userKey,
+        epochs: captured,
+        inputHash: inputIds.join(","),
+      }))
+    ) {
+      return false;
+    }
+    await this.learning.markInputs(inputIds, "processing");
+    let reply;
+    try {
+      reply = await this._callAI({
+        system: USER_UNDERSTANDING_SYSTEM_PROMPT,
+        user: this._dailyPayload(structuredClone({ ...entry, rawMessages: usable })),
+        conf,
+        config,
+        scope,
+      });
+    } catch {
+      await this.learning.markInputs(inputIds, "skipped").catch(() => {});
+      await this.learning.finishJob(jobKey, "unknown").catch(() => {});
+      if (this._epochStillValid(userKey, captured)) {
+        this._log("DAILY_AI_FAILED");
+      }
+      return false;
+    }
+    if (!this._epochStillValid(userKey, captured)) {
+      await this.learning.markInputs(inputIds, "skipped").catch(() => {});
+      await this.learning.finishJob(jobKey, "unknown").catch(() => {});
+      return false;
+    }
+    const profile = normalizeProfile(reply?.content, 1);
+    if (!profile) {
+      await this.learning.markInputs(inputIds, "skipped").catch(() => {});
+      await this.learning.finishJob(jobKey, "skipped").catch(() => {});
+      this._log("DAILY_OUTPUT_INVALID");
+      return false;
+    }
+    if (!(await this._stage3Commit(scope, origin))) {
+      await this.learning.markInputs(inputIds, "skipped").catch(() => {});
+      await this.learning.finishJob(jobKey, "skipped").catch(() => {});
+      return false;
+    }
+    if (this.sources) {
+      if (!refs.length || !(await this._sourcesCurrent([refs]))) {
+        await this.learning.markInputs(inputIds, "skipped").catch(() => {});
+        await this.learning.finishJob(jobKey, "skipped").catch(() => {});
+        return false;
+      }
+      const registered = await this.sources.updateDerived({
+        artifactId: `user-understanding:daily:${userKey}:${day}`,
+        kind: "user_understanding_daily",
+        sourceKeys: refs.map((source) => source.key),
+      });
+      if (!registered?.ok || registered.value?.status !== "active") {
+        await this.learning.markInputs(inputIds, "skipped").catch(() => {});
+        await this.learning.finishJob(jobKey, "skipped").catch(() => {});
+        return false;
+      }
+      profile.sources = structuredClone(refs);
+    }
+    let written = false;
+    try {
+      written = await this._mutate((state) => {
+        if (!this._epochStillValid(userKey, captured)) return false;
+        const target = state.users[userKey]?.days?.[day];
+        if (!target || target.daily) return false;
+        target.daily = profile;
+        target.rawMessages = [];
+        target.failure = null;
+        return true;
+      });
+    } catch {
+      written = false;
+    }
+    if (!written) {
+      await this.learning.markInputs(inputIds, "skipped").catch(() => {});
+      await this.learning.finishJob(jobKey, "skipped").catch(() => {});
+      this._log("DAILY_SUCCESS_WRITE_FAILED");
+      return false;
+    }
+    await this.learning.markInputs(inputIds, "processed");
+    await this.learning.finishJob(jobKey, "committed");
+    await this.learning.setWatermark("profile:daily", userKey, {
+      day,
+      lastInputId: inputIds[inputIds.length - 1] ?? null,
+      processedAt: this.now(),
+    });
+    this._forgetWorkOrigin(userKey, day);
+    return true;
+  }
+
+  _dailyInputCurrent(payload, captured) {
+    const epochs = payload?.epochs;
+    return Boolean(
+      isPlainObject(epochs) &&
+        epochs.global === captured.global &&
+        epochs.user === captured.user,
+    );
+  }
+
   _windowsForUser(user, today, retentionDays) {
     if (!validDay(user?.createdDay)) return [];
     const cutoff = addDays(today, -retentionDays);
@@ -1284,7 +1643,13 @@ export class UserUnderstanding {
     });
   }
 
-  _pendingDailyInWindow(user, window) {
+  _pendingDailyInWindow(user, window, pendingDays = null) {
+    if (this.learning && pendingDays) {
+      for (const day of pendingDays) {
+        if (day >= window.startDay && day <= window.endDay) return true;
+      }
+      return false;
+    }
     for (const [day, entry] of Object.entries(user.days ?? {})) {
       if (day < window.startDay || day > window.endDay) continue;
       if (!isPlainObject(entry) || entry.daily || entry.dailySkipped) {
@@ -1473,8 +1838,13 @@ export class UserUnderstanding {
       ),
     );
     if (!keys.size && !artifacts.size) return false;
+    const affectedUsers = new Set();
+    for (const artifact of artifacts) {
+      const match = /^user-understanding:(?:daily|weekly):([^:]+):/u.exec(artifact);
+      if (match) affectedUsers.add(match[1]);
+    }
     try {
-      return await this._mutate((state) => {
+      const changed = await this._mutate((state) => {
         let changed = false;
         for (const [userKey, user] of Object.entries(state.users ?? {})) {
           if (!isPlainObject(user)) continue;
@@ -1488,6 +1858,7 @@ export class UserUnderstanding {
             if (dailyHit && entry.daily) {
               entry.daily = null;
               changed = true;
+              affectedUsers.add(userKey);
             }
             const raw = Array.isArray(entry.rawMessages) ? entry.rawMessages : [];
             const kept = artifactHit
@@ -1499,6 +1870,7 @@ export class UserUnderstanding {
             if (kept.length !== raw.length) {
               entry.rawMessages = kept;
               changed = true;
+              affectedUsers.add(userKey);
             }
             if (!entry.daily && entry.rawMessages.length === 0) {
               entry.dailySkipped = true;
@@ -1513,11 +1885,41 @@ export class UserUnderstanding {
             if (hit) {
               slot.profile = null;
               changed = true;
+              affectedUsers.add(userKey);
             }
           }
         }
         return changed;
       });
+      if (this.learning && keys.size) {
+        let pendingScopes = [];
+        try {
+          pendingScopes = await this.learning.affectedScopesBySources({
+            pipeline: "profile",
+            sourceKeys: [...keys],
+          });
+        } catch {
+          this._log("INVALIDATE_SCOPES_FAILED");
+        }
+        for (const userKey of pendingScopes) affectedUsers.add(userKey);
+        await this.learning.markInputsSupersededBySources({
+          pipeline: "profile",
+          sourceKeys: [...keys],
+        });
+      }
+      if (changed && this.learning) {
+        for (const userKey of affectedUsers) {
+          await this.learning.bumpEpoch(
+            this._userEpochScope(userKey),
+            "source_invalidated",
+          );
+          await this.learning.markInputsSupersededByScope({
+            pipeline: "profile",
+            scopeKey: userKey,
+          });
+        }
+      }
+      return changed;
     } catch {
       this._log("INVALIDATE_FAILED");
       return false;
@@ -1540,18 +1942,31 @@ export class UserUnderstanding {
     const today = dayAt(now, conf.timezone);
     const cutoff = addDays(today, -conf.retentionDays);
     let calls = 0;
+    const pendingDaysByScope = new Map();
+    if (this.learning) {
+      for (const row of this.learning.pendingDays({ pipeline: "profile" })) {
+        if (!pendingDaysByScope.has(row.scopeKey)) {
+          pendingDaysByScope.set(row.scopeKey, new Set());
+        }
+        pendingDaysByScope.get(row.scopeKey).add(row.day);
+      }
+    }
 
     const dailyQueue = [];
     for (const [userKey, user] of Object.entries(this._state.users)) {
       for (const [day, entry] of Object.entries(user.days ?? {})) {
+        const hasNewMaterial = this.learning
+          ? pendingDaysByScope.get(userKey)?.has(day) &&
+            failureReady(entry?.failure, now)
+          : entry.rawMessages?.some((message) => message.role === "user") &&
+            failureReady(entry.failure, now);
         if (
           day >= cutoff &&
           day < today &&
           isPlainObject(entry) &&
           !entry.daily &&
           !entry.dailySkipped &&
-          entry.rawMessages?.some((message) => message.role === "user") &&
-          failureReady(entry.failure, now)
+          hasNewMaterial
         ) {
           dailyQueue.push({ userKey, day });
         }
@@ -1584,7 +1999,11 @@ export class UserUnderstanding {
         if (
           slot?.profile ||
           !failureReady(slot?.failure, now) ||
-          this._pendingDailyInWindow(user, window)
+          this._pendingDailyInWindow(
+            user,
+            window,
+            pendingDaysByScope.get(userKey),
+          )
         ) {
           continue;
         }
@@ -1691,7 +2110,16 @@ export class UserUnderstanding {
       return false;
     }
     const key = identityKey(event, this.getConfig());
-    this._userEpochs.set(key, (this._userEpochs.get(key) ?? 0) + 1);
+    if (this.learning) {
+      // 持久 epoch 使所有在途日/周作业在提交前失效；旧输入不重学。
+      await this.learning.bumpEpoch(this._userEpochScope(key), "profile_reset");
+      await this.learning.markInputsSupersededByScope({
+        pipeline: "profile",
+        scopeKey: key,
+      });
+    } else {
+      this._userEpochs.set(key, (this._userEpochs.get(key) ?? 0) + 1);
+    }
     for (const workKey of [...this._workOrigins.keys()]) {
       if (workKey.startsWith(`${key}\u0000`)) this._workOrigins.delete(workKey);
     }
@@ -1712,8 +2140,13 @@ export class UserUnderstanding {
 
   async resetAll() {
     await this.init();
-    this._epoch += 1;
-    this._userEpochs.clear();
+    if (this.learning) {
+      await this.learning.bumpEpoch(this._globalEpochScope(), "profile_reset_all");
+      await this.learning.markInputsSupersededByPipeline({ pipeline: "profile" });
+    } else {
+      this._epoch += 1;
+      this._userEpochs.clear();
+    }
     this._workOrigins.clear();
     try {
       await this._mutate((state) => {

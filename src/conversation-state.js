@@ -5,6 +5,11 @@ import path from "node:path";
 import { normalizeStyleFlags } from "./conversation-style.js";
 import { routeForEvent } from "./core/conversation.js";
 import { routeKey } from "./core/keys.js";
+import {
+  fingerprintSnapshot,
+  readLegacySnapshot,
+  relativeSourceFile,
+} from "./storage/legacy-import.js";
 
 export const SHORT_EMOTION_LABELS = Object.freeze([
   "neutral",
@@ -776,7 +781,14 @@ export function normalizeConversationReview(raw, currentUser = "") {
 }
 
 export class ConversationState {
-  constructor({ root, logger = console, sources = null, stage3 = null }) {
+  constructor({
+    root,
+    logger = console,
+    sources = null,
+    stage3 = null,
+    learning = null,
+    canImport = false,
+  }) {
     if (typeof root !== "string" || !root.trim()) {
       throw new TypeError("root 必须是非空路径");
     }
@@ -788,11 +800,22 @@ export class ConversationState {
     ) {
       throw new TypeError("stage3 必须提供 captureWork/canLearn");
     }
+    if (
+      learning !== null &&
+      learning !== undefined &&
+      (typeof learning.getDocument !== "function" ||
+        typeof learning.putDocument !== "function" ||
+        typeof learning.importDocument !== "function")
+    ) {
+      throw new TypeError("learning 必须提供增量学习文档仓库接口");
+    }
     this.root = path.resolve(root);
     this.file = path.join(this.root, FILE);
     this.logger = logger;
     this.sources = sources;
     this.stage3 = stage3 ?? null;
+    this.learning = learning ?? null;
+    this.canImport = canImport === true;
     this.data = emptyData();
     this._queue = Promise.resolve();
     this._initialized = null;
@@ -988,6 +1011,10 @@ export class ConversationState {
   }
 
   async _initUnlocked() {
+    if (this.learning) {
+      await this._initLearningUnlocked();
+      return;
+    }
     await mkdir(path.dirname(this.file), { recursive: true });
     try {
       const parsed = JSON.parse(await readFile(this.file, "utf8"));
@@ -1014,7 +1041,46 @@ export class ConversationState {
     }
   }
 
+  async _initLearningUnlocked() {
+    const stored = this.learning.getDocument("conversation-state", "root");
+    const payload = stored?.payload;
+    if (isPlainObject(payload) && payload.version === VERSION) {
+      this.data = normalizeData(payload);
+      return;
+    }
+    this.data = emptyData();
+    // 治理未完成时只读空状态，启动不导入 legacy，避免复活待清理内容。
+    if (!this.canImport) return;
+    try {
+      const snapshot = (await readLegacySnapshot(this.file))?.parsed;
+      if (!isPlainObject(snapshot) || snapshot.version !== VERSION) {
+        throw new Error("invalid conversation state");
+      }
+      await this.learning.importDocument({
+        kind: "conversation-state",
+        docKey: "root",
+        payload: snapshot,
+        sourceFile: relativeSourceFile(this.root, this.file),
+        fingerprint: fingerprintSnapshot(snapshot),
+      });
+      this.data = normalizeData(snapshot);
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        try {
+          this.logger?.warn?.("Conversation state legacy import failed");
+        } catch {
+          // Logging must not prevent startup.
+        }
+      }
+      this.data = emptyData();
+    }
+  }
+
   async _writeUnlocked() {
+    if (this.learning) {
+      await this.learning.putDocument("conversation-state", "root", this.data);
+      return;
+    }
     const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const temp = `${this.file}.${suffix}.tmp`;
     await writeFile(temp, `${JSON.stringify(this.data, null, 2)}\n`, {

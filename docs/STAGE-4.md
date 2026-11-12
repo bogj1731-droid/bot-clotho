@@ -1,10 +1,10 @@
-# 阶段4：对话、人格与记忆处理（4A–4C已完成，4D待完成）
+# 阶段4：对话、人格与记忆处理（4A–4C与4D-LEARNING已完成，4D-HOST待完成）
 
 ## 当前状态（2026-11-13）
 
-4A–4C 已完成：4A为真实授权history/context与字符预算，4B为工具/生成环及Hub受检动作计划；4C为人格数据包/每轮不可变快照、Alice兜底和默认cost模式（普通无工具聊天生成1次、额外审校/普通memory judge为0）。`Engine`仍保留实际提交、投递与策略兼容协调。4D持久增量记忆/画像、处理水位/纠正版本及host尚未完成，不能据本文宣称阶段4或整站完成。
+4A–4C 已完成：4A为真实授权history/context与字符预算，4B为工具/生成环及Hub受检动作计划；4C为人格数据包/每轮不可变快照、Alice兜底和默认cost模式（普通无工具聊天生成1次、额外审校/普通memory judge为0）。`Engine`仍保留实际提交、投递与策略兼容协调。4D-LEARNING 已把增量记忆、日/周画像和相关短期状态接入持久 SQLite 学习管线（材料登记、持久水位/作业、纠正版本、legacy 幂等导入），4D-HOST 及真实平台/阶段末全量验证仍未完成，不能据本文宣称阶段4或整站完成。
 
-4A提交`b78669c`、4B提交`4a1b2e6`；4C定向144/144（10新增、134相关既有）及受影响语法通过，既有assembly18/boundary5的夜间fixture时钟依赖已在测试内修正，未改生产休眠门。人格选择/覆盖、默认行为变化及cost不再每轮做模型状态增量的取舍见[人格与质量说明](<STAGE4-PERSONA-QUALITY.md>)。未启动真实服务、真实QQ或付费AI；未跑阶段末全量`npm test`/`npm run check`。以上测试使用合成SQLite、真实业务链及假模型/平台，不是供应商或平台端到端验证。4A基线为`7c85b0a`；下文4A/4B测试数字为各历史批次，不跨批相加。
+4A提交`b78669c`、4B提交`4a1b2e6`；4C定向144/144（10新增、134相关既有）及受影响语法通过，既有assembly18/boundary5的夜间fixture时钟依赖已在测试内修正，未改生产休眠门。4D-LEARNING 在本工作区完成但未提交，定向146/146（14新增、132相关既有），未跑阶段末全量；host 仍未实现。人格选择/覆盖、默认行为变化及cost不再每轮做模型状态增量的取舍见[人格与质量说明](<STAGE4-PERSONA-QUALITY.md>)。未启动真实服务、真实QQ或付费AI；未跑阶段末全量`npm test`/`npm run check`。以上测试使用合成SQLite、真实业务链及假模型/平台，不是供应商或平台端到端验证。4A基线为`7c85b0a`；下文4A/4B测试数字为各历史批次，不跨批相加。
 
 ## 本批落点
 
@@ -70,6 +70,51 @@
 - 保留 `handle`、`commitTurn`、`commitDeliveredTurn`、`beforeDelivery`、`flushMemory`、`_reviewReply`、`_turnFor` 与 `contextRefs`；`_runAI` 只负责组装授权上下文、runtime/session、调用生成环与既有审校/装配。
 - `turn.sourceSnapshot` 仍来自构建时快照；`publish_qzone` 的 `verify` 仍用该快照/access 复检。旧 `Engine` 中直接调用 AI/工具的代码已删除，不再保留第二套工具环。
 
+## 4D-LEARNING 落点（本批新增/改动，未提交）
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/storage/migrations/009-learning.js` | 新增 `learning_epochs`、`learning_watermarks`、`learning_jobs`、`learning_inputs`、`learning_documents`、`learning_imports`；主库迁移，年库 `SELECT 1;` |
+| `src/learning/repository.js` | `LearningRepository`：同步 SQLite 读写，复用 `SqliteStorage.withWriteBarrier/transaction`，不新开第二写主 |
+| `src/memory.js` | 普通 cost 文本也先纯本地登记材料（`allowModel=false` 不调判定模型）；review 按待处理输入批处理，提交前后复查 epoch/source/access/input；明确 remember 本地保存；`noteCorrection`/`invalidateDerived` 推进持久纠正版本并作废旧输入 |
+| `src/user-understanding.js` | 日材料改为 profile pipeline 输入登记；日汇总只消费新且仍有效输入，周汇总只消费窗口内新增/修订日材料；持久 epoch、legacy 幂等导入 |
+| `src/conversation-state.js` | 短期状态文档写入 `learning_documents`；旧 JSON 一次性导入后不再主写 |
+| `src/engine.js` | `_scheduleMemory` 不再对 cost 普通文本提前返回，仍用 `allowModel` 控制是否调模型；`/reset`、`/forget`、`/profile reset` 接入纠正版本 |
+| `src/index.js` | 构造 `LearningRepository`，向 `MemoryManager`/`UserUnderstanding`/`ConversationState` 注入；仅恢复治理完成时允许 legacy 导入 |
+| `test/stage4-learning.test.js` | 14 项定向测试（新路径、重启、cost、纠正、撤源、身份版本、日/周、legacy、恢复门） |
+
+## 4D-LEARNING 接口
+
+`src/learning/repository.js`：
+
+- `getEpoch(scopeKey)` / `bumpEpoch(scopeKey, reason)`：持久纠正/重置版本；`getEpochs` 批量读。
+- `registerInput({ pipeline, scopeKey, day, sourceKey, sourceVersion, sourceEventId, payload })`：按 `(pipeline, scopeKey, sourceKey, sourceVersion)` 幂等登记；重复不覆盖旧 payload。`pendingInputs({ pipeline, scopeKey, limit, day })`、`pendingDays`、`markInputs`、`markInputsSupersededByScope/Pipeline/Sources`、`affectedScopesBySources`。
+- `getJob` / `claimJob` / `finishJob`：作业 started/committed/unknown/skipped；崩溃或请求结果未知时不盲重放同批输入。
+- `getDocument` / `putDocument` / `importDocument`：旧 JSON 文档与一次性导入；`countInputs` / `countJobs` 只用于诊断/测试。
+
+`MemoryManager`：
+
+- `afterTurn({ ..., allowModel })`：无论是否允许模型都登记新增有效材料；`allowModel=false` 只登记、不调模型。
+- `noteCorrection({ memoryKey, profileScope, reason })`：推进记忆与画像 epoch，作废对应待处理输入。
+- `invalidateDerived({ sourceKeys })`：来源撤回/删除后作废相关待处理记忆输入。
+
+`UserUnderstanding`：
+
+- `understandingScopeKey(event, config)`：记忆与画像共用的持久纠正范围。
+- `recordTurn` 在 learning 模式登记 `profile` pipeline 输入；`_processDailyLearning` 以 `claimJob` 批次处理，成功后 `markInputs("processed")` 并写水位；失败/未知标记后不重放。
+- `invalidateDerived`、`clearUser`、`resetAll` 在 learning 模式提升持久 epoch 并作废旧输入。
+
+`ConversationState`：
+
+- 有 learning 时 `_initUnlocked` 从 `learning_documents` 读文档，`_writeUnlocked` 写文档；`canImport` 为 false 时不因导入复活 legacy 内容。
+
+语义边界：
+
+1. 新增判定按仍有效 source ID+version 与持久已处理/待处理记录判断，不按日期、定时器或重启重算；无新增有效材料时抽取/日/周模型 0 次。
+2. 日任务只消费新登记且来源/epoch 仍有效的 profile 输入；周任务只消费窗口内新增或来源修订后仍有效、且已完成的日材料。
+3. 用户明确纠正、forget/reset、来源撤回或身份/权限版本变化后，原作业按原 epoch/source/access/input 快照复查；不重抓新版洗白，也不把旧材料重新学回。
+4. 普通 cost 文字聊天仍为生成 1 次、额外审校 0 次、普通 memory judge 0 次；明确“记住”仍本地保存。独立记忆抽取/日周汇总只在确有新有效材料时走既有学习门与预算。
+
 ## 计数与裁剪规则
 
 1. 必需材料：系统提示词（静态人格/规则/STYLE_CONTRACT）+ 本轮 `【用户消息】`/`【当前时间】` + 已选工具定义。超限时直接返回 `context_too_long`，不调用模型、不写历史、不改来源账本。
@@ -100,11 +145,18 @@
 - 4B 既有定向：`core` 72、`stage4-context` 7、`read-engine` 2、`stage3-conversation` 9、`stage3-learning` 10、`stage3-proactive` 13、`memory`+`web-search` 17，均通过。`stage3-assembly`/`stage3-boundary-fixes` 在本地 00:2x 夜间运行时受既有 `STAGE3_SLEEP` 门影响大量 cancelled；固定白天时钟仅作佐证（boundary 5/5、assembly 前 5 项），不据此宣称整文件通过。
 - 4B 初始失败与修正：`stage4-context` 工具环用例发现 `createGenerationSession` 把 `historySpan` 当 number 保存，第二轮回退为 `context_too_long`；改为保留 `{start,end}` 后 7/7 通过。新测试的 `ActionService` 未固定 `now`，候选按真实时间过期、回复被抑制；与 Hub 使用同一固定 `now` 后 10/10 通过。未发生 sandbox/policy 权限拒绝。
 
+- 4D-LEARNING `node --check`：`src/storage/migrations/009-learning.js`、`src/learning/repository.js`、`src/storage/sqlite.js`、`src/memory.js`、`src/user-understanding.js`、`src/conversation-state.js`、`src/engine.js`、`src/index.js` 均退出 0。
+- 4D-LEARNING `node --test test/stage4-learning.test.js`：14 项通过、0 失败。覆盖 cost 只登记不调模型、成功水位后重启 0 调用、明确“记住”本地保存、纠正后旧材料跳过、Engine cost 送达路径仍交 `afterTurn`、日汇总只消费新输入、无新材料 tick 0 调用、来源撤回（记忆与画像）、身份权限版本变化、周汇总、画像 reset、legacy 幂等导入且旧 JSON 无新写、恢复治理未完成不导入。
+- 4D-LEARNING 相关既有定向：`memory`、`user-understanding`、`conversation-state`、`stage3-learning`、`integration-wiring`、`sqlite-storage`、`store-sqlite`、`backup-restore`、`stage3-runtime-migrations`、`access-lists`、`stage4-persona-quality` 共 116/116（含新增 14）；另 `read-chain`、`source-governance`、`restore-governance`、`stage3-boundary-fixes`、`governance-runtime` 共 30/30。本批合计 146/146。
+- 4D-LEARNING 初始失败与修正：`readLegacySnapshot` 返回 `{ raw, parsed }`，两处 manager 曾把整个对象当快照，导致 legacy 导入静默为空；改为取 `parsed` 后通过。来源撤回用例最初未命中 memory payload，补 `sourceKeys` 字段后通过；画像来源撤回还需从待处理输入反查 scope 才能提升 epoch，补 `affectedScopesBySources` 后通过。迁移版本断言从 8 更新到 9，未删除原表/原版本断言。
+- 4D-LEARNING 子代理未跑阶段末全量 `npm test`/`npm run check`，未跑真实网络/QQ/付费AI/服务/安装；git由主会话管理。
+- 过程偏差：4D-LEARNING 一条拟在任务范围外创建 `conversation-state.json` 的可选 `node -e` 诊断被 access-scope 拒绝；未重试原命令或换工具绕过，但之后仍继续范围内编辑/定向测试，违反“拒绝立即停止全部工作”。主会话发现后暂停；用户随后明确选择按原权限继续阶段4，不扩权、不重试被拒命令，不复用该子代理。自测记录保留拒绝摘录，不能据未重试宣称流程合规。
+
 ## 未验证与待 4C–4D
 
 - 真实 DeepSeek/QQ/OneBot、部署、Windows/macOS 未验证；测试中的模型是假函数，`like`/`publishQzone` 是假服务。
-- 4C：人格包切换、审校默认值与行为文档尚未做。
-- 4D：增量记忆、日/周画像、host 单次计费与无新材料零调用尚未做。
+- 4C：人格包仅验证了快照/兜底/审校接线的合成路径；真实人格包切换与供应商端到端行为未验证。
+- 4D：LEARNING 已完成持久增量记忆/画像、材料登记、水位/作业、纠正版本与 legacy 幂等导入；HOST（供应商/预算/host 单次计费）尚未做，阶段末全量测试/检查与真实平台演练也未做。学习管线测试使用合成 SQLite 与假模型，重启以重新实例化 manager 模拟，未验证真实进程崩溃点。
 - `Stage3Hub.executeSideEffectPlan` 只覆盖既有 `like`/`publish_qzone` 两个动作；未新增表、队列或第二套预算。来源失效、暂停、平台/恢复门以假 readGate/假 `isPlatformReady` 验证，未做真实平台演练；计划接受不等于平台已发送。
 - Web 设置页没有 `ai.contextMaxChars` 表单，本批只支持配置文件与 API 校验。
 - `contextRefs` 只随 reply/turn 在内存中存在，不写入 SQLite；如后续需要审计持久化，应在 4D 明确设计，不能把内存 refs 当已落盘事实。

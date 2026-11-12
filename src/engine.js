@@ -14,6 +14,7 @@ import {
 } from "./chat/history.js";
 import { createToolRuntime, resolveTools } from "./chat/tools.js";
 import { explicitMemoryDirective } from "./memory.js";
+import { understandingScopeKey } from "./user-understanding.js";
 import {
   conversationKeyFor,
   eventSourceIds,
@@ -806,6 +807,23 @@ export class Engine {
     }
   }
 
+  async _noteMemoryCorrection(
+    event,
+    config,
+    { memory = false, profile = false, reason = "explicit" } = {},
+  ) {
+    if (!this.memory || typeof this.memory.noteCorrection !== "function") return;
+    try {
+      await this.memory.noteCorrection({
+        ...(memory ? { memoryKey: this._memoryKey(event, config) } : {}),
+        ...(profile ? { profileScope: understandingScopeKey(event, config) } : {}),
+        reason,
+      });
+    } catch (error) {
+      this._logWarning("记忆纠正版本写入失败", error);
+    }
+  }
+
   async _handleLocalCommand(event, config) {
     const text = event.text.trim();
     const [command, ...rest] = text.split(/\s+/);
@@ -852,12 +870,21 @@ export class Engine {
         }
       }
       if (!profileCleared) {
+        await this._noteMemoryCorrection(event, config, {
+          memory: true,
+          reason: "reset",
+        });
         return {
           text: "已清除当前会话的短期历史，但用户画像及待汇总材料清除失败；请发送 /profile reset 重试。",
           faces: [],
           images: [],
         };
       }
+      await this._noteMemoryCorrection(event, config, {
+        memory: true,
+        profile: true,
+        reason: "reset",
+      });
       return {
         text: "已清除当前会话的短期历史和当前用户画像。",
         faces: [],
@@ -934,6 +961,10 @@ export class Engine {
         this._logWarning("清除当前用户画像失败");
         return { text: "清除用户画像失败，请稍后再试。", faces: [], images: [] };
       }
+      await this._noteMemoryCorrection(event, config, {
+        profile: true,
+        reason: "profile_reset",
+      });
       return {
         text: "已清除你的画像及待汇总材料；其他用户和群聊内容未受影响。",
         faces: [],
@@ -961,12 +992,21 @@ export class Engine {
           }
         }
         if (!profileCleared) {
+          await this._noteMemoryCorrection(event, config, {
+            memory: true,
+            reason: "forget_all",
+          });
           return {
             text: `已删除当前范围的 ${removed} 条长期记忆，但用户画像及待汇总材料清除失败；请发送 /profile reset 重试。`,
             faces: [],
             images: [],
           };
         }
+        await this._noteMemoryCorrection(event, config, {
+          memory: true,
+          profile: true,
+          reason: "forget_all",
+        });
         return {
           text: `已删除当前范围的 ${removed} 条长期记忆和当前用户画像。`,
           faces: [],
@@ -982,6 +1022,12 @@ export class Engine {
         return { text: "没有找到对应记忆。", faces: [], images: [] };
       }
       const removed = await this.store.forget(memoryKey, id);
+      if (removed) {
+        await this._noteMemoryCorrection(event, config, {
+          memory: true,
+          reason: "forget",
+        });
+      }
       return {
         text: removed ? "已删除该条长期记忆。" : "没有找到对应记忆。",
         faces: [],
@@ -2479,10 +2525,9 @@ export class Engine {
     const memory = config.memory ?? {};
     if (memory.enabled === false || memory.autoExtract === false) return;
     if (this.readGate && !access) return;
-    // 默认 cost 档不另起记忆判定模型；只保留用户明确要求记住的本地写入。
+    // cost 档不调用判定模型（allowModel=false），但仍登记新增有效材料，
+    // 以便日/周画像与增量记忆有输入；是否花钱由 MemoryManager 内部门决定。
     const qualityMode = resolveQualityMode(config);
-    const explicit = explicitMemoryDirective(String(event.text ?? ""));
-    if (qualityMode !== "review" && explicit.kind !== "remember") return;
     try {
       const task = this.memory.afterTurn({
         event,

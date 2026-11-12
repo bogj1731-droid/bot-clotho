@@ -23,6 +23,7 @@ import {
 } from "./delivery.js";
 import { Engine } from "./engine.js";
 import { FollowUpScheduler } from "./follow-up.js";
+import { LearningRepository } from "./learning/repository.js";
 import { MemoryManager } from "./memory.js";
 import {
   BatchCancelledError,
@@ -627,6 +628,9 @@ async function main() {
   const storage = new SqliteStorage(stateRoot);
   const store = new Store(stateRoot, { storage });
   await store.init();
+  // 增量学习仓库复用主 SQLite；legacy JSON 仅在恢复治理完成后一次性导入。
+  const learning = new LearningRepository(storage);
+  const canImportLegacy = gate.restoreState().governanceComplete === true;
   const journal = new DeliveryRepository(storage);
   const recovery = await journal.recover();
   await journal.flushAudit();
@@ -698,6 +702,7 @@ async function main() {
   const rhythm = new RhythmService(storage);
   const activityRef = { current: stage3Activity };
   let engine = null;
+  let memory = null;
   let stickerLibrary = null;
   let qzonePublisher = null;
   const pendingStickerCleanup = new Set();
@@ -708,6 +713,8 @@ async function main() {
     logger,
     sources,
     stage3,
+    learning,
+    canImport: canImportLegacy,
   });
   await conversationState.init();
   const userUnderstanding = new UserUnderstanding({
@@ -717,6 +724,8 @@ async function main() {
     logger,
     sources,
     stage3,
+    learning,
+    canImport: canImportLegacy,
   });
   await userUnderstanding.init();
   // 投影 hook 必须先于待恢复操作/ready 安装：删除清原文与派生，撤权/撤回
@@ -740,6 +749,9 @@ async function main() {
           artifactIds: affectedArtifactIds,
           sourceKeys: affectedSourceKeys,
           routeIds: affectedRouteIds,
+        });
+        await memory?.invalidateDerived?.({
+          sourceKeys: affectedSourceKeys,
         });
         const relationshipInvalidated = await relationships.invalidateSourceKeys(
           affectedSourceKeys,
@@ -1228,12 +1240,15 @@ async function main() {
       safeLog(logger, "warn", `启动期空间草稿删除投影失败：${error?.message ?? error}`);
     }
   }
-  const memory = new MemoryManager({
+  memory = new MemoryManager({
     getConfig,
     store,
     logger,
     chat: budgetedChat,
     stage3,
+    learning,
+    sources,
+    readGate,
   });
   let autonomy = null;
   let idleExit = null;

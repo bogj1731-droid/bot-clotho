@@ -128,6 +128,39 @@ const MAIN_TABLES = Object.freeze({
     "last_accessed_at",
   ],
   store_meta: ["key", "value", "updated_at"],
+  learning_epochs: ["scope_key", "epoch", "reason", "updated_at"],
+  learning_watermarks: [
+    "pipeline",
+    "scope_key",
+    "watermark_json",
+    "updated_at",
+  ],
+  learning_jobs: [
+    "job_key",
+    "pipeline",
+    "scope_key",
+    "epoch_json",
+    "input_hash",
+    "status",
+    "result_json",
+    "started_at",
+    "finished_at",
+  ],
+  learning_inputs: [
+    "id",
+    "pipeline",
+    "scope_key",
+    "day",
+    "source_key",
+    "source_version",
+    "source_event_id",
+    "payload_json",
+    "status",
+    "created_at",
+    "updated_at",
+  ],
+  learning_documents: ["kind", "doc_key", "payload_json", "updated_at"],
+  learning_imports: ["source_file", "fingerprint", "imported_at"],
 });
 
 const YEAR_TABLES = Object.freeze({
@@ -257,7 +290,7 @@ function assertMainSchema(db) {
     .all();
   assert.deepEqual(
     migrations.map((row) => row.version),
-    [1, 2, 3, 4, 5, 6, 7, 8],
+    [1, 2, 3, 4, 5, 6, 7, 8, 9],
   );
   for (const migration of migrations) {
     assert.ok(Number.isInteger(migration.applied_at));
@@ -323,7 +356,7 @@ function assertYearSchema(db) {
     .all();
   assert.deepEqual(
     migrations.map((row) => row.version),
-    [1, 2, 3, 4, 5, 6, 7, 8],
+    [1, 2, 3, 4, 5, 6, 7, 8, 9],
   );
   for (const migration of migrations) {
     assert.ok(Number.isInteger(migration.applied_at));
@@ -387,7 +420,7 @@ test("重复打开迁移幂等且数据保留", async (t) => {
 
   const reopened = await ctx.open();
   assertMainSchema(reopened.main);
-  assert.equal(countRows(reopened.main, "schema_migrations"), 8);
+  assert.equal(countRows(reopened.main, "schema_migrations"), 9);
   assert.equal(countRows(reopened.main, "identities"), 1);
   assert.equal(
     reopened.main.prepare("SELECT id FROM identities").get().id,
@@ -496,7 +529,7 @@ test("年库懒开、已有年库发现与schema幂等", async (t) => {
   assert.equal(
     reopened.year(2026).prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()
       .count,
-    8,
+    9,
   );
   assert.equal(
     reopened.year(2026).prepare("SELECT COUNT(*) AS count FROM events").get().count,

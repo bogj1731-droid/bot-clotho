@@ -34,6 +34,10 @@ import {
   mainSql as actionsMainSql,
   yearSql as actionsYearSql,
 } from "./migrations/008-actions.js";
+import {
+  mainSql as learningMainSql,
+  yearSql as learningYearSql,
+} from "./migrations/009-learning.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -75,6 +79,11 @@ const MIGRATIONS = Object.freeze([
     version: 8,
     mainSql: actionsMainSql,
     yearSql: actionsYearSql,
+  }),
+  Object.freeze({
+    version: 9,
+    mainSql: learningMainSql,
+    yearSql: learningYearSql,
   }),
 ]);
 

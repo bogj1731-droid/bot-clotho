@@ -1,7 +1,7 @@
 // T03 定向测试：持久黑白名单（A1-lists）与授权读取纯规则（A2-access）。
 //
 // 只使用合成数据与自己的临时目录；不启动应用、不读真实 data/、不导入兄弟任务
-// 模块。001–008 已由 sqlite.js 注册；本测试额外验证 005 迁移 SQL 可重复执行。
+// 模块。001–009 已由 sqlite.js 注册；本测试额外验证 005 迁移 SQL 可重复执行。
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -24,7 +24,7 @@ async function createHarness(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), "t03-lists-"));
   const storage = new SqliteStorage(root, { dataDir: "data" });
   await storage.init();
-  // 001–008 由 SqliteStorage.init 应用；005 由测试显式执行，验证独立迁移。
+  // 001–009 由 SqliteStorage.init 应用；005 由测试显式执行，验证独立迁移。
   storage.transaction((db) => db.exec(mainSql));
   t.after(async () => {
     try {
@@ -78,13 +78,13 @@ function publicRecord(extra = {}) {
   };
 }
 
-test("001–008 已注册且 005 迁移 SQL 可重复执行", async (t) => {
+test("001–009 已注册且 005 迁移 SQL 可重复执行", async (t) => {
   const { storage } = await createHarness(t);
   const versions = storage.main
     .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
     .all()
     .map((row) => row.version);
-  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
   const tables = storage.main
     .prepare(
