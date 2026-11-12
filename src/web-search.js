@@ -105,7 +105,7 @@ export class WebSearchClient {
     this.timeoutMs = timeoutMs;
   }
 
-  async search({ query, count, oriQuestion, signal } = {}) {
+  async search({ query, count, oriQuestion, signal, timeoutMs } = {}) {
     const normalizedQuery = this._query(query);
     const maxResults = this._maxResults();
     const normalizedCount = this._count(count, maxResults);
@@ -117,7 +117,7 @@ export class WebSearchClient {
     const question = limitText(oriQuestion, MAX_QUERY_CHARS);
     if (question) body.ori_question = question;
 
-    const payload = await this._post(SEARCH_PATH, body, signal);
+    const payload = await this._post(SEARCH_PATH, body, signal, timeoutMs);
     const results = (Array.isArray(payload?.results) ? payload.results : [])
       .map(normalizeSearchResult)
       .filter(Boolean)
@@ -131,9 +131,9 @@ export class WebSearchClient {
     };
   }
 
-  async fetch({ url, signal } = {}) {
+  async fetch({ url, signal, timeoutMs } = {}) {
     const normalizedUrl = this._url(url);
-    const payload = await this._post(FETCH_PATH, { url: normalizedUrl }, signal);
+    const payload = await this._post(FETCH_PATH, { url: normalizedUrl }, signal, timeoutMs);
     const raw = typeof payload?.content === "string" ? payload.content.trim() : "";
     if (!raw) {
       throw new WebSearchError("网页没有可提取的正文", { code: "EMPTY_CONTENT" });
@@ -151,7 +151,7 @@ export class WebSearchClient {
     };
   }
 
-  async _post(targetPath, body, signal) {
+  async _post(targetPath, body, signal, timeoutMs = null) {
     const config = this.getConfig();
     const apiKey =
       String(config?.webSearch?.apiKey ?? "").trim() ||
@@ -163,13 +163,14 @@ export class WebSearchClient {
     if (!validHttpUrl(baseUrl)) {
       throw new WebSearchError("联网搜索 Base URL 无效", { code: "BAD_BASE_URL" });
     }
-    const configuredTimeout = Number(config?.webSearch?.timeoutMs ?? this.timeoutMs);
-    const timeoutMs =
+    // 单次调用可覆盖配置超时；仍保留原 1 秒下限与默认值。
+    const configuredTimeout = Number(timeoutMs ?? config?.webSearch?.timeoutMs ?? this.timeoutMs);
+    const effectiveTimeout =
       Number.isFinite(configuredTimeout) && configuredTimeout >= 1_000
         ? configuredTimeout
         : DEFAULT_TIMEOUT_MS;
 
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const timeoutSignal = AbortSignal.timeout(effectiveTimeout);
     const requestSignal = signal
       ? AbortSignal.any([timeoutSignal, signal])
       : timeoutSignal;

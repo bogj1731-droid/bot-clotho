@@ -1,10 +1,10 @@
-# 阶段4：对话、人格与记忆处理（4A–4C与4D-LEARNING已完成，4D-HOST待完成）
+# 阶段4：对话、人格与记忆处理（4A–4D实现已接入；新增边界定向修复中）
 
 ## 当前状态（2026-11-13）
 
-4A–4C 已完成：4A为真实授权history/context与字符预算，4B为工具/生成环及Hub受检动作计划；4C为人格数据包/每轮不可变快照、Alice兜底和默认cost模式（普通无工具聊天生成1次、额外审校/普通memory judge为0）。`Engine`仍保留实际提交、投递与策略兼容协调。4D-LEARNING 已把增量记忆、日/周画像和相关短期状态接入持久 SQLite 学习管线（材料登记、持久水位/作业、纠正版本、legacy 幂等导入），4D-HOST 及真实平台/阶段末全量验证仍未完成，不能据本文宣称阶段4或整站完成。
+4A–4C 已完成：4A为真实授权history/context与字符预算，4B为工具/生成环及Hub受检动作计划；4C为人格数据包/每轮不可变快照、Alice兜底和默认cost模式（普通无工具聊天生成1次、额外审校/普通memory judge为0）。`Engine`仍保留实际提交、投递与策略兼容协调。4D-LEARNING 已把增量记忆、日/周画像和相关短期状态接入持久 SQLite 学习管线（材料登记、持久水位/作业、纠正版本、legacy 幂等导入）；4D-HOST 已把现有聊天、联网搜索、抓取、天气四类真实调用接入最小能力门面（`src/extensions/host.js`），统一取消/超时/usage/错误语义，生产路径经原有 scope/budgeted 包装后只做一次预算；天气 usage 明确 N/A，不伪造 token。真实平台未验证；约定的一次阶段末全量已通过，但新增边界核对发现的画像定时归属与周作业去重问题仍待定向修复，不能据本文宣称阶段4或整站完成。
 
-4A提交`b78669c`、4B提交`4a1b2e6`；4C定向144/144（10新增、134相关既有）及受影响语法通过，既有assembly18/boundary5的夜间fixture时钟依赖已在测试内修正，未改生产休眠门。4D-LEARNING 在本工作区完成但未提交，定向146/146（14新增、132相关既有），未跑阶段末全量；host 仍未实现。人格选择/覆盖、默认行为变化及cost不再每轮做模型状态增量的取舍见[人格与质量说明](<STAGE4-PERSONA-QUALITY.md>)。未启动真实服务、真实QQ或付费AI；未跑阶段末全量`npm test`/`npm run check`。以上测试使用合成SQLite、真实业务链及假模型/平台，不是供应商或平台端到端验证。4A基线为`7c85b0a`；下文4A/4B测试数字为各历史批次，不跨批相加。
+4A提交`b78669c`、4B提交`4a1b2e6`；4C定向144/144（10新增、134相关既有）及受影响语法通过，既有assembly18/boundary5的夜间fixture时钟依赖已在测试内修正，未改生产休眠门。4D-LEARNING 定向146/146（14新增、132相关既有）；4D-HOST 定向4/4（新增`test/stage4-host.test.js`）及相关既有54/54，host 已实现。两个实现批次只做了定向自测；随后父会话约定的一次全量为651/651、check退出0，这是下述定向修复前的结果。人格选择/覆盖、默认行为变化及cost不再每轮做模型状态增量的取舍见[人格与质量说明](<STAGE4-PERSONA-QUALITY.md>)。未启动真实服务、真实QQ或付费AI；唯一一次新增边界核对正将两处画像整理问题交由新实例定向修复；不再次全量检查，也不增加第二轮模型review。以上测试使用合成SQLite、真实业务链及假模型/平台，不是供应商或平台端到端验证。4A基线为`7c85b0a`；下文4A/4B测试数字为各历史批次，不跨批相加。
 
 ## 本批落点
 
@@ -123,6 +123,26 @@
 4. 计数不引入 tokenizer 依赖，也不把图片 URL 当作字符预算；`historyMessages=0` 不会注入全年账本，`Store` 既有 80 条保留上限仍有效。
 5. 审校请求与主请求共用同一上限；审校材料本身超限时跳过审校（`_reviewReply` 返回 `null`），不绕过 4A。
 
+## 4D-HOST 落点（本批新增/改动）
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/extensions/host.js` | 四类能力最小门面：包装原 transport，只统一取消/超时/usage/错误分类与 envelope；不 reserve/settle |
+| `src/weather.js` | 接收外部 `signal`；超时/取消映射 `TIMEOUT`/`CANCELLED`，HTTP/缺温度错误文本保持 |
+| `src/web-search.js` | `search`/`fetch` 接受单次 `timeoutMs`；优先级调用 > `webSearch.timeoutMs` > 构造默认，保留 1s 下限 |
+| `src/index.js` | 构造 `capabilityHost`；`budgetedChat` 包 `capabilityHost.chat`；`budgetedWebSearch` 以 `capabilityHost.webSearch` 为 client；`Autonomy` 注入 `chat`/`weather` |
+| `test/stage4-host.test.js` | 4 项定向：单次预算与 usage、取消/超时未结算预占、天气 N/A 与兼容、合成 Cookie 隔离 |
+
+### 4D-HOST 接口
+
+- `createCapabilityHost({ chat, search, fetch, weather, now })` 返回冻结对象 `{ capabilities, chat, search, fetch, weather, invoke, webSearch: { search, fetch } }`。
+- `invoke(capability, options)` 返回 `{ capability, ok, value, usage, error, errorClass, errorCode, cancelled, timeoutMs, startedAt, durationMs }`；适配器成功返回原对象/文本，失败抛原 error。
+- usage：chat 为 `{ kind: "tokens", tokens }`（未知为 null，不是 0）；search/fetch 为 `{ kind: "per_call", tokens: null }`；weather 为 `{ kind: "not_applicable", tokens: null }`。
+- host 不设默认超时，不替换供应商协议/配置/鉴权；`signal`/`timeoutMs` 原样转发，不做 `Promise.race`；未注册能力返回 `CAPABILITY_UNAVAILABLE`，预取消不调用 transport。
+- 预算层次：`Stage3Hub` scope 的 `chat`/`webSearch` → `createBudgetedChat`/`createBudgetedWebSearch`（reserve→submitted→settle 一次）→ host → 原 transport；host 自身不 reserve/settle。
+- 生产调用点：`src/index.js:670-682`（host 与 budgetedChat）、`src/index.js:967-969`（budgetedWebSearch）、`src/index.js:1697-1706`（Autonomy chat/weather）；Engine/Memory/UserUnderstanding/qzone 等已接收 `budgetedChat`，Stage3Hub 生产代码未改。
+- 兼容限制：天气仍按次使用而非 token 计费；search/fetch 仍按原 `budget.prices.webSearch` 每次计价；平台 Cookie 不在 host 通用参数/日志，供应商 Bearer 鉴权保持。
+
 ## 授权与提交
 
 - `Engine._runAI` 仍先从 `ReadGate.access({ event, purpose: "chat" })` 取固定 access；无 access 时保持原有 `read_denied` 抑制。
@@ -152,11 +172,16 @@
 - 4D-LEARNING 子代理未跑阶段末全量 `npm test`/`npm run check`，未跑真实网络/QQ/付费AI/服务/安装；git由主会话管理。
 - 过程偏差：4D-LEARNING 一条拟在任务范围外创建 `conversation-state.json` 的可选 `node -e` 诊断被 access-scope 拒绝；未重试原命令或换工具绕过，但之后仍继续范围内编辑/定向测试，违反“拒绝立即停止全部工作”。主会话发现后暂停；用户随后明确选择按原权限继续阶段4，不扩权、不重试被拒命令，不复用该子代理。自测记录保留拒绝摘录，不能据未重试宣称流程合规。
 
-## 未验证与待 4C–4D
+- 4D-HOST `node --check`：`src/extensions/host.js`、`src/weather.js`、`src/web-search.js`、`src/index.js`、`test/stage4-host.test.js` 均退出 0。
+- 4D-HOST `node --test test/stage4-host.test.js`：4 项通过、0 失败。覆盖真实 `Stage3Hub`+host+假 transport 一次 chat/search 各一条 settled 记录与 usage、取消/超时到达 transport 且预算行保持 uncertain 预占、天气 usage=N/A 与真实 `fetchNanjingWeather` HTTP 503 错误兼容、合成平台 Cookie 不进入四能力请求而供应商 Bearer 保持。
+- 4D-HOST 相关既有定向：`weather`、`web-search`、`autonomy`、`budget`、`stage3-runtime-budget`、`stage3-assembly` 共 54/54。
+- 4D-HOST 初始失败与修正：天气 503 用例最初经 harness 的假天气 transport，`fetchImpl` 未生效导致 `ok=true`；改用注入真实 `fetchNanjingWeather` 的 host 后通过。`web-search.js` 首版参数内重名触发 `Identifier 'timeoutMs' has already been declared`（:168），改名内部变量后 `node --check` 通过。未发生 sandbox/policy 权限拒绝。
+
+## 未验证与待阶段末验证
 
 - 真实 DeepSeek/QQ/OneBot、部署、Windows/macOS 未验证；测试中的模型是假函数，`like`/`publishQzone` 是假服务。
 - 4C：人格包仅验证了快照/兜底/审校接线的合成路径；真实人格包切换与供应商端到端行为未验证。
-- 4D：LEARNING 已完成持久增量记忆/画像、材料登记、水位/作业、纠正版本与 legacy 幂等导入；HOST（供应商/预算/host 单次计费）尚未做，阶段末全量测试/检查与真实平台演练也未做。学习管线测试使用合成 SQLite 与假模型，重启以重新实例化 manager 模拟，未验证真实进程崩溃点。
+- 4D：LEARNING 已完成持久增量记忆/画像、材料登记、水位/作业、纠正版本与 legacy 幂等导入；HOST 已实现并以假 transport、合成 SQLite 验证单次预算/usage、取消/超时未结算预占、天气 N/A 与 Cookie 隔离。真实供应商网络取消/超时、真实 `Autonomy` 发布、阶段末全量测试/检查与真实平台演练未验证。学习管线测试使用合成 SQLite 与假模型，重启以重新实例化 manager 模拟，未验证真实进程崩溃点。
 - `Stage3Hub.executeSideEffectPlan` 只覆盖既有 `like`/`publish_qzone` 两个动作；未新增表、队列或第二套预算。来源失效、暂停、平台/恢复门以假 readGate/假 `isPlatformReady` 验证，未做真实平台演练；计划接受不等于平台已发送。
 - Web 设置页没有 `ai.contextMaxChars` 表单，本批只支持配置文件与 API 校验。
 - `contextRefs` 只随 reply/turn 在内存中存在，不写入 SQLite；如后续需要审计持久化，应在 4D 明确设计，不能把内存 refs 当已落盘事实。

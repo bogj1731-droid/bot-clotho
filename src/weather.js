@@ -116,6 +116,7 @@ export function buildEnvironmentContext({ weather, now = new Date(), timeZone = 
 export async function fetchNanjingWeather({
   fetchImpl = globalThis.fetch,
   timeoutMs = 5_000,
+  signal = null,
   now = () => new Date(),
 } = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("fetchImpl 必须是函数");
@@ -128,42 +129,55 @@ export async function fetchNanjingWeather({
   );
   url.searchParams.set("timezone", NANJING.timezone);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(500, Number(timeoutMs) || 5_000));
-  timer?.unref?.();
+  const timeoutSignal = AbortSignal.timeout(Math.max(500, Number(timeoutMs) || 5_000));
+  const requestSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+  let response;
   try {
-    const response = await fetchImpl(url.toString(), {
-      signal: controller.signal,
+    response = await fetchImpl(url.toString(), {
+      signal: requestSignal,
       headers: { "User-Agent": "xiaoyu-qqbot/0.1" },
     });
-    if (!response.ok) {
-      throw new Error(`weather HTTP ${response.status}`);
+  } catch (error) {
+    // 外部取消与自身超时区分开，方便上层如实记取消/超时；其它错误保持原样。
+    if (signal?.aborted) {
+      const cancelled = new Error("weather request cancelled");
+      cancelled.name = "AbortError";
+      cancelled.code = "CANCELLED";
+      throw cancelled;
     }
-    const payload = await response.json();
-    const current = payload?.current;
-    const temperature = Number(current?.temperature_2m);
-    if (!Number.isFinite(temperature)) throw new Error("weather temperature missing");
-    const apparent = Number(current?.apparent_temperature);
-    const humidity = Number(current?.relative_humidity_2m);
-    const windSpeed = Number(current?.wind_speed_10m);
-    const fetched = now();
-    const fetchedDate = fetched instanceof Date ? fetched : new Date(fetched);
-    return {
-      city: NANJING.city,
-      description: describeWeatherCode(current?.weather_code),
-      weatherCode: Number(current?.weather_code),
-      temperature: Math.round(temperature),
-      apparentTemperature: Number.isFinite(apparent) ? Math.round(apparent) : Math.round(temperature),
-      humidity: Number.isFinite(humidity) ? Math.round(humidity) : null,
-      windSpeed: Number.isFinite(windSpeed) ? Math.round(windSpeed * 10) / 10 : null,
-      observedAt: typeof current?.time === "string" ? current.time : null,
-      fetchedAt: Number.isFinite(fetchedDate.getTime())
-        ? fetchedDate.toISOString()
-        : new Date().toISOString(),
-    };
-  } finally {
-    clearTimeout(timer);
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      const timedOut = new Error("weather request timeout");
+      timedOut.name = "TimeoutError";
+      timedOut.code = "TIMEOUT";
+      throw timedOut;
+    }
+    throw error;
   }
+  if (!response.ok) {
+    throw new Error(`weather HTTP ${response.status}`);
+  }
+  const payload = await response.json();
+  const current = payload?.current;
+  const temperature = Number(current?.temperature_2m);
+  if (!Number.isFinite(temperature)) throw new Error("weather temperature missing");
+  const apparent = Number(current?.apparent_temperature);
+  const humidity = Number(current?.relative_humidity_2m);
+  const windSpeed = Number(current?.wind_speed_10m);
+  const fetched = now();
+  const fetchedDate = fetched instanceof Date ? fetched : new Date(fetched);
+  return {
+    city: NANJING.city,
+    description: describeWeatherCode(current?.weather_code),
+    weatherCode: Number(current?.weather_code),
+    temperature: Math.round(temperature),
+    apparentTemperature: Number.isFinite(apparent) ? Math.round(apparent) : Math.round(temperature),
+    humidity: Number.isFinite(humidity) ? Math.round(humidity) : null,
+    windSpeed: Number.isFinite(windSpeed) ? Math.round(windSpeed * 10) / 10 : null,
+    observedAt: typeof current?.time === "string" ? current.time : null,
+    fetchedAt: Number.isFinite(fetchedDate.getTime())
+      ? fetchedDate.toISOString()
+      : new Date().toISOString(),
+  };
 }
 
 export { NANJING };

@@ -22,6 +22,7 @@ import {
   segmentReply,
 } from "./delivery.js";
 import { Engine } from "./engine.js";
+import { createCapabilityHost } from "./extensions/host.js";
 import { FollowUpScheduler } from "./follow-up.js";
 import { LearningRepository } from "./learning/repository.js";
 import { MemoryManager } from "./memory.js";
@@ -84,6 +85,7 @@ import { SqliteStorage } from "./storage/sqlite.js";
 import { TypingIndicator } from "./typing.js";
 import { UserUnderstanding } from "./user-understanding.js";
 import { WebSearchClient } from "./web-search.js";
+import { fetchNanjingWeather } from "./weather.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -663,8 +665,17 @@ async function main() {
     effectiveConfig: (config, route) =>
       debugState.current?.effectiveConfig(config, route) ?? config,
   };
-  const budgetedChat = createBudgetedChat({
+  // 四类现有 provider 的能力门面：只统一取消/超时/usage/错误语义，
+  // 预算仍由下面的 budgeted 包装在原调用边界记一次。
+  const webSearchClient = new WebSearchClient({ getConfig, logger });
+  const capabilityHost = createCapabilityHost({
     chat: aiChat,
+    search: (options) => webSearchClient.search(options),
+    fetch: (options) => webSearchClient.fetch(options),
+    weather: fetchNanjingWeather,
+  });
+  const budgetedChat = createBudgetedChat({
+    chat: capabilityHost.chat,
     budget,
     getConfig,
     debug: budgetDebugFacade,
@@ -953,9 +964,8 @@ async function main() {
       return canCollectEvent(getConfig(), event);
     },
   });
-  const webSearchClient = new WebSearchClient({ getConfig, logger });
   const webSearch = createBudgetedWebSearch({
-    client: webSearchClient,
+    client: capabilityHost.webSearch,
     budget,
     getConfig,
     debug: debugSessions,
@@ -1689,6 +1699,8 @@ async function main() {
     getConfig,
     qzone,
     logger,
+    chat: budgetedChat,
+    weather: capabilityHost.weather,
     stage3,
     route: botRoute,
   });
