@@ -9,13 +9,14 @@ import {
   buildContext,
   chatRequestChars,
   contextMaxChars,
-  fitChatMessages,
 } from "./chat/context.js";
+import { createGenerationSession, generateReply } from "./chat/generate.js";
 import {
   historyLimitFor,
   loadBatchEvents,
   projectBatchText,
 } from "./chat/history.js";
+import { createToolRuntime, resolveTools } from "./chat/tools.js";
 import {
   conversationKeyFor,
   eventSourceIds,
@@ -80,180 +81,6 @@ function currentTimeLabel(config) {
   }
 }
 
-const TOOL_DEFINITIONS = [
-  {
-    type: "function",
-    function: {
-      name: "recall",
-      description:
-        "当你不确定过去的事、缺少记忆，或用户追问以前说过什么、约定、偏好时，用简短关键词搜索当前会话。默认先搜长期记忆，没命中再搜当前会话聊天记录，仍未命中就必须承认忘记，不能编造。不要用它搜索其他用户或群。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          query: { type: "string", minLength: 1, maxLength: 200 },
-          source: {
-            type: "string",
-            enum: ["auto", "memory", "history"],
-            default: "auto",
-          },
-          limit: { type: "integer", minimum: 1, maximum: 20, default: 10 },
-        },
-        required: ["query"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "web_search",
-      description:
-        "在你确实不知道、需要最新外部信息，或用户明确要求搜索时，搜索公开网页。不要用于闲聊、情绪、玩笑、观点、私人往事，或本地记忆能回答的问题。群聊只有用户明确说“搜一下/查一下”等才可用。搜索完成后直接给最终答复，不要向用户播报搜索过程。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          query: { type: "string", minLength: 1, maxLength: 128 },
-          count: { type: "integer", minimum: 1, maximum: 10 },
-        },
-        required: ["query"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "web_fetch",
-      description:
-        "抓取一个公开网页的正文。只在搜索摘要不够、用户明确要求查看某个网页，或需要核对原文时使用。只能抓取 HTTP/HTTPS 地址，不要抓取登录页或私密链接。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          url: { type: "string", minLength: 1, maxLength: 8192 },
-        },
-        required: ["url"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "remember",
-      description: "保存一条用户明确希望长期记住的信息。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          text: { type: "string", minLength: 1, maxLength: 2000 },
-        },
-        required: ["text"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "send_face",
-      description: "向当前会话发送一个 QQ 表情编号。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          faceId: { type: "integer", minimum: 0, maximum: 5000 },
-        },
-        required: ["faceId"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "send_image",
-      description: "把一张 HTTPS 图片加入本次回复。仅支持 local 和 OneBot 通道。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          url: { type: "string", pattern: "^https://" },
-        },
-        required: ["url"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "like",
-      description: "通过 OneBot 点赞指定 QQ 用户。仅 onebot 通道可用。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          userId: { type: "string", pattern: "^[0-9]+$" },
-          times: { type: "integer", minimum: 1, maximum: 10, default: 1 },
-        },
-        required: ["userId"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "publish_qzone",
-      description: "发布一条 QQ 空间动态。只在当前会话拥有外部操作权限时使用。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          text: { type: "string", minLength: 1, maxLength: 5000 },
-          images: {
-            type: "array",
-            maxItems: 4,
-            items: { type: "string", pattern: "^https://" },
-          },
-        },
-        required: ["text"],
-      },
-    },
-  },
-];
-
-function stickerTool() {
-  return {
-    type: "function",
-    function: {
-      name: "send_sticker",
-      description:
-        "在气氛自然合适时发送一张本地收藏的表情包。主动发表情前先调用 sticker_catalog 获取全部标签，再从标签里选 mood；对方发来表情包或用户明确要表情时可以直接发送。一次回复只发一张，不要连续刷屏。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          mood: { type: "string", minLength: 1, maxLength: 30 },
-          id: { type: "string", minLength: 1, maxLength: 40 },
-        },
-      },
-    },
-  };
-}
-
-function stickerCatalogTool() {
-  return {
-    type: "function",
-    function: {
-      name: "sticker_catalog",
-      description:
-        "获取本地表情库的全部标签。准备主动发表情时先调用它，再从返回的标签里挑一个作为 send_sticker 的 mood。不需要发表情时不要调用。",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {},
-      },
-    },
-  };
-}
-
 function isPlainObject(value) {
   return (
     value !== null &&
@@ -298,129 +125,6 @@ function validHttpsUrl(value) {
   } catch {
     return false;
   }
-}
-
-function validHttpUrl(value) {
-  if (typeof value !== "string" || !value.trim()) return false;
-  try {
-    const parsed = new URL(value);
-    return (
-      ["http:", "https:"].includes(parsed.protocol) &&
-      Boolean(parsed.host) &&
-      !parsed.username &&
-      !parsed.password
-    );
-  } catch {
-    return false;
-  }
-}
-
-function validateToolArguments(name, args) {
-  if (!isPlainObject(args)) throw new TypeError("工具参数必须是对象");
-  if (name === "recall") {
-    if (typeof args.query !== "string" || !args.query.trim() || args.query.length > 200) {
-      throw new TypeError("recall.query 必须为 1..200 字符");
-    }
-    const source = args.source ?? "auto";
-    if (!["auto", "memory", "history"].includes(source)) {
-      throw new TypeError("recall.source 必须是 auto、memory 或 history");
-    }
-    const limit = args.limit ?? 10;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
-      throw new TypeError("recall.limit 必须是 1..20 的整数");
-    }
-    return { query: args.query.trim(), source, limit };
-  }
-  if (name === "web_search") {
-    if (
-      typeof args.query !== "string" ||
-      !args.query.trim() ||
-      Array.from(args.query.trim()).length > 128
-    ) {
-      throw new TypeError("web_search.query 必须为 1..128 字符");
-    }
-    const count = args.count ?? 5;
-    if (!Number.isInteger(count) || count < 1 || count > 10) {
-      throw new TypeError("web_search.count 必须是 1..10 的整数");
-    }
-    return { query: args.query.trim(), count };
-  }
-  if (name === "web_fetch") {
-    if (
-      typeof args.url !== "string" ||
-      !args.url.trim() ||
-      args.url.length > 8192 ||
-      !validHttpUrl(args.url.trim())
-    ) {
-      throw new TypeError("web_fetch.url 必须是合法的 HTTP/HTTPS 地址");
-    }
-    return { url: args.url.trim() };
-  }
-  if (name === "remember") {
-    if (typeof args.text !== "string" || !args.text.trim() || args.text.length > 2000) {
-      throw new TypeError("remember.text 必须为 1..2000 字符");
-    }
-    return { text: args.text.trim() };
-  }
-  if (name === "send_face") {
-    if (!Number.isInteger(args.faceId) || args.faceId < 0 || args.faceId > 5000) {
-      throw new TypeError("send_face.faceId 必须是 0..5000 的整数");
-    }
-    return { faceId: args.faceId };
-  }
-  if (name === "send_image") {
-    if (!validHttpsUrl(args.url)) {
-      throw new TypeError("send_image.url 必须是合法 HTTPS URL");
-    }
-    return { url: args.url };
-  }
-  if (name === "sticker_catalog") {
-    return {};
-  }
-  if (name === "send_sticker") {
-    const result = {};
-    if (args.mood !== undefined) {
-      if (typeof args.mood !== "string" || !args.mood.trim() || args.mood.length > 30) {
-        throw new TypeError("send_sticker.mood 必须为 1..30 字符");
-      }
-      result.mood = args.mood.trim();
-    }
-    if (args.id !== undefined) {
-      if (typeof args.id !== "string" || !args.id.trim() || args.id.length > 40) {
-        throw new TypeError("send_sticker.id 必须为 1..40 字符");
-      }
-      result.id = args.id.trim();
-    }
-    return result;
-  }
-  if (name === "like") {
-    const times = args.times ?? 1;
-    if (
-      typeof args.userId !== "string" ||
-      !/^\d+$/.test(args.userId.trim()) ||
-      !Number.isInteger(times) ||
-      times < 1 ||
-      times > 10
-    ) {
-      throw new TypeError("like 参数无效");
-    }
-    return { userId: args.userId.trim(), times };
-  }
-  if (name === "publish_qzone") {
-    if (typeof args.text !== "string" || !args.text.trim() || args.text.length > 5000) {
-      throw new TypeError("publish_qzone.text 必须为 1..5000 字符");
-    }
-    const images = args.images ?? [];
-    if (
-      !Array.isArray(images) ||
-      images.length > 4 ||
-      !images.every(validHttpsUrl)
-    ) {
-      throw new TypeError("publish_qzone.images 必须是最多 4 个 HTTPS URL");
-    }
-    return { text: args.text.trim(), images: [...images] };
-  }
-  throw new TypeError(`未知工具：${name}`);
 }
 
 export class Engine {
@@ -1410,31 +1114,13 @@ export class Engine {
   }
 
   _toolsFor(event, config, scope = null) {
-    const webSearchProvider = scope?.webSearch ?? this.webSearch;
-    const webSearchEnabled =
-      Boolean(webSearchProvider) && config?.webSearch?.enabled !== false;
-    const tools = TOOL_DEFINITIONS.filter((tool) => {
-      if (["send_face", "send_image"].includes(tool.function.name)) {
-        return event.channel === "local" || event.channel === "onebot";
-      }
-      if (tool.function.name === "like") return event.channel === "onebot";
-      if (tool.function.name === "publish_qzone") return event.channel !== "qq";
-      if (tool.function.name === "web_search") {
-        return webSearchEnabled && config?.webSearch?.searchEnabled !== false;
-      }
-      if (tool.function.name === "web_fetch") {
-        return webSearchEnabled && config?.webSearch?.fetchEnabled !== false;
-      }
-      return true;
+    return resolveTools({
+      event,
+      config,
+      scope,
+      stickers: this.stickers,
+      webSearch: scope?.webSearch ?? this.webSearch,
     });
-    if (
-      this.stickers &&
-      (event.channel === "local" || event.channel === "onebot") &&
-      config?.stickers?.enabled !== false
-    ) {
-      tools.push(stickerCatalogTool(), stickerTool());
-    }
-    return tools;
   }
 
   async _runAI(event, config, historyOverride, options = {}) {
@@ -1821,19 +1507,7 @@ export class Engine {
         this._logWarning("记录已读上下文失败");
       }
     }
-    let messages = built.messages;
-    let historySpan = built.historySpan;
-    const faces = [];
-    const actionResults = [];
     const inputImages = this._images(event);
-    const replyImages = [];
-    let stickerSent = false;
-    let stickerCatalogLoaded = false;
-    let rememberedThisTurn = false;
-    let toolCalls = 0;
-    let webCalls = 0;
-    let recallUsed = false;
-    let webUsed = false;
     const maxToolCalls = boundedInteger(
       config.maxToolCallsPerTurn,
       DEFAULT_MAX_TOOL_CALLS_PER_TURN,
@@ -1850,194 +1524,133 @@ export class Engine {
       ),
     );
     const execution = { attempted: false, succeeded: false };
-
-    for (let round = 0; round < maxToolCalls + 1; round += 1) {
-      if (signal?.aborted) throw cancelledError();
-      const fitted = fitChatMessages({
-        messages,
+    // 工具清单、参数校验与执行都在 chat/tools.js；这里只注入本次可信
+    // AccessContext、原来源快照与宿主能力，不重新捕获权限或改写来源。
+    const runtime = createToolRuntime({
+      event,
+      config,
+      access,
+      signal,
+      conversationKey,
+      stickers: this.stickers,
+      webSearch,
+      readAllowed,
+      explicitWebSearch:
+        event.scope !== "group" || this._explicitWebSearchRequest(event.text),
+      incomingSticker,
+      explicitSticker,
+      sourceSnapshot,
+      limits: { maxToolCalls, maxWebCalls },
+      execution,
+      hooks: {
+        recall: (args) =>
+          this._recall({
+            event,
+            memoryKey,
+            conversationKey,
+            config,
+            args,
+            access,
+          }),
+        mergeEvidence: this.readGate
+          ? (base, extra) => this.readGate.mergeSnapshots(base, extra)
+          : undefined,
+        remember: ({ args, readAllowed: memoryWritable }) =>
+          this._rememberFromTool({
+            event,
+            config,
+            memoryKey,
+            args,
+            access,
+            readAllowed: memoryWritable,
+            scope,
+          }),
+        planAction: ({ action, params, sourceSnapshot: snapshot }) =>
+          this._runExternalAction({
+            event,
+            action,
+            params,
+            execution,
+            scope,
+            access,
+            sourceSnapshot: snapshot,
+          }),
+      },
+    });
+    const { faces, images: replyImages, actionResults } = runtime.state;
+    const session = createGenerationSession({
+      messages: built.messages,
+      historySpan: built.historySpan,
+      requestChars: built.stats.requestChars,
+    });
+    const chatFn =
+      scope && typeof scope.chat === "function" ? scope.chat : this.chat;
+    let generated;
+    try {
+      generated = await generateReply({
+        chat: chatFn,
+        chatOptions: {
+          config: config.ai,
+          timeoutMs: 30000,
+          fetchImpl: this.services.fetchImpl,
+        },
+        imageUrls: inputImages,
+        session,
         tools: toolsForChat,
         maxChars: contextLimit,
-        historySpan,
+        maxToolCalls,
+        runtime,
+        logWarning: (message, error) => this._logWarning(message, error),
+        signal,
       });
-      if (!fitted.ok) {
+    } catch (error) {
+      if (isCancelled(error, signal)) throw error;
+      const blockedCode =
+        typeof error?.code === "string" &&
+        (error.code.startsWith("STAGE3_") ||
+          error.code === "DEBUG_SESSION_INVALID");
+      if (blockedCode) {
+        // 暂停/接管/恢复/调试失效等门禁错误不得用本地文案偷发。
         return {
           text: "",
           faces,
           images: replyImages,
           suppressed: true,
-          reason: "context_too_long",
-          contextRefs,
+          reason: error.code,
         };
       }
-      messages = fitted.messages;
-      historySpan = fitted.historySpan;
-      contextRefs.requestChars = fitted.size;
-      contextRefs.toolRounds = toolCalls;
-      let reply;
-      try {
-        const chatFn =
-          scope && typeof scope.chat === "function" ? scope.chat : this.chat;
-        reply = await chatFn({
-          config: config.ai,
-          messages,
-          imageUrls: round === 0 ? inputImages : [],
-          tools: toolsForChat,
-          timeoutMs: 30000,
-          fetchImpl: this.services.fetchImpl,
-          signal,
-        });
-      } catch (error) {
-        if (isCancelled(error, signal)) throw error;
-        const blockedCode =
-          typeof error?.code === "string" &&
-          (error.code.startsWith("STAGE3_") ||
-            error.code === "DEBUG_SESSION_INVALID");
-        if (blockedCode) {
-          // 暂停/接管/恢复/调试失效等门禁错误不得用本地文案偷发。
-          return {
-            text: "",
-            faces,
-            images: replyImages,
-            suppressed: true,
-            reason: error.code,
-          };
-        }
-        const dangerFallback =
-          !execution.attempted &&
-          support &&
-          (support.level === "ambiguous_danger" ||
-            support.level === "direct_danger") &&
-          typeof support.fallbackText === "string" &&
-          support.fallbackText.trim();
-        if (dangerFallback) {
-          const text = support.fallbackText.trim();
-          return {
-            text,
-            faces,
-            images: replyImages,
-            stickerOnly: false,
-            stage3Support: "local_fallback",
-            contextRefs,
-            turn: this._turnFor({
-              conversationKey,
-              stateKey,
-              userText: event.text,
-              assistantText: text,
-              memoryKey,
-              history,
-              config,
-              event,
-              explicitRemembered: rememberedThisTurn,
-              stateReview: null,
-              styleFlags: null,
-              access,
-              sourceSnapshot,
-              evidenceSnapshot,
-              evidenceKeys,
-              contextRefs,
-            }),
-          };
-        }
-        const vision =
-          inputImages.length > 0 && [400, 404, 415, 422].includes(error?.status);
-        const result = {
-          text: execution.attempted
-            ? `外发操作${execution.succeeded ? "已经执行" : "结果不确定"}，为防止重复，本次请求不会再次执行。请先在 QQ 端检查状态。`
-            : vision
-              ? "当前 AI 模型似乎不支持图片输入。可以换用支持视觉的模型后再试；图片没有被下载到本地。"
-              : this._friendlyAIError(error),
-          faces,
-          images: replyImages,
-          stickerOnly: false,
-          ...(execution.attempted ? { actionExecuted: true } : {}),
-        };
-        if (!execution.attempted) {
-          Object.defineProperty(result, TRANSIENT_RESULT, { value: true });
-        }
-        return result;
-      }
-
-      if (signal?.aborted) throw cancelledError();
-      messages.push(reply.rawMessage);
-      if (!reply.toolCalls.length) {
-        const modelText = reply.content.trim();
-        const draftText =
-          modelText || actionResults.join("\n") || "我暂时没有可回复的内容。";
-        const actionExecuted =
-          toolCalls > 0 || execution.attempted || Boolean(event.qzoneCommentResult);
-        const silenceAllowed =
-          !actionExecuted &&
-          support?.style?.noDeliberateSilence !== true &&
-          this._silenceAllowed(event);
-        const previousStyle = shortState?.styleMetrics ?? {};
-        const pendingStickerRepeat =
-          previousStyle.recent_sticker_repeat === true &&
-          previousStyle.sticker_repeat_surfaced !== true;
-        const styleFlags = buildStyleFlags(history, draftText, {
-          recentStickerRepeat:
-            stickerSent
-              ? previousStyle.sticker_sent === true
-              : pendingStickerRepeat,
-          stickerSent,
-          stickerRepeatSurfaced: !stickerSent && pendingStickerRepeat,
-          silenceAllowed,
-        });
-        const stateReview = actionExecuted
-          ? null
-          : await this._reviewReply({
-              event,
-              config,
-              draftText,
-              signal,
-              styleFlags,
-              scope,
-            });
-        const reviewed = this._reviewedReply(
-          stateReview,
-          draftText,
-          silenceAllowed,
-        );
-        if (signal?.aborted) throw cancelledError();
-        const text = reviewed.text;
-        const actionSideEffect =
-          execution.attempted ||
-          rememberedThisTurn ||
-          Boolean(event.qzoneCommentResult) ||
-          faces.length > 0 ||
-          replyImages.length > 0;
-        const pacing = this._pacingFor(event, {
-          toolUsed: toolCalls > 0,
-          webUsed,
-          recallUsed,
-        });
-        const stickerOnly =
-          stickerSent &&
-          !modelText &&
-          actionResults.every((item) => item.startsWith("已加入本次回复：表情包"));
+      contextRefs.requestChars = session.requestChars;
+      contextRefs.toolRounds = runtime.state.toolCalls;
+      sourceSnapshot = runtime.state.sourceSnapshot;
+      contextRefs.sourceSnapshot = sourceSnapshot;
+      const dangerFallback =
+        !execution.attempted &&
+        support &&
+        (support.level === "ambiguous_danger" ||
+          support.level === "direct_danger") &&
+        typeof support.fallbackText === "string" &&
+        support.fallbackText.trim();
+      if (dangerFallback) {
+        const text = support.fallbackText.trim();
         return {
           text,
           faces,
           images: replyImages,
-          stickerOnly,
-          ...pacing,
-          styleFlags,
-          ...(actionSideEffect ? { actionExecuted: true } : {}),
-          ...(reviewed.silent ? { suppressed: true, silent: true } : {}),
+          stickerOnly: false,
+          stage3Support: "local_fallback",
           contextRefs,
           turn: this._turnFor({
             conversationKey,
             stateKey,
             userText: event.text,
-            assistantText: reviewed.silent ? null : text,
+            assistantText: text,
             memoryKey,
             history,
             config,
             event,
-            explicitRemembered: rememberedThisTurn,
-            stateReview,
-            styleFlags,
-            pacing,
-            actionExecuted: actionSideEffect,
+            explicitRemembered: runtime.state.rememberedThisTurn,
+            stateReview: null,
+            styleFlags: null,
             access,
             sourceSnapshot,
             evidenceSnapshot,
@@ -2046,236 +1659,132 @@ export class Engine {
           }),
         };
       }
-
-      for (const call of reply.toolCalls) {
-        if (signal?.aborted) throw cancelledError();
-        let content;
-        try {
-          if (toolCalls >= maxToolCalls) {
-            throw new Error(`本轮工具调用次数已达上限（${maxToolCalls}）`);
-          }
-          toolCalls += 1;
-          const args = validateToolArguments(call.name, call.arguments);
-          if (call.name === "web_search" || call.name === "web_fetch") {
-            webUsed = true;
-            if (webCalls >= maxWebCalls) {
-              throw new Error(`本轮联网调用次数已达上限（${maxWebCalls}）`);
-            }
-            webCalls += 1;
-            if (!webSearch || config.webSearch?.enabled === false) {
-              throw new Error("联网搜索未启用或不可用");
-            }
-            if (call.name === "web_search" && config.webSearch?.searchEnabled === false) {
-              throw new Error("联网 Search 已关闭");
-            }
-            if (call.name === "web_fetch" && config.webSearch?.fetchEnabled === false) {
-              throw new Error("联网 Fetch 已关闭");
-            }
-            if (
-              event.scope === "group" &&
-              !this._explicitWebSearchRequest(event.text)
-            ) {
-              throw new Error("群聊里只有用户明确要求搜索时才联网");
-            }
-            if (call.name === "web_search") {
-              const configuredMax = Number.isInteger(config.webSearch?.maxResults)
-                ? config.webSearch.maxResults
-                : 5;
-              const result = await webSearch.search({
-                query: args.query,
-                count: Math.min(args.count, configuredMax),
-                oriQuestion: event.text,
-                signal,
-              });
-              content = result.found
-                ? result
-                : {
-                    ...result,
-                    hint: "没有搜到相关结果。请如实说没查到，不要猜测或编造。",
-                  };
-            } else {
-              content = await webSearch.fetch({ url: args.url, signal });
-            }
-          } else if (call.name === "recall") {
-            recallUsed = true;
-            content = await this._recall({
-              event,
-              memoryKey,
-              conversationKey,
-              config,
-              args,
-              access,
-            });
-            if (content && typeof content === "object" && content.__sourceSnapshot) {
-              sourceSnapshot = this.readGate.mergeSnapshots(
-                sourceSnapshot,
-                content.__sourceSnapshot,
-              );
-            }
-          } else if (call.name === "remember") {
-            const stage3LearnAllowed = !scope
-              ? true
-              : await this._stage3CanLearn({ scope, supportLocal: false });
-            if (!stage3LearnAllowed) {
-              content = {
-                ok: false,
-                error: "当前处于调试或来源已失效，本次不写入长期记忆。",
-              };
-            } else if (!readAllowed) {
-              content = { ok: false, error: "当前没有写入记忆的权限。" };
-            } else {
-              const audience = this.readGate
-                ? this.readGate.audienceFor(access)
-                : { kind: "none" };
-              const memory = await this._rememberWithEvidence(memoryKey, args.text, {
-                type: "fact",
-                importance: 9,
-                source: "tool",
-                access,
-                audience,
-                maxMemories: config.memory?.maxPerKey ?? 50,
-                event,
-                sourceEventIds: eventSourceIds(event),
-              });
-              rememberedThisTurn = Boolean(memory?.id);
-              content = memory?.id
-                ? { ok: true, id: memory.id, status: memory.status ?? "confirmed" }
-                : { ok: false, error: "没有可核验的来源，未保存这条记忆。" };
-            }
-            if (stage3LearnAllowed) {
-              actionResults.push("已写入一条长期记忆。");
-            }
-          } else if (call.name === "send_face") {
-            if (event.channel !== "local" && event.channel !== "onebot") {
-              throw new Error("当前通道不支持发送表情");
-            }
-            faces.push(args.faceId);
-            content = { ok: true, appliedToReply: true, faceId: args.faceId };
-            actionResults.push(`已加入本次回复：表情 ${args.faceId}。`);
-          } else if (call.name === "send_image") {
-            if (event.channel !== "local" && event.channel !== "onebot") {
-              throw new Error("当前通道不支持发送图片");
-            }
-            if (replyImages.length >= 4) {
-              throw new Error("本次回复最多加入 4 张图片");
-            }
-            replyImages.push(args.url);
-            content = { ok: true, appliedToReply: true, url: args.url };
-            actionResults.push("已加入本次回复：图片。");
-          } else if (call.name === "sticker_catalog") {
-            if (!this.stickers || typeof this.stickers.allTags !== "function") {
-              throw new Error("本地表情库不可用");
-            }
-            const catalog = await this.stickers.allTags({ access });
-            stickerCatalogLoaded = true;
-            content = {
-              ok: true,
-              count: catalog.count,
-              tags: catalog.tags,
-              hint: "从这些标签里挑一个作为 mood，再调用 send_sticker。",
-            };
-          } else if (call.name === "send_sticker") {
-            if (event.channel !== "local" && event.channel !== "onebot") {
-              throw new Error("当前通道不支持发送表情包");
-            }
-            if (replyImages.length >= 4) {
-              throw new Error("本次回复最多加入 4 张图片");
-            }
-            if (stickerSent) throw new Error("本次回复已经发过表情包");
-            if (!this.stickers || typeof this.stickers.claim !== "function") {
-              throw new Error("本地表情库不可用");
-            }
-            if (!explicitSticker && !incomingSticker && !stickerCatalogLoaded) {
-              const catalog = await this.stickers.allTags({ access });
-              stickerCatalogLoaded = true;
-              content = {
-                ok: false,
-                reason: "need_catalog",
-                error: "主动发表情前要先看全部标签。",
-                count: catalog.count,
-                tags: catalog.tags,
-                hint: "从这些标签里挑一个作为 mood，再调用 send_sticker。",
-              };
-            } else {
-              const claimed = await this.stickers.claim({
-                conversationKey,
-                explicit: explicitSticker,
-                allowFallback: incomingSticker || explicitSticker,
-                mood: args.mood,
-                id: args.id,
-                config,
-                access,
-              });
-              if (!claimed.ok) {
-                content = {
-                  ok: false,
-                  error: claimed.message ?? "现在不适合发表情",
-                  reason: claimed.reason,
-                  availableTags: claimed.tags ?? [],
-                };
-              } else {
-                replyImages.push(claimed.dataUrl);
-                stickerSent = true;
-                content = {
-                  ok: true,
-                  appliedToReply: true,
-                  id: claimed.entry.id,
-                  summary: claimed.entry.summary,
-                  tags: claimed.entry.tags,
-                };
-                actionResults.push(`已加入本次回复：表情包（${claimed.entry.summary}）。`);
-              }
-            }
-          } else if (call.name === "like") {
-            content = await this._runExternalAction(
-              event,
-              "like",
-              () => this.services.like(args.userId, args.times),
-              execution,
-              { targetUserId: args.userId },
-              scope,
-            );
-            actionResults.push("已提交点赞操作。");
-          } else if (call.name === "publish_qzone") {
-            content = await this._runExternalAction(
-              event,
-              "publish_qzone",
-              () =>
-                this.services.publishQzone(args.text, {
-                  images: args.images,
-                  sourceKeys: sourceSnapshot?.keys ?? [],
-                  routeId: access?.routeId ?? null,
-                  verify: () => this._commitAccessCurrent(event, access, sourceSnapshot),
-                }),
-              execution,
-              { text: args.text },
-              scope,
-            );
-            actionResults.push("已提交空间动态。");
-          }
-        } catch (error) {
-          if (isCancelled(error, signal)) throw error;
-          const webError = call.name === "web_search" || call.name === "web_fetch";
-          if (webError) {
-            this._logWarning("联网搜索失败，按未找到处理", error);
-          }
-          content = {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-            ...(webError
-              ? {
-                  hint: "联网没有完成。请直接告诉用户没查到，不要播报技术错误或搜索过程。",
-                }
-              : {}),
-          };
-        }
-        messages.push({
-          role: "tool",
-          tool_call_id: call.id,
-          content: JSON.stringify(content),
-        });
+      const vision =
+        inputImages.length > 0 && [400, 404, 415, 422].includes(error?.status);
+      const result = {
+        text: execution.attempted
+          ? `外发操作${execution.succeeded ? "已经执行" : "结果不确定"}，为防止重复，本次请求不会再次执行。请先在 QQ 端检查状态。`
+          : vision
+            ? "当前 AI 模型似乎不支持图片输入。可以换用支持视觉的模型后再试；图片没有被下载到本地。"
+            : this._friendlyAIError(error),
+        faces,
+        images: replyImages,
+        stickerOnly: false,
+        ...(execution.attempted ? { actionExecuted: true } : {}),
+      };
+      if (!execution.attempted) {
+        Object.defineProperty(result, TRANSIENT_RESULT, { value: true });
       }
+      return result;
     }
+
+    contextRefs.requestChars = session.requestChars;
+    contextRefs.toolRounds = runtime.state.toolCalls;
+    sourceSnapshot = runtime.state.sourceSnapshot;
+    contextRefs.sourceSnapshot = sourceSnapshot;
+    if (generated.status === "context_too_long") {
+      return {
+        text: "",
+        faces,
+        images: replyImages,
+        suppressed: true,
+        reason: "context_too_long",
+        contextRefs,
+      };
+    }
+    const stickerSent = runtime.state.stickerSent;
+    const rememberedThisTurn = runtime.state.rememberedThisTurn;
+    const toolCalls = runtime.state.toolCalls;
+    const webUsed = runtime.state.webUsed;
+    const recallUsed = runtime.state.recallUsed;
+    if (generated.status === "final") {
+      const modelText = generated.modelText;
+      const draftText =
+        modelText || actionResults.join("\n") || "我暂时没有可回复的内容。";
+      const actionExecuted =
+        toolCalls > 0 || execution.attempted || Boolean(event.qzoneCommentResult);
+      const silenceAllowed =
+        !actionExecuted &&
+        support?.style?.noDeliberateSilence !== true &&
+        this._silenceAllowed(event);
+      const previousStyle = shortState?.styleMetrics ?? {};
+      const pendingStickerRepeat =
+        previousStyle.recent_sticker_repeat === true &&
+        previousStyle.sticker_repeat_surfaced !== true;
+      const styleFlags = buildStyleFlags(history, draftText, {
+        recentStickerRepeat: stickerSent
+          ? previousStyle.sticker_sent === true
+          : pendingStickerRepeat,
+        stickerSent,
+        stickerRepeatSurfaced: !stickerSent && pendingStickerRepeat,
+        silenceAllowed,
+      });
+      const stateReview = actionExecuted
+        ? null
+        : await this._reviewReply({
+            event,
+            config,
+            draftText,
+            signal,
+            styleFlags,
+            scope,
+          });
+      const reviewed = this._reviewedReply(
+        stateReview,
+        draftText,
+        silenceAllowed,
+      );
+      if (signal?.aborted) throw cancelledError();
+      const text = reviewed.text;
+      const actionSideEffect =
+        execution.attempted ||
+        rememberedThisTurn ||
+        Boolean(event.qzoneCommentResult) ||
+        faces.length > 0 ||
+        replyImages.length > 0;
+      const pacing = this._pacingFor(event, {
+        toolUsed: toolCalls > 0,
+        webUsed,
+        recallUsed,
+      });
+      const stickerOnly =
+        stickerSent &&
+        !modelText &&
+        actionResults.every((item) => item.startsWith("已加入本次回复：表情包"));
+      return {
+        text,
+        faces,
+        images: replyImages,
+        stickerOnly,
+        ...pacing,
+        styleFlags,
+        ...(actionSideEffect ? { actionExecuted: true } : {}),
+        ...(reviewed.silent ? { suppressed: true, silent: true } : {}),
+        contextRefs,
+        turn: this._turnFor({
+          conversationKey,
+          stateKey,
+          userText: event.text,
+          assistantText: reviewed.silent ? null : text,
+          memoryKey,
+          history,
+          config,
+          event,
+          explicitRemembered: rememberedThisTurn,
+          stateReview,
+          styleFlags,
+          pacing,
+          actionExecuted: actionSideEffect,
+          access,
+          sourceSnapshot,
+          evidenceSnapshot,
+          evidenceKeys,
+          contextRefs,
+        }),
+      };
+    }
+
+
     if (signal?.aborted) throw cancelledError();
     const text = actionResults.join("\n") || "工具调用次数已达到上限，请稍后再试。";
     const stickerOnly =
@@ -2338,7 +1847,16 @@ export class Engine {
     };
   }
 
-  async _runExternalAction(event, action, invoke, execution, details = {}, scope = null) {
+  async _runExternalAction({
+    event,
+    action,
+    params,
+    execution,
+    scope = null,
+    access = null,
+    sourceSnapshot = null,
+  }) {
+    if (!isPlainObject(params)) throw new TypeError("外发参数必须是对象");
     const config = scope?.config ?? (await this.getConfig());
     if (!this._allowedConversation(event, config.policy)) {
       throw new Error("当前用户或会话不在允许名单内");
@@ -2362,7 +1880,7 @@ export class Engine {
     if (
       action === "publish_qzone" &&
       !config.qzone.autoPublish &&
-      !this._explicitPublishRequest(`${event.text}\n${details.text ?? ""}`)
+      !this._explicitPublishRequest(`${event.text}\n${params.text ?? ""}`)
     ) {
       throw new Error("用户没有明确要求发布空间动态");
     }
@@ -2375,14 +1893,39 @@ export class Engine {
     if (
       action === "like" &&
       policy.allowedUsers.length > 0 &&
-      !policy.allowedUsers.includes(details.targetUserId)
+      !policy.allowedUsers.includes(params.userId)
     ) {
       throw new Error("点赞目标不在允许用户名单内");
     }
-
+    const invoke = () => {
+      if (action === "like") {
+        return this.services.like(params.userId, params.times);
+      }
+      if (action === "publish_qzone") {
+        return this.services.publishQzone(params.text, {
+          images: params.images,
+          sourceKeys: sourceSnapshot?.keys ?? [],
+          routeId: access?.routeId ?? null,
+          verify: () => this._commitAccessCurrent(event, access, sourceSnapshot),
+        });
+      }
+      throw new Error(`未知外发动作：${String(action)}`);
+    };
+    if (scope && typeof scope.planSideEffect === "function") {
+      // 受检查计划：在 Hub 内用父候选作用域复查来源/权限/暂停/平台/恢复门后，
+      // 再执行同一份受限业务调用；返回的值就是真实执行结果，计划本身不算成功。
+      return scope.planSideEffect({ action, params }, () =>
+        this._executeExternalAction({ action, invoke, execution, config, event }),
+      );
+    }
     if (scope && typeof scope.beforeSideEffect === "function") {
       await scope.beforeSideEffect();
     }
+    return this._executeExternalAction({ action, invoke, execution, config, event });
+  }
+
+  async _executeExternalAction({ action, invoke, execution, config, event }) {
+    const policy = config.policy;
     const actor = safeKey([event.channel, event.userId]);
     const now = Date.now();
     const last = this._lastActionAt.get(actor) ?? 0;
@@ -2412,6 +1955,47 @@ export class Engine {
     }
     execution.succeeded = true;
     return { ok: true, result: result ?? null };
+  }
+
+  async _rememberFromTool({ event, config, memoryKey, args, access, readAllowed, scope }) {
+    const stage3LearnAllowed = !scope
+      ? true
+      : await this._stage3CanLearn({ scope, supportLocal: false });
+    if (!stage3LearnAllowed) {
+      return {
+        content: {
+          ok: false,
+          error: "当前处于调试或来源已失效，本次不写入长期记忆。",
+        },
+        remembered: false,
+        noted: false,
+      };
+    }
+    if (!readAllowed) {
+      return {
+        content: { ok: false, error: "当前没有写入记忆的权限。" },
+        remembered: false,
+        noted: true,
+      };
+    }
+    const audience = this.readGate ? this.readGate.audienceFor(access) : { kind: "none" };
+    const memory = await this._rememberWithEvidence(memoryKey, args.text, {
+      type: "fact",
+      importance: 9,
+      source: "tool",
+      access,
+      audience,
+      maxMemories: config.memory?.maxPerKey ?? 50,
+      event,
+      sourceEventIds: eventSourceIds(event),
+    });
+    return {
+      content: memory?.id
+        ? { ok: true, id: memory.id, status: memory.status ?? "confirmed" }
+        : { ok: false, error: "没有可核验的来源，未保存这条记忆。" },
+      remembered: Boolean(memory?.id),
+      noted: true,
+    };
   }
 
   _turnFor({

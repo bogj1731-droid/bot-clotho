@@ -214,6 +214,8 @@ function ownError(error) {
   return error;
 }
 
+const SIDE_EFFECT_ACTIONS = new Set(["like", "publish_qzone"]);
+
 export class Stage3Hub {
   #actions;
   #budgetedChat;
@@ -236,6 +238,8 @@ export class Stage3Hub {
   #byDedupe = new Map();
   #outcomes = new Map();
   #inflight = new Set();
+  // 本 Hub 签发的作用域；平台外发计划只接受这些作用域，避免伪造计划绕过来源。
+  #scopes = new WeakSet();
   // 真实同 route 占用计数：候选从取得本地执行机会到 ActionService.run 结算
   // 期间都占住 route；abort 后即使业务已完成，也要等动作真正结算才释放。
   #routeInflight = new Map();
@@ -606,6 +610,43 @@ export class Stage3Hub {
     }
   }
 
+  // 平台外发的受检查计划入口：只在候选自身作用域内复查治理门并调用业务方法。
+  // 不复用第二套队列/预算/权限库；计划被接受不等于成功，invoke 的真实回执
+  // 才决定结果，调用方不得在未拿到回执时宣称已发送。
+  async executeSideEffectPlan(scope, plan = {}, invoke) {
+    if (!this.#scopes.has(scope)) {
+      throw new Stage3Error("STAGE3_BLOCKED", "副作用计划必须来自本 Hub 签发的作用域");
+    }
+    if (typeof invoke !== "function") {
+      throw new TypeError("副作用计划需要执行函数");
+    }
+    if (!isPlainObject(plan)) {
+      throw new TypeError("副作用计划必须是普通对象");
+    }
+    if (this.#closed) {
+      throw new Stage3Error("STAGE3_CANCELLED", "阶段3已关闭，拒绝副作用");
+    }
+    if (!isPlainObject(scope.origin)) {
+      throw new Stage3Error("STAGE3_BLOCKED", "副作用计划缺少可信来源");
+    }
+    const { action } = plan;
+    if (!SIDE_EFFECT_ACTIONS.has(action)) {
+      throw new Stage3Error("STAGE3_BLOCKED", `不支持的外发计划：${String(action)}`);
+    }
+    if (scope.signal?.aborted) {
+      throw new Stage3Error("STAGE3_CANCELLED", "作用域已取消");
+    }
+    // 计划只携带受限业务参数；route/source/access 一律取自已冻结的 origin，
+    // 调用方不能借计划自行扩权或改写来源。
+    const params = isPlainObject(plan.params)
+      ? Object.freeze({ ...plan.params })
+      : Object.freeze({});
+    // 与普通副作用同一套复查：钩子（取消/takeover）→ 暂停/封禁/debug/来源/权限版本。
+    await scope.beforeSideEffect();
+    await this.#assertSideEffectReady(scope.origin, action);
+    return invoke({ action, params });
+  }
+
   async cancelForDebug({ sessionId = null, scope = null, reason = "debug_stop" } = {}) {
     if (!isNonEmptyString(sessionId) && !isPlainObject(scope)) {
       throw new TypeError("cancelForDebug 需要 sessionId 或 scope");
@@ -970,7 +1011,7 @@ export class Stage3Hub {
         throw mapHookError(error);
       }
     };
-    return {
+    const scope = {
       origin,
       config: origin.config,
       signal,
@@ -998,7 +1039,11 @@ export class Stage3Hub {
         }
       },
       canLearn: () => this.canLearn(origin),
+      planSideEffect: (plan, invoke) =>
+        this.executeSideEffectPlan(scope, plan, invoke),
     };
+    this.#scopes.add(scope);
+    return scope;
   }
 
   async #assertOriginCurrent(origin) {
@@ -1046,6 +1091,40 @@ export class Stage3Hub {
       ) {
         throw new Stage3Error("STAGE3_BLOCKED", "身份/权限版本已变化");
       }
+    }
+  }
+
+  // 计划执行的额外真实门：恢复治理、平台就绪与平台/动作一致性。
+  // 暂停/封禁/debug/来源/权限版本已由 #assertOriginCurrent 复查，不在此重复。
+  async #assertSideEffectReady(origin, action) {
+    if (this.#isRestoreReady) {
+      let ready = false;
+      try {
+        ready = (await this.#isRestoreReady()) === true;
+      } catch {
+        ready = false;
+      }
+      if (!ready) {
+        throw new Stage3Error("STAGE3_BLOCKED", "恢复治理未完成，拒绝外发操作");
+      }
+    }
+    if (this.#isPlatformReady && origin.route) {
+      let ready = false;
+      try {
+        ready = (await this.#isPlatformReady(origin.route)) === true;
+      } catch {
+        ready = false;
+      }
+      if (!ready) {
+        throw new Stage3Error("STAGE3_BLOCKED", "平台当前不可用，拒绝外发操作");
+      }
+    }
+    const platform = origin.route?.platform ?? null;
+    if (action === "like" && platform !== "onebot") {
+      throw new Stage3Error("STAGE3_BLOCKED", "点赞仅支持 OneBot 通道");
+    }
+    if (action === "publish_qzone" && platform === "qq") {
+      throw new Stage3Error("STAGE3_BLOCKED", "官方 QQ 通道不支持发布空间动态");
     }
   }
 

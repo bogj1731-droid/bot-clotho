@@ -1,10 +1,10 @@
-# 阶段4：授权上下文与有限字符预算（4A）
+# 阶段4：授权上下文与受检外发计划（4A+4B）
 
 ## 当前状态（2026-11-13）
 
-本批只完成 4A：从 `Engine` 抽出了真实授权 history/context 的构建与字符预算，并由真实 `Engine.handle` 调用点消费。4B（工具计划/生成重构）、4C（人格包/审校默认）、4D（记忆与 host 适配）尚未实施，不能据本文宣称阶段4完成。
+4A+4B 已完成：4A 从 `Engine` 抽出真实授权 history/context 的构建与字符预算；4B 把工具清单/执行器与有界生成环抽到 `src/chat/tools.js`、`src/chat/generate.js`，把 `like`/`publish_qzone` 改为经 `Stage3Hub.executeSideEffectPlan` 复查后执行的计划，`Engine` 保留提交、投递与策略兼容协调。4C（人格包/审校默认）、4D（记忆与 host 适配）尚未实施，不能据本文宣称阶段4或整站完成。
 
-未启动真实服务、真实 QQ 或付费 AI；未跑全量 `npm test` / `npm run check`（按约定留到阶段末各一次）。本批测试使用合成 SQLite、真实 `Store`/`GovernanceHub`/`ReadGate`/`Engine` 链和假模型，只验证请求构造与提交门，不验证供应商或平台端到端。基线为 `7c85b0a`。
+4B 基于 S4A 交付 `b78669c`，4B 改动尚未提交。未启动真实服务、真实 QQ 或付费 AI；未跑全量 `npm test` / `npm run check`（按约定留到阶段末各一次）。测试使用合成 SQLite、真实 `Store`/`Stage3Hub`/`ActionService`/`Engine` 链与假模型、假平台服务，只验证请求构造、工具计划与执行门，不验证供应商或平台端到端。4A 基线为 `7c85b0a`。
 
 ## 本批落点
 
@@ -15,6 +15,16 @@
 | `src/config.js` | `ai.contextMaxChars` 默认 32000，整数范围 8000–128000 |
 | `src/engine.js` | `_runAI` 用 `buildContext` 生成实际 messages；每次 chat（含工具环）前 `fitChatMessages`；`_reviewReply` 使用同一上限；`contextRefs` 随 reply/turn 进入既有提交链 |
 | `test/stage4-context.test.js` | 7 项定向测试（真实链、零条数上限、群发言者、工具环、超限、撤销、配置范围） |
+
+### 4B 落点（本批新增/改动）
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/chat/tools.js` | 唯一工具定义/参数校验/通道与配置过滤；`createToolRuntime` 执行 web/recall/remember/回复装配/平台计划，只返回有界结果与状态，不写历史、关系分或直接调平台 |
+| `src/chat/generate.js` | 有界生成环：每轮 `fitChatMessages` 同一字符上限、AI 调用、工具结果回灌；只返回 `final`/`exhausted`/`context_too_long` 草稿状态 |
+| `src/hub/stage3.js` | `executeSideEffectPlan`：仅接受本 Hub 签发的作用域；复查取消/暂停/route/来源/恢复/平台门后执行受限业务调用；scope 暴露 `planSideEffect` |
+| `src/engine.js` | `_runAI` 组装 runtime/session 并调用新生成环；`_rememberFromTool` 保持学习门/证据/受众；`_runExternalAction` 保留策略/白名单/冷却并生成计划；`_executeExternalAction` 只跑真实调用与回执判定 |
+| `test/stage4-generate.test.js` | 10 项定向测试（工具清单/校验、两轮同限、必需超限零调用、未知工具、remember 门、Hub like 计划、暂停、来源失效、publish unknown 不伪成功） |
 
 ### 接口
 
@@ -36,6 +46,29 @@
 `routeId`、`accessPurpose`、`identityVersion`、`permissionVersion`、`sourceEventIds`、`sourceSnapshot`、`evidenceSnapshot`、`contextMaxChars`、`requestChars`、`historyLimit`、`historyMessages`、`historyCount`、`toolRounds`、`tooLong`。
 
 `contextRefs.sourceSnapshot` 是构建时用被实际保留的历史、记忆、artifact 与来源事件合并出的快照；提交仍使用既有 `turn.sourceSnapshot` / `_commitAccessCurrent`，不在提交时重取当前版本洗白旧任务。
+
+### 4B 接口
+
+`src/chat/tools.js`：
+
+- `resolveTools({ event, config, scope, stickers, webSearch })`：按通道/配置返回原有工具清单（web、recall、remember、回复装配、贴纸、`like`、`publish_qzone`），不新增供应商或平台能力。
+- `validateToolArguments(name, args)`：沿用原有参数规则；未知工具抛 `未知工具：<name>`，非法参数抛最小 `TypeError`。
+- `createToolRuntime({ event, config, access, signal, conversationKey, stickers, webSearch, readAllowed, explicitWebSearch, incomingSticker, explicitSticker, limits, execution, sourceSnapshot, hooks })`：返回 `{ run(call), state }`；`state` 含 `toolCalls`、`webCalls`、`recallUsed`、`webUsed`、`stickerSent`、`stickerCatalogLoaded`、`rememberedThisTurn`、`faces`、`images`、`actionResults`、`sourceSnapshot`、`execution`。`recall` 用固定 access；`remember` 交给注入的学习门/证据/受众钩子；`like`/`publish_qzone` 只调用注入的 `planAction`，没有计划入口时返回错误。
+
+`src/chat/generate.js`：
+
+- `createGenerationSession({ messages, historySpan, requestChars })`：保存跨轮 messages，`historySpan` 保留 `{ start, end }` 以便每轮仍能丢弃可选历史。
+- `generateReply({ chat, chatOptions, imageUrls, session, tools, maxChars, maxToolCalls, runtime, logWarning, signal })`：每轮 fit → chat → 回灌 tool 结果；返回 `{ status: "final", modelText, requestChars, rounds }`、`{ status: "exhausted", ... }` 或 `{ status: "context_too_long", ... }`；超限的请求不发给模型，工具异常只转成有界 tool 内容。
+
+`src/hub/stage3.js`：
+
+- `scope.planSideEffect(plan, invoke)`：引擎提交外发意图的唯一入口；`plan = { action, params }`，action 仅允许 `like`/`publish_qzone`。
+- `Stage3Hub.executeSideEffectPlan(scope, plan, invoke)`：校验作用域确由本 Hub 签发、未关闭/取消，冻结 `params`；执行 `scope.beforeSideEffect()`（原 hooks 与来源/暂停/route/debug 复查）及恢复/平台/通道门后才调用 `invoke`。拒绝抛既有 `Stage3Error` 码；不新建队列、不重试、不把计划接受当真实回执。
+
+`Engine`：
+
+- 保留 `handle`、`commitTurn`、`commitDeliveredTurn`、`beforeDelivery`、`flushMemory`、`_reviewReply`、`_turnFor` 与 `contextRefs`；`_runAI` 只负责组装授权上下文、runtime/session、调用生成环与既有审校/装配。
+- `turn.sourceSnapshot` 仍来自构建时快照；`publish_qzone` 的 `verify` 仍用该快照/access 复检。旧 `Engine` 中直接调用 AI/工具的代码已删除，不再保留第二套工具环。
 
 ## 计数与裁剪规则
 
@@ -62,12 +95,16 @@
 - `node --test test/stage4-context.test.js`：7 项通过、0 失败。覆盖真实 Engine+Hub+Store 链消费 refs、`historyMessages=0` + 14 条长历史仍 ≤8000、群两条不同 sender/replyTo/源 ID、工具结果增长后两次请求都 ≤8000、9000 字必需输入零调用且账本不变、来源撤销后 `turn.stale` 且无 assistant、`ai.contextMaxChars` 默认值与 8000..128000 校验。
 - 既有定向：`core`、`reply-flow`、`integration-wiring`、`stage3-conversation`、`stage3-runtime-context`、`stage3-runtime-budget`、`stage3-learning`、`memory`、`conversation-state`、`user-understanding`、`web-search` 共 158 项通过；另单独跑 `read-engine` 2 项通过。`historyMessages` 过滤的 1 项与 core 整文件重叠，不重复计入。
 - 初始失败与修正：测试最初把 `permissionVersion` 当成非零值、把来源快照 key 当成 ledger eventId；按实际契约改为整数断言与 `captureSnapshot` key 子集比较。未发生 sandbox/policy 权限拒绝。
+- 4B `node --check`：`src/chat/tools.js`、`src/chat/generate.js`、`src/hub/stage3.js`、`src/engine.js`、`test/stage4-generate.test.js` 均退出 0。
+- 4B `node --test test/stage4-generate.test.js`：10 项通过、0 失败。覆盖工具清单/参数校验、工具结果增长后两轮均 ≤8000 且正文截断、必需输入超限零调用、未知工具最小错误、`remember` 学习门关闭不写库、真实 `Stage3Hub` like 计划成功一次、暂停阻止旧计划、来源失效由 Hub 复查拒绝、`publish_qzone` unknown 不伪成功不重试。
+- 4B 既有定向：`core` 72、`stage4-context` 7、`read-engine` 2、`stage3-conversation` 9、`stage3-learning` 10、`stage3-proactive` 13、`memory`+`web-search` 17，均通过。`stage3-assembly`/`stage3-boundary-fixes` 在本地 00:2x 夜间运行时受既有 `STAGE3_SLEEP` 门影响大量 cancelled；固定白天时钟仅作佐证（boundary 5/5、assembly 前 5 项），不据此宣称整文件通过。
+- 4B 初始失败与修正：`stage4-context` 工具环用例发现 `createGenerationSession` 把 `historySpan` 当 number 保存，第二轮回退为 `context_too_long`；改为保留 `{start,end}` 后 7/7 通过。新测试的 `ActionService` 未固定 `now`，候选按真实时间过期、回复被抑制；与 Hub 使用同一固定 `now` 后 10/10 通过。未发生 sandbox/policy 权限拒绝。
 
-## 未验证与待 4B–4D
+## 未验证与待 4C–4D
 
-- 真实 DeepSeek/QQ/OneBot、部署、Windows/macOS 未验证；测试中的模型是假函数。
-- 4B：工具计划/选择、生成结果边界、重复预算与 host 适配尚未做；`_runAI` 工具环的接线点在当前 `src/engine.js` 的 `fitChatMessages` 调用与 `for (let round ...)` 循环。
+- 真实 DeepSeek/QQ/OneBot、部署、Windows/macOS 未验证；测试中的模型是假函数，`like`/`publishQzone` 是假服务。
 - 4C：人格包切换、审校默认值与行为文档尚未做。
 - 4D：增量记忆、日/周画像、host 单次计费与无新材料零调用尚未做。
+- `Stage3Hub.executeSideEffectPlan` 只覆盖既有 `like`/`publish_qzone` 两个动作；未新增表、队列或第二套预算。来源失效、暂停、平台/恢复门以假 readGate/假 `isPlatformReady` 验证，未做真实平台演练；计划接受不等于平台已发送。
 - Web 设置页没有 `ai.contextMaxChars` 表单，本批只支持配置文件与 API 校验。
-- `contextRefs` 只随 reply/turn 在内存中存在，不写入 SQLite；如后续需要审计持久化，应在 4B/4D 明确设计，不能把内存 refs 当已落盘事实。
+- `contextRefs` 只随 reply/turn 在内存中存在，不写入 SQLite；如后续需要审计持久化，应在 4D 明确设计，不能把内存 refs 当已落盘事实。
