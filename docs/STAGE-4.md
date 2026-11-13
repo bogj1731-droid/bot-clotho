@@ -1,10 +1,10 @@
-# 阶段4：对话、人格与记忆处理（4A–4D实现已接入；新增边界定向修复中）
+# 阶段4：对话、人格与记忆处理（4A–4D完成）
 
 ## 当前状态（2026-11-13）
 
-4A–4C 已完成：4A为真实授权history/context与字符预算，4B为工具/生成环及Hub受检动作计划；4C为人格数据包/每轮不可变快照、Alice兜底和默认cost模式（普通无工具聊天生成1次、额外审校/普通memory judge为0）。`Engine`仍保留实际提交、投递与策略兼容协调。4D-LEARNING 已把增量记忆、日/周画像和相关短期状态接入持久 SQLite 学习管线（材料登记、持久水位/作业、纠正版本、legacy 幂等导入）；4D-HOST 已把现有聊天、联网搜索、抓取、天气四类真实调用接入最小能力门面（`src/extensions/host.js`），统一取消/超时/usage/错误语义，生产路径经原有 scope/budgeted 包装后只做一次预算；天气 usage 明确 N/A，不伪造 token。真实平台未验证；约定的一次阶段末全量已通过，但新增边界核对发现的画像定时归属与周作业去重问题仍待定向修复，不能据本文宣称阶段4或整站完成。
+4A–4C 已完成：4A为真实授权history/context与字符预算，4B为工具/生成环及Hub受检动作计划；4C为人格数据包/每轮不可变快照、Alice兜底和默认cost模式（普通无工具聊天生成1次、额外审校/普通memory judge为0）。`Engine`仍保留实际提交、投递与策略兼容协调。4D-LEARNING 已把增量记忆、日/周画像和相关短期状态接入持久 SQLite 学习管线（材料登记、持久水位/作业、纠正版本、legacy 幂等导入）；4D-HOST 已把现有聊天、联网搜索、抓取、天气四类真实调用接入最小能力门面（`src/extensions/host.js`），统一取消/超时/usage/错误语义，生产路径经原有 scope/budgeted 包装后只做一次预算；天气 usage 明确 N/A，不伪造 token。真实平台未验证；约定的一次阶段末全量已通过；新增边界核对发现的画像定时归属（F1）与周作业持久去重（F2）已由独立新实例定向修复，并通过真实 Stage3Hub+合成 SQLite 的 5 项定向测试，父会话按证据行段核验通过，阶段4代码与约定验收已完成，不代表整站或真实上线已验证。子代理预算6/6，全部原生关闭；预算暂停后用户明确选择“修复结束后收尾”，未追加派发、第二次全量或第二轮review。
 
-4A提交`b78669c`、4B提交`4a1b2e6`；4C定向144/144（10新增、134相关既有）及受影响语法通过，既有assembly18/boundary5的夜间fixture时钟依赖已在测试内修正，未改生产休眠门。4D-LEARNING 定向146/146（14新增、132相关既有）；4D-HOST 定向4/4（新增`test/stage4-host.test.js`）及相关既有54/54，host 已实现。两个实现批次只做了定向自测；随后父会话约定的一次全量为651/651、check退出0，这是下述定向修复前的结果。人格选择/覆盖、默认行为变化及cost不再每轮做模型状态增量的取舍见[人格与质量说明](<STAGE4-PERSONA-QUALITY.md>)。未启动真实服务、真实QQ或付费AI；唯一一次新增边界核对正将两处画像整理问题交由新实例定向修复；不再次全量检查，也不增加第二轮模型review。以上测试使用合成SQLite、真实业务链及假模型/平台，不是供应商或平台端到端验证。4A基线为`7c85b0a`；下文4A/4B测试数字为各历史批次，不跨批相加。
+4A提交`b78669c`、4B提交`4a1b2e6`；4C定向144/144（10新增、134相关既有）及受影响语法通过，既有assembly18/boundary5的夜间fixture时钟依赖已在测试内修正，未改生产休眠门。4D-LEARNING 定向146/146（14新增、132相关既有）；4D-HOST 定向4/4（新增`test/stage4-host.test.js`）及相关既有54/54，host 已实现。两个实现批次只做了定向自测；随后父会话约定的一次全量为651/651、check退出0，这是下述定向修复前的结果。人格选择/覆盖、默认行为变化及cost不再每轮做模型状态增量的取舍见[人格与质量说明](<STAGE4-PERSONA-QUALITY.md>)。未启动真实服务、真实QQ或付费AI；唯一一次新增边界核对发现的两处画像整理问题已由新实例定向修复（`test/stage4-final-fixes.test.js` 5/5）；修复后只重跑受影响定向，不再次全量检查，也不增加第二轮模型review。以上测试使用合成SQLite、真实业务链及假模型/平台，不是供应商或平台端到端验证。4A基线为`7c85b0a`；下文4A/4B测试数字为各历史批次，不跨批相加。
 
 ## 本批落点
 
@@ -177,11 +177,40 @@
 - 4D-HOST 相关既有定向：`weather`、`web-search`、`autonomy`、`budget`、`stage3-runtime-budget`、`stage3-assembly` 共 54/54。
 - 4D-HOST 初始失败与修正：天气 503 用例最初经 harness 的假天气 transport，`fetchImpl` 未生效导致 `ok=true`；改用注入真实 `fetchNanjingWeather` 的 host 后通过。`web-search.js` 首版参数内重名触发 `Identifier 'timeoutMs' has already been declared`（:168），改名内部变量后 `node --check` 通过。未发生 sandbox/policy 权限拒绝。
 
-## 未验证与待阶段末验证
+## 4D 新增边界定向修复（F1/F2，未提交）
+
+修复前已通过的一次阶段末全量为 651/651、`node --check` 退出 0（历史证据：`final/test.log:3995-4000`、`final/check.log:5-7`）；本节修复后**没有**重跑全量，以下只报告受影响定向结果，历史全量不能代表修复后代码。本轮未改 `src/learning/repository.js`（复用既有 job/document API），未改 Hub/门/预算/平台代码。
+
+### F1：日/周画像在真实 Stage3Hub 定时器与重启后的归属
+
+- `_reconstructDailyOrigin`（`src/user-understanding.js:607`）：日作业内存归属丢失时，只从 `learning.pendingInputs({pipeline:"profile",scopeKey,day})` 读取仍满足当前 epoch、来源仍 current、且带原 `event`/`access` 的输入。所有输入必须共享同一 `routeId`/`identityVersion`/`permissionVersion`/`actor.identityId`（`_accessMark`）；否则记 `DAILY_PROVENANCE_AMBIGUOUS/INCOMPLETE/STALE` 并安全跳过，保留 pending、不调模型，不猜默认 bot/route，也不用定时器当前 route/debug。重建后仍经 Hub `canLearn` 对 fresh access 与来源复查，旧权限不能被洗白。
+- `_processDaily`（`src/user-understanding.js:1398`）在内存 origin 缺失时使用上述重建结果，不再调用无 event/route/access 的 `captureWork({type:"summary"})`。
+- 日成功在 `markInputs("processed")` 之后、`finishJob("committed")` 之前写 `learning_documents`（kind `profile-provenance`，docKey `<scopeKey>:<day>`）：`_rememberDailyProvenance`（`src/user-understanding.js:1734`）只保存 `{version,pipeline,scopeKey,day,event,access,sourceEventIds,sourceKeys,epochs,at}` 这些最小可核验字段；缺 event/access 记 `DAILY_PROVENANCE_SKIPPED`，不伪造来源。
+- 周作业不再在入队时用空归属 `captureWork({type:"understanding"})`；tick 只传材料，`_processWeekly` 用窗口内每份日材料的 provenance 重建 `understanding` origin（`_reconstructWeeklyOrigin`，`src/user-understanding.js:1869`）。任一日 provenance 缺失或归属不一致则记 `WEEKLY_PROVENANCE_MISSING/AMBIGUOUS` 并跳过，不跨受众合并。无 learning 的 legacy JSON 路径保持原行为。
+- 生产定时器仍是 `src/index.js:1777` 的独立 60 秒 `start()`，无 ALS；测试用真实 `Stage3Hub` 验证“重启后独立 tick 完成一次日作业”，而不是只测无 stage3 的旧路径。
+
+### F2：周作业持久材料指纹、claim/finish 与未知结果去重
+
+- `_weeklyMaterialKey`（`src/user-understanding.js:1817`）：对 `{pipeline:"profile-weekly",scopeKey,window.startDay,endDay,epochs:{global,user},days:[{day,sources:[{key,version}],profile:sha256({summary,traits})}]}` 做规范序列化后的 SHA-256；只含窗口内真实有效日材料、来源版本与纠正 epoch，不含当前日期、每 tick 随机值或内存表。
+- `_processWeeklyUnscoped`（`src/user-understanding.js:2084`）在模型调用前 `claimJob({jobKey,pipeline:"profile-weekly",scopeKey,epochs,inputHash})`（:2119）；发现已有 `started` 作业先 `finishJob("unknown")` 记 `WEEKLY_JOB_UNKNOWN_FINALIZED`，`committed/unknown/skipped` 一律不重放（`WEEKLY_JOB_EXISTS`）。
+- 结果落库：模型异常/超时/epoch 已变化 → `unknown`（不写画像）；输出非法、Stage3 提交、来源复查或写入失败 → `skipped`；只有画像 `_mutate` 成功后才 `finishJob("committed")` 并写 `profile:weekly` 水位（:2232）。`unknown` 不是成功，重启后同材料 0 调用。
+- 窗口槽位记录 `materialKey/materialAt`（:2207-2213）：同窗口新增或修订有效日材料会得到新指纹，允许在旧 `slot.profile` 上再学一次；晚到的旧作业因 epoch 复查与 `materialAt` 单调检查不能覆盖新结果，记 `WEEKLY_LATE_RESULT_DISCARDED`。旧槽位没有 `materialKey` 时 tick 只做一次不调模型的基线写入（失败记 `WEEKLY_BASELINE_WRITE_FAILED`），避免升级后无新材料重复付费。
+- 来源撤回：`invalidateDerived` 清日/周派生并提升 epoch；在途周结果因 epoch 失效落 `unknown`、不写回；被撤来源不会成为“新素材”。
+
+### 定向验证（修复后）
+
+- `node --check src/user-understanding.js`、`node --check test/stage4-final-fixes.test.js` 均退出 0。
+- `node --test test/stage4-final-fixes.test.js`：5/5、0 失败（`final-fixes-new.log`）。覆盖：日作业跨重启经真实 Hub 执行一次、重复 tick/重启 0 调用；周作业真实执行一次、重启/重复 0、同窗口新材料才生成新指纹并再学一次；模型异常落 `unknown`、跨重启不重付费且不写画像；周请求在途撤源晚到不写回也不算新材料；同日多份材料归属不一致时安全跳过且 0 模型调用。
+- 相关既有：`node --test test/stage4-learning.test.js` 14/14（`learning-after-final.log`）；`node --test test/user-understanding.test.js test/stage3-learning.test.js` 25/25（`regression-after-final.log`）。
+- 测试使用真实 SQLite 迁移/`learning_*` 表、真实 `Stage3Hub`/`BudgetService`/`ActionService`/host 链、假 chat 与假 readGate/sources；未启动服务、未联网、未调用付费 AI。
+- 初始失败与修正：新测试曾在 `stop()` 之后调用 `tick()`，被 `_stopped` 直接返回，导致“重复 tick 0 调用”证据失真；改为在 `stop()` 前断言。归属歧义用例最初让 `recordTurn` 的 access 与 readGate fresh access 不一致，`canLearn` 在登记前就拒绝，只留下 1 份输入；改为按事件返回对应 access 后才形成两份可登记、归属不同的材料。周作业“不得虚报完成”最初查全表，命中了已 committed 的日作业；改为只查 `pipeline="profile-weekly"`。
+
+## 已知限制与未验证范围
 
 - 真实 DeepSeek/QQ/OneBot、部署、Windows/macOS 未验证；测试中的模型是假函数，`like`/`publishQzone` 是假服务。
 - 4C：人格包仅验证了快照/兜底/审校接线的合成路径；真实人格包切换与供应商端到端行为未验证。
-- 4D：LEARNING 已完成持久增量记忆/画像、材料登记、水位/作业、纠正版本与 legacy 幂等导入；HOST 已实现并以假 transport、合成 SQLite 验证单次预算/usage、取消/超时未结算预占、天气 N/A 与 Cookie 隔离。真实供应商网络取消/超时、真实 `Autonomy` 发布、阶段末全量测试/检查与真实平台演练未验证。学习管线测试使用合成 SQLite 与假模型，重启以重新实例化 manager 模拟，未验证真实进程崩溃点。
+- 4D：LEARNING 已完成持久增量记忆/画像、材料登记、水位/作业、纠正版本与 legacy 幂等导入；HOST 已实现并以假 transport、合成 SQLite 验证单次预算/usage、取消/超时未结算预占、天气 N/A 与 Cookie 隔离。真实供应商网络取消/超时、真实 `Autonomy` 发布与真实平台演练未验证；约定一次阶段末全量/检查已通过，F1/F2修复后仅重跑上述受影响定向。学习管线测试使用合成 SQLite 与假模型，重启以重新实例化 manager 模拟，未验证真实进程崩溃点。
 - `Stage3Hub.executeSideEffectPlan` 只覆盖既有 `like`/`publish_qzone` 两个动作；未新增表、队列或第二套预算。来源失效、暂停、平台/恢复门以假 readGate/假 `isPlatformReady` 验证，未做真实平台演练；计划接受不等于平台已发送。
 - Web 设置页没有 `ai.contextMaxChars` 表单，本批只支持配置文件与 API 校验。
-- `contextRefs` 只随 reply/turn 在内存中存在，不写入 SQLite；如后续需要审计持久化，应在 4D 明确设计，不能把内存 refs 当已落盘事实。
+- `contextRefs` 只随 reply/turn 在内存中存在，不写入 SQLite；如后续需要审计持久化，应另行明确设计，不能把内存 refs 当已落盘事实。
+- F1/F2 以“重新实例化 manager + 真实 `Stage3Hub` + 合成 SQLite”模拟重启，未验证真实进程在 `claimJob` 之后、`commit` 之前崩溃的具体恢复点；`unknown` 作业不会自动重试，需新材料变化或人工处置。旧周画像无 `materialKey` 时按“当前材料已覆盖”做一次无模型基线迁移；若此后仅发生不改变材料键的状态丢失（例如周画像被单独清空而无新材料/无 epoch 变化），不会自动重建周画像，这是为避免无新材料重复付费而保留的缺口。

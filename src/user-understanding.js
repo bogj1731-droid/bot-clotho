@@ -55,6 +55,10 @@ const MAX_RETRIES = 3;
 const RETRY_BACKOFF_MS = 5 * 60_000;
 const MAX_AI_CALLS_PER_TICK = 5;
 const DEFAULT_MAX_TOKENS = 1100;
+// 日成功后的最小可核验出处；周汇总只从这里重建固定 route/access，不再从调度点漂移。
+const PROVENANCE_KIND = "profile-provenance";
+const WEEKLY_JOB_PIPELINE = "profile-weekly";
+const WEEKLY_WATERMARK = "profile:weekly";
 const SENSITIVE_SUMMARY =
   /(?:诊断|确诊|疾病|病症|抑郁症|焦虑症|精神障碍|宗教信仰|政治立场|政治倾向|性取向|同性恋|异性恋)/u;
 
@@ -569,6 +573,124 @@ export class UserUnderstanding {
 
   _forgetWorkOrigin(userKey, day) {
     this._workOrigins.delete(this._workOriginKey(userKey, day));
+  }
+
+  // 只用于比较持久化 access 是否仍是同一受众/版本；不构造新 access，也不刷新旧证据。
+  _accessMark(access, event) {
+    const route = isPlainObject(access?.route)
+      ? access.route
+      : isPlainObject(event?.fact?.route)
+        ? event.fact.route
+        : null;
+    const routeId =
+      typeof access?.routeId === "string" && access.routeId
+        ? access.routeId
+        : route
+          ? JSON.stringify([
+              route.platform ?? null,
+              route.namespace ?? null,
+              route.botAccountId ?? null,
+              route.conversationType ?? null,
+              route.conversationId ?? null,
+            ])
+          : null;
+    return JSON.stringify([
+      routeId,
+      access?.identityVersion ?? null,
+      access?.permissionVersion ?? null,
+      access?.actor?.identityId ?? null,
+    ]);
+  }
+
+  // 重启后不凭 timer 当前上下文补归属：只能用同一日 pending 输入里原样持久化的
+  // event/access/refs 重建；多 route/权限版本混合或证据不足时安全跳过，绝不合并受众。
+  async _reconstructDailyOrigin(userKey, day) {
+    if (!this.learning) {
+      // 旧内存 JSON 仍无持久出处，保留原捕获行为；真实 Hub 会因无 route 跳过。
+      try {
+        return this.stage3.captureWork({ type: "summary" });
+      } catch {
+        this._log("DAILY_SOURCE_CAPTURE_FAILED");
+        return null;
+      }
+    }
+    const captured = this._epochs(userKey);
+    const inputs = this.learning.pendingInputs({
+      pipeline: "profile",
+      scopeKey: userKey,
+      day,
+      limit: 500,
+    });
+    if (!inputs.length) return null;
+    const usable = [];
+    for (const input of inputs) {
+      const payload = input.payload ?? {};
+      if (!this._dailyInputCurrent(payload, captured)) continue;
+      if (!isPlainObject(payload.event) || !isPlainObject(payload.access)) {
+        this._log("DAILY_PROVENANCE_INCOMPLETE");
+        return null;
+      }
+      if (this.sources) {
+        const refs = Array.isArray(payload.refs) ? payload.refs : [];
+        if (!refs.length || !(await this._sourcesCurrent([refs]))) {
+          this._log("DAILY_PROVENANCE_STALE");
+          return null;
+        }
+      }
+      usable.push(payload);
+    }
+    if (!usable.length) return null;
+    const mark = this._accessMark(usable[0].access, usable[0].event);
+    if (
+      usable.some(
+        (payload) => this._accessMark(payload.access, payload.event) !== mark,
+      )
+    ) {
+      this._log("DAILY_PROVENANCE_AMBIGUOUS");
+      return null;
+    }
+    const sourceEventIds = [];
+    const sourceKeys = new Set();
+    for (const payload of usable) {
+      const eventId = payload.event?.ledgerEventId;
+      if (
+        typeof eventId === "string" &&
+        eventId &&
+        !sourceEventIds.includes(eventId)
+      ) {
+        sourceEventIds.push(eventId);
+      }
+      const keys = Array.isArray(payload.sourceKeys)
+        ? payload.sourceKeys
+        : (payload.refs ?? []).map((source) => source?.key);
+      for (const key of keys) {
+        if (typeof key === "string" && key) sourceKeys.add(key);
+      }
+    }
+    const first = usable[0];
+    const route = isPlainObject(first.event?.fact?.route)
+      ? first.event.fact.route
+      : isPlainObject(first.access?.route)
+        ? first.access.route
+        : null;
+    const inputHash = createHash("sha256")
+      .update(JSON.stringify(inputs.map((input) => input.id)))
+      .digest("hex");
+    const options = {
+      type: "summary",
+      event: first.event,
+      access: first.access,
+      sourceEventIds,
+      sourceKeys: [...sourceKeys],
+      dedupeKey: `summary:${userKey}:${day}:${inputHash}`,
+    };
+    if (route) options.route = route;
+    try {
+      return this.stage3.captureWork(options);
+    } catch {
+      this._log("DAILY_PROVENANCE_CAPTURE_FAILED");
+      return null;
+    }
   }
 
   _stage3Options(type, origin, fields = {}) {
@@ -1277,14 +1399,10 @@ export class UserUnderstanding {
     if (!this.stage3) return this._processDailyUnscoped(userKey, day, config);
     let origin = this._workOrigins.get(this._workOriginKey(userKey, day)) ?? null;
     if (!origin) {
-      // 进程重启后内存 origin 丢失；此时调试 overlay 也已不存在，
-      // 允许在 tick 点补捕正常归属；捕不到就跳过，绝不无门调用 AI。
-      try {
-        origin = this.stage3.captureWork({ type: "summary" });
-      } catch {
-        this._log("DAILY_SOURCE_CAPTURE_FAILED");
-        return false;
-      }
+      // 进程重启后内存 origin 丢失；只从同日 pending 输入原样持久化的
+      // event/access/refs 重建，并继续走 canLearn/epoch/source 复核。
+      origin = await this._reconstructDailyOrigin(userKey, day);
+      if (!origin) return false;
     }
     if (!(await this._canLearnInStage3(origin))) {
       this._forgetWorkOrigin(userKey, day);
@@ -1594,6 +1712,14 @@ export class UserUnderstanding {
       return false;
     }
     await this.learning.markInputs(inputIds, "processed");
+    this._rememberDailyProvenance(
+      userKey,
+      day,
+      scope,
+      origin,
+      captured,
+      refs,
+    );
     await this.learning.finishJob(jobKey, "committed");
     await this.learning.setWatermark("profile:daily", userKey, {
       day,
@@ -1604,6 +1730,59 @@ export class UserUnderstanding {
     return true;
   }
 
+  // 日成功后才写；只保留周汇总重建 origin 所需的最小固定证据。
+  _rememberDailyProvenance(userKey, day, scope, origin, epochs, refs = []) {
+    if (!this.learning) return;
+    const effective = scope?.origin ?? origin;
+    const event = effective?.event;
+    const access = effective?.access;
+    if (!isPlainObject(event) || !isPlainObject(access)) {
+      this._log("DAILY_PROVENANCE_SKIPPED");
+      return;
+    }
+    const sourceEventIds = Array.isArray(effective.sourceEventIds)
+      ? [...effective.sourceEventIds]
+      : [];
+    if (
+      !sourceEventIds.length &&
+      typeof event.ledgerEventId === "string" &&
+      event.ledgerEventId
+    ) {
+      sourceEventIds.push(event.ledgerEventId);
+    }
+    const sourceKeys = Array.isArray(effective.sourceKeys)
+      ? [...effective.sourceKeys]
+      : [];
+    if (!sourceKeys.length) {
+      for (const source of refs) {
+        if (
+          isPlainObject(source) &&
+          typeof source.key === "string" &&
+          source.key &&
+          !sourceKeys.includes(source.key)
+        ) {
+          sourceKeys.push(source.key);
+        }
+      }
+    }
+    try {
+      this.learning.putDocument(PROVENANCE_KIND, `${userKey}:${day}`, {
+        version: 1,
+        pipeline: "profile",
+        scopeKey: userKey,
+        day,
+        event,
+        access,
+        sourceEventIds,
+        sourceKeys,
+        epochs: { global: epochs.global, user: epochs.user },
+        at: this.now(),
+      });
+    } catch {
+      this._log("DAILY_PROVENANCE_WRITE_FAILED");
+    }
+  }
+
   _dailyInputCurrent(payload, captured) {
     const epochs = payload?.epochs;
     return Boolean(
@@ -1611,6 +1790,146 @@ export class UserUnderstanding {
         epochs.global === captured.global &&
         epochs.user === captured.user,
     );
+  }
+
+  _weeklyMaterials(userKey, window, materials = null) {
+    if (Array.isArray(materials)) {
+      return materials.filter(
+        (item) =>
+          isPlainObject(item?.entry?.daily) && Boolean(item.entry.daily.summary),
+      );
+    }
+    const user = this._state.users[userKey];
+    return Object.entries(user?.days ?? {})
+      .filter(
+        ([day, entry]) =>
+          day >= window.startDay &&
+          day <= window.endDay &&
+          isPlainObject(entry?.daily) &&
+          Boolean(entry.daily.summary),
+      )
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([day, entry]) => ({ day, entry }));
+  }
+
+  // 周作业键只由 scope/window/当前 epoch 与真实日材料（来源版本+画像指纹）决定；
+  // 日期或重启本身不会产生新键。
+  _weeklyMaterialKey(userKey, window, materials, epochs) {
+    const days = materials.map(({ day, entry }) => ({
+      day,
+      sources: (entry.daily?.sources ?? [])
+        .filter(
+          (source) =>
+            isPlainObject(source) &&
+            typeof source.key === "string" &&
+            source.key,
+        )
+        .map((source) => ({
+          key: source.key,
+          version: Number.isInteger(source.version) ? source.version : 0,
+        }))
+        .sort((left, right) => left.key.localeCompare(right.key)),
+      profile: createHash("sha256")
+        .update(
+          JSON.stringify({
+            summary: entry.daily?.summary ?? null,
+            traits: entry.daily?.traits ?? [],
+          }),
+        )
+        .digest("hex"),
+    }));
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          pipeline: WEEKLY_JOB_PIPELINE,
+          scopeKey: userKey,
+          startDay: window.startDay,
+          endDay: window.endDay,
+          epochs: { global: epochs.global, user: epochs.user },
+          days,
+        }),
+      )
+      .digest("hex");
+  }
+
+  async _skipExistingWeeklyJob(jobKey) {
+    if (!this.learning || typeof jobKey !== "string" || !jobKey) return false;
+    const existing = this.learning.getJob(jobKey);
+    if (!existing) return false;
+    if (existing.status === "started") {
+      // 崩溃遗留的 started 没有真实结果，按 unknown 收口，不重放同材料。
+      await this.learning.finishJob(jobKey, "unknown").catch(() => {});
+      this._log("WEEKLY_JOB_UNKNOWN_FINALIZED");
+    } else {
+      this._log("WEEKLY_JOB_EXISTS");
+    }
+    return true;
+  }
+
+  async _reconstructWeeklyOrigin(userKey, window, materials, jobKey) {
+    const sourceEventIds = [];
+    const sourceKeys = new Set();
+    let first = null;
+    for (const { day } of materials) {
+      const stored = this.learning.getDocument(
+        PROVENANCE_KIND,
+        `${userKey}:${day}`,
+      );
+      const payload = stored?.payload;
+      if (
+        !isPlainObject(payload) ||
+        payload.version !== 1 ||
+        payload.scopeKey !== userKey ||
+        payload.day !== day ||
+        !isPlainObject(payload.event) ||
+        !isPlainObject(payload.access)
+      ) {
+        this._log("WEEKLY_PROVENANCE_MISSING");
+        return null;
+      }
+      if (first === null) {
+        first = payload;
+      } else if (
+        this._accessMark(first.access, first.event) !==
+        this._accessMark(payload.access, payload.event)
+      ) {
+        this._log("WEEKLY_PROVENANCE_AMBIGUOUS");
+        return null;
+      }
+      for (const eventId of payload.sourceEventIds ?? []) {
+        if (
+          typeof eventId === "string" &&
+          eventId &&
+          !sourceEventIds.includes(eventId)
+        ) {
+          sourceEventIds.push(eventId);
+        }
+      }
+      for (const key of payload.sourceKeys ?? []) {
+        if (typeof key === "string" && key) sourceKeys.add(key);
+      }
+    }
+    if (!first) return null;
+    const route = isPlainObject(first.event?.fact?.route)
+      ? first.event.fact.route
+      : isPlainObject(first.access?.route)
+        ? first.access.route
+        : null;
+    const options = {
+      type: "understanding",
+      event: first.event,
+      access: first.access,
+      sourceEventIds,
+      sourceKeys: [...sourceKeys],
+      dedupeKey: `understanding:${jobKey}`,
+    };
+    if (route) options.route = route;
+    try {
+      return this.stage3.captureWork(options);
+    } catch {
+      this._log("WEEKLY_PROVENANCE_CAPTURE_FAILED");
+      return null;
+    }
   }
 
   _windowsForUser(user, today, retentionDays) {
@@ -1681,7 +2000,19 @@ export class UserUnderstanding {
     }).catch(() => this._log("WEEKLY_FAILURE_WRITE_FAILED"));
   }
 
-  async _processWeekly(userKey, window, profiles, config, coverage, origin = null) {
+  async _processWeekly(
+    userKey,
+    window,
+    profiles,
+    config,
+    coverage,
+    origin = null,
+    materials = null,
+  ) {
+    const resolved =
+      Array.isArray(materials) && materials.length
+        ? materials
+        : this._weeklyMaterials(userKey, window);
     if (!this.stage3) {
       return this._processWeeklyUnscoped(
         userKey,
@@ -1689,8 +2020,47 @@ export class UserUnderstanding {
         profiles,
         config,
         coverage,
+        null,
+        null,
+        resolved,
       );
     }
+    if (!this.learning) {
+      // 无 SQLite 学习库的旧路径保持原行为：未拿到 origin 时沿用调度点补捕。
+      if (!origin) {
+        try {
+          origin = this.stage3.captureWork({ type: "understanding" });
+        } catch {
+          this._log("WEEKLY_SOURCE_CAPTURE_FAILED");
+          return false;
+        }
+      }
+      if (!(await this._canLearnInStage3(origin))) return false;
+      return this._runStage3Work({
+        type: "understanding",
+        origin,
+        work: (scope) =>
+          this._processWeeklyUnscoped(
+            userKey,
+            window,
+            profiles,
+            config,
+            coverage,
+            scope,
+            origin,
+            resolved,
+          ),
+      });
+    }
+    const captured = this._epochs(userKey);
+    const jobKey = this._weeklyMaterialKey(userKey, window, resolved, captured);
+    if (await this._skipExistingWeeklyJob(jobKey)) return false;
+    origin = await this._reconstructWeeklyOrigin(
+      userKey,
+      window,
+      resolved,
+      jobKey,
+    );
     if (!origin) return false;
     if (!(await this._canLearnInStage3(origin))) return false;
     return this._runStage3Work({
@@ -1705,6 +2075,8 @@ export class UserUnderstanding {
           coverage,
           scope,
           origin,
+          resolved,
+          jobKey,
         ),
     });
   }
@@ -1717,10 +2089,23 @@ export class UserUnderstanding {
     coverage,
     scope = null,
     origin = null,
+    materials = null,
+    jobKey = null,
   ) {
     const conf = settings(config);
     const captured = this._epochs(userKey);
     if (!this._aiConfig(conf, config) || profiles.length < 1) return false;
+    const resolved =
+      Array.isArray(materials) && materials.length
+        ? materials
+        : this._weeklyMaterials(userKey, window);
+    const learning = Boolean(this.learning);
+    const materialKey = learning
+      ? jobKey ?? this._weeklyMaterialKey(userKey, window, resolved, captured)
+      : null;
+    if (learning && !scope) {
+      if (await this._skipExistingWeeklyJob(materialKey)) return false;
+    }
     let usableProfiles = profiles;
     if (this.sources) {
       usableProfiles = [];
@@ -1729,6 +2114,22 @@ export class UserUnderstanding {
       }
       if (!usableProfiles.length) return false;
     }
+    const startedAt = this.now();
+    if (learning && materialKey) {
+      const claimed = await this.learning.claimJob({
+        jobKey: materialKey,
+        pipeline: WEEKLY_JOB_PIPELINE,
+        scopeKey: userKey,
+        epochs: captured,
+        inputHash: resolved.map((item) => item.day).join(","),
+      });
+      if (!claimed) return false;
+    }
+    const finish = async (status) => {
+      if (learning && materialKey) {
+        await this.learning.finishJob(materialKey, status).catch(() => {});
+      }
+    };
     let reply;
     try {
       reply = await this._callAI({
@@ -1739,21 +2140,29 @@ export class UserUnderstanding {
         scope,
       });
     } catch {
-      if (this._epochStillValid(userKey, captured)) {
+      await finish("unknown");
+      if (!learning && this._epochStillValid(userKey, captured)) {
         await this._recordWeeklyFailure(userKey, window, captured);
-        this._log("WEEKLY_AI_FAILED");
       }
+      this._log("WEEKLY_AI_FAILED");
       return false;
     }
-    if (!this._epochStillValid(userKey, captured)) return false;
+    if (!this._epochStillValid(userKey, captured)) {
+      await finish("unknown");
+      return false;
+    }
     const profile = normalizeProfile(reply?.content, usableProfiles.length);
     if (!profile) {
-      await this._recordWeeklyFailure(userKey, window, captured);
+      await finish("skipped");
+      if (!learning) await this._recordWeeklyFailure(userKey, window, captured);
       this._log("WEEKLY_OUTPUT_INVALID");
       return false;
     }
     // 周汇总同样在正常长期状态写入前复核调试归属/来源与提交门。
-    if (!(await this._stage3Commit(scope, origin))) return false;
+    if (!(await this._stage3Commit(scope, origin))) {
+      await finish("skipped");
+      return false;
+    }
     if (this.sources) {
       const merged = new Map();
       for (const entry of usableProfiles) {
@@ -1768,17 +2177,24 @@ export class UserUnderstanding {
         }
       }
       const refs = [...merged.entries()].map(([key, version]) => ({ key, version }));
-      if (!refs.length || !(await this._sourcesCurrent([refs]))) return false;
+      if (!refs.length || !(await this._sourcesCurrent([refs]))) {
+        await finish("skipped");
+        return false;
+      }
       const registered = await this.sources.updateDerived({
         artifactId: `user-understanding:weekly:${userKey}:${window.startDay}`,
         kind: "user_understanding_weekly",
         sourceKeys: refs.map((source) => source.key),
       });
-      if (!registered?.ok || registered.value?.status !== "active") return false;
+      if (!registered?.ok || registered.value?.status !== "active") {
+        await finish("skipped");
+        return false;
+      }
       profile.sources = structuredClone(refs);
     }
+    let written = false;
     try {
-      return await this._mutate((state) => {
+      written = await this._mutate((state) => {
         if (!this._epochStillValid(userKey, captured)) return false;
         const target = state.users[userKey];
         if (!target) return false;
@@ -1788,16 +2204,43 @@ export class UserUnderstanding {
           profile: null,
           failure: null,
         });
-        if (slot.profile) return false;
+        if (learning) {
+          const newer =
+            Number.isFinite(slot.materialAt) && slot.materialAt > startedAt;
+          if (slot.materialKey === materialKey) return false;
+          if (slot.profile && newer) return false;
+          slot.materialKey = materialKey;
+          slot.materialAt = startedAt;
+        } else if (slot.profile) {
+          return false;
+        }
         slot.endDay = window.endDay;
         slot.profile = profile;
         slot.failure = null;
         return true;
       });
     } catch {
+      await finish("skipped");
       this._log("WEEKLY_SUCCESS_WRITE_FAILED");
       return false;
     }
+    if (!written) {
+      await finish("skipped");
+      this._log("WEEKLY_LATE_RESULT_DISCARDED");
+      return false;
+    }
+    if (learning && materialKey) {
+      await this.learning.finishJob(materialKey, "committed").catch(() => {});
+      await this.learning
+        .setWatermark(WEEKLY_WATERMARK, userKey, {
+          startDay: window.startDay,
+          endDay: window.endDay,
+          materialKey,
+          processedAt: this.now(),
+        })
+        .catch(() => {});
+    }
+    return true;
   }
 
   /** 当前用户可注入画像的派生 artifact，供生成前来源快照使用。 */
@@ -1996,8 +2439,44 @@ export class UserUnderstanding {
         conf.retentionDays,
       )) {
         const slot = user.windows?.[window.startDay];
+        const materials = this._weeklyMaterials(userKey, window);
+        if (!materials.length) continue;
+        let materialKey = null;
+        if (this.learning) {
+          const captured = this._epochs(userKey);
+          materialKey = this._weeklyMaterialKey(
+            userKey,
+            window,
+            materials,
+            captured,
+          );
+          if (slot?.profile && !slot.materialKey) {
+            // 旧版本已写出的周画像没有材料键：做一次不含 AI 的基线迁移，
+            // 视为已覆盖当前材料，避免升级后无新材料也重复付费。
+            try {
+              await this._mutate((state) => {
+                const target = state.users[userKey];
+                if (!target) return false;
+                if (!isPlainObject(target.windows)) target.windows = {};
+                const current = (target.windows[window.startDay] ??= {
+                  endDay: window.endDay,
+                  profile: null,
+                  failure: null,
+                });
+                if (!current.profile || current.materialKey) return false;
+                current.materialKey = materialKey;
+                return true;
+              });
+            } catch {
+              this._log("WEEKLY_BASELINE_WRITE_FAILED");
+            }
+            continue;
+          }
+          if (slot?.materialKey === materialKey) continue;
+        } else if (slot?.profile) {
+          continue;
+        }
         if (
-          slot?.profile ||
           !failureReady(slot?.failure, now) ||
           this._pendingDailyInWindow(
             user,
@@ -2007,16 +2486,7 @@ export class UserUnderstanding {
         ) {
           continue;
         }
-        const profiles = Object.entries(user.days ?? {})
-          .filter(
-            ([day, entry]) =>
-              day >= window.startDay &&
-              day <= window.endDay &&
-              isPlainObject(entry?.daily),
-          )
-          .sort(([left], [right]) => left.localeCompare(right))
-          .map(([, entry]) => entry)
-          .filter((entry) => entry.daily.summary);
+        const profiles = materials.map(({ entry }) => entry);
         const failedDailyDays = Object.entries(user.days ?? {}).filter(
           ([day, entry]) =>
             day >= window.startDay &&
@@ -2026,25 +2496,13 @@ export class UserUnderstanding {
             entry.rawMessages?.some((message) => message.role === "user") &&
             Number(entry.failure?.count || 0) >= MAX_RETRIES,
         ).length;
-        if (profiles.length) {
-          let origin = null;
-          if (this.stage3) {
-            try {
-              // 周汇总在入队点捕获归属，处理期间即使调试开关变化也不洗白。
-              origin = this.stage3.captureWork({ type: "understanding" });
-            } catch {
-              this._log("WEEKLY_SOURCE_CAPTURE_FAILED");
-              continue;
-            }
-          }
-          weeklyQueue.push({
-            userKey,
-            window,
-            profiles,
-            coverage: { failedDailyDays },
-            origin,
-          });
-        }
+        weeklyQueue.push({
+          userKey,
+          window,
+          profiles,
+          materials,
+          coverage: { failedDailyDays },
+        });
       }
     }
     weeklyQueue.sort(
@@ -2065,7 +2523,8 @@ export class UserUnderstanding {
         item.profiles,
         latestConfig,
         item.coverage,
-        item.origin ?? null,
+        null,
+        item.materials,
       );
     }
   }
