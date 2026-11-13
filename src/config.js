@@ -240,6 +240,12 @@ export const defaultConfig = deepFreeze({
     enabled: false,
     autoPublish: false,
     headless: false,
+    scenario: {
+      browse: false,
+      postLike: false,
+      intervalMinutes: 15,
+      maxTargets: 3,
+    },
   },
   qzoneComments: { ...qzoneCommentsDefaults },
   stickers: {
@@ -904,6 +910,28 @@ function validateConfig(config) {
     if (typeof config.qzone[key] !== "boolean") {
       throw new TypeError(`qzone.${key} 必须是布尔值`);
     }
+  }
+  if (!isPlainObject(config.qzone.scenario)) {
+    throw new TypeError("qzone.scenario 必须是对象");
+  }
+  for (const key of ["browse", "postLike"]) {
+    if (typeof config.qzone.scenario[key] !== "boolean") {
+      throw new TypeError(`qzone.scenario.${key} 必须是布尔值`);
+    }
+  }
+  if (
+    !Number.isInteger(config.qzone.scenario.intervalMinutes) ||
+    config.qzone.scenario.intervalMinutes < 5 ||
+    config.qzone.scenario.intervalMinutes > 1440
+  ) {
+    throw new TypeError("qzone.scenario.intervalMinutes 必须是 5–1440 的整数");
+  }
+  if (
+    !Number.isInteger(config.qzone.scenario.maxTargets) ||
+    config.qzone.scenario.maxTargets < 1 ||
+    config.qzone.scenario.maxTargets > 10
+  ) {
+    throw new TypeError("qzone.scenario.maxTargets 必须是 1–10 的整数");
   }
   if (!isPlainObject(config.qzoneComments)) throw new TypeError("qzoneComments 必须是对象");
   const qzoneComments = config.qzoneComments;

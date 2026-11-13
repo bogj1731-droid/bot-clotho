@@ -1,6 +1,8 @@
-# 阶段 7：QQ 空间统一 Edge（S7A-EDGE）
+# 阶段 7：QQ 空间统一 Edge 与场景生产（S7A-EDGE / S7A-SCENARIO）
 
-本文件记录本批（锚点 A1/A5）的实现边界。状态分三层：
+本文件记录阶段 7 两批（S7A-EDGE 锚点 A1/A5，S7A-SCENARIO 锚点 A2/A5）的实现边界。A1已交付；A2的协调器/SQL轮询交接已接线，但显式@仍写旧JSON去重，旧状态单权威验收尚未完整达成，暂保留partial并传给后续/阶段末定向收敛，不把105/105当全阶段通过。资源、输入、生成仍未实现。
+
+A2相关子集105/105（17新增+88既有），8源文件语法通过；无阶段末全量/真实账号或provider调用。过程偏差为只读shell tail/grep与一次node-e方法名诊断，违反工具读取约束但无项目命令写入、权限拒绝或绕权；不把它作为后续例外。状态分三层：
 
 - **代码就绪（code-ready）**：`src/edges/qzone.js` 是现有发布与网页读评的唯一平台 Edge；Publisher、Comments、index 已实际消费它。
 - **合成验证（synthetic）**：仅用假 OneBot / 假 fetch 的 `node:test` 样本验证，未连接 QQ、NapCat、空间或任何 provider。
@@ -65,10 +67,26 @@ createQzoneEdge({ onebot, fetchImpl, logger, timeoutMs, now, webClient })
 
 过程偏差保留：只读盘点实例曾用ls/wc，EDGE实现实例曾用一次tail读取自有测试日志，均违反工具读取纪律；无命令写项目/权限拒绝，不是后续可沿用的例外。代码写范围符合声明不等于过程完全合规。
 
-## 交给 A2 的接口与未做事项
+## S7A-SCENARIO：有限窗口、持久 once 与旧生产器交接（A2/A5）
 
-- A2 应消费 `createQzoneEdge` 的 `capabilities()`、`publish()`、`ensureSession()`、`fetchMoods()`、`fetchPost()`、`fetchCommentTree()`、`addComment()`、`replyComment()`；需要逐操作判断 `available`，不得对 unavailable 的 feed/like/video 造调用。
-- `publish` 的参数是 `{ content, images, ugc_right, target_uins }`；source/route/parent/audience 快照仍由 Publisher 层负责，不在 Edge 内嵌套 Hub work。
-- 网页请求的 timeout 由 `QzoneWebClient` 的 `AbortSignal.timeout(15s)` 控制，`createQzoneEdge` 可透传 `timeoutMs`；native `send_qzone_msg` 无独立 signal 参数，依赖 OneBot adapter 的超时/错误码，A2 需在 attempt 层记录。
-- 自帖评论轮询仍无 source ids（本批未做），A2 需补最小来源；Autonomy→Publisher 独立同 route 候选的嵌套风险也留给 A2 决策，本批未新增层。
-- 未实现：A2 候选/SQL、A3/A4 资源/ASR/媒体、真实账号验证、native feed/帖子 like/空间视频、真实 `send_qzone_msg` 安装版回执验证。本批未联网核实新协议，也未修改 PRD、根地图、state 或测试脚本。
+- **代码就绪**：`src/hub/scenarios/qzone.js` 新增 `QzoneIntentStore` / `QzoneScenarioCoordinator`；迁移 `src/storage/migrations/013-qzone-scenario.js`（`src/storage/sqlite.js`:56/:120 注册 version 13）把空间意图、尝试、旧状态交接和轮询计划落到 SQLite（`qzone_intents` / `qzone_attempts` / `qzone_handoffs` / `qzone_schedule`）。`src/index.js`:1608 构造协调器，`:1634` 让 `qzoneComments.pollNow` 转发，`:1938` 由 `ScenarioScheduler` 注册 `qzone-scenario`；生产启动不再调用 `qzoneComments.start()` 或 `autonomy.start()`。
+- **单一 owner 与窗口**：协调器是空间发布、自帖评论轮询、动态流浏览/点赞的唯一 60s 生产入口；先过 `qzone.enabled`、`policy.paused`、`policy.autoActions`、demo、恢复就绪、作息（`stage3.rhythm` 与 `autonomy.quietHours`）门，失败直接返回 0 Edge / 0 模型调用。发布额外要求 `qzone.autoPublish`，评论要求 `qzoneComments.enabled`，浏览/点赞要求 `qzone.scenario.browse`。
+- **持久 once**：发布以 `qzone_publish:<account>:<slot>` + 材料 hash 认领；评论以 `qzone_comment:<account>:<owner>:<tid>:<node>:<material>` 认领；点赞以 `qzone_like:...` 认领。`claim` 对同节点 legacy / 同材料 / `generating|sending|accepted|unknown` 返回 duplicate；`recover` 把过期 pending 作废、把 `generating/sending/accepted` 改为 `unknown`（`restart_interrupted`），不重放或重新计费。`qzone_attempts` 记录 transport、dispatched、providerId 与错误码。
+- **旧状态交接**：只读导入 `data/autonomy.json` 与 `data/qzone-comments.json`，不改旧文件。Autonomy 过期 `nextAt` 直接作废并写 `missed_no_catchup`，未来计划保留；Comments 的 `ownPosts` / `externalPosts` + `seenComments` 映射为 legacy intent（baseline/sent/unknown/dry_run/filtered/skipped），保留真实 post/node 键。Autonomy 的 init/reconcile 也改为过期不补发（`src/autonomy.js`:182/:251），生产不再启动它。
+- **来源与受众**：评论从平台真实 `tid`、评论 id、父节点构造 source（`source_post`，`postKey=<self>_<tid>`），经 `SourceService.observe` + `ReadGate.captureSnapshot`；发送前重查材料版本、来源快照、作息、暂停、授权/好友关系。父楼中楼仅在顶层已回复时 direct，保留 `replyToId ?? id` / `threadId` / `nestedReplyFallback`，不降顶层。
+- **手动检查**：`qzoneComments.pollNow` 在 `owner` 存在时转发 `manualPoll()`，仍过平台/暂停/恢复/作息门，避免 Web 手动轮询与 SQL owner 双写。
+- **显式 @**：Comments 的 `handleMention` 保留；当它运行在已有同 route 父工作时，`#runCommentWork` 用父 origin + `joinExisting:true`（`src/qzone-comments.js`:1073-1076），不再父等子/子等父。自帖轮询路径已由协调器接管，Comments 自身 timer 不启动。
+- **能力边界**：动态流与帖子点赞按 `capabilities()` 判断；真实 `feed.available` 与 `postLike.available` 仍为 false，所以真实配置下 0 调用。文本发布仍只走 native `send_qzone_msg`，回执 `tid` 才 sent；手动轮询、评论/发布 attempt 与旧 JSON 不存 Cookie。
+
+### 测试与证据
+
+- `test/qzone-scenario.test.js`（新增，17 样本）：旧 Autonomy 过期不补发、旧 `seenComments` 幂等导入、同帖浏览/点赞至多一次且 0 模型、feed/postLike 缺能力 0 调用、评论 baseline 与新顶层/楼中楼父子、材料修订新候选、显式 @ 父工作内 join 同 route、重启 unknown 不重放、sleep/disabled/paused/restore 各 0、发布 slot 一次与回执、发送前暂停、迁移四表。
+- 直接受影响子集 105/105：qzone-scenario 17、autonomy 8、stage3-proactive 13、qzone-comments 29、stage3-runtime-migrations 2、sqlite-storage 8、integration-wiring 9、server 19；全部 exit 0、0 fail、0 skip。`node --check` 8 个改动源码文件 exit 0。
+- 本批未跑阶段末全量 `npm test` / `npm run check`，未连真实 QQ、NapCat、空间或 provider；真实窗口、Cookie、安装版回执、受众可见性仍未验证。命令、cwd、tmp、日志、失败修正见同批 `self-test.md`；接口、表、旧 owner、行号见 `handoff.md`。
+
+## 交接与剩余未做
+
+- Publisher 的 outbox 仍是正文/发布状态的唯一权威；SQL intent 只保存 locator 与 attempt 元数据。协调器通过同一个 `qzone.publish` 写入，不复制第二套正文或发布状态。
+- Comments 的显式 @ 路径仍使用旧 JSON 去重，未迁入 SQL；自帖轮询已停用旧 timer。旧 `qzone-comments.json` 仍可能由 @ 路径与 activity 更新，但不再作为自帖评论的生产去重来源。
+- 未实现：真实安装版 NapCat/QQ 空间验证、native feed/帖子 like/空间视频、A3/A4 资源/ASR/媒体、`qzone.scenario` 的 Web 表单（与 `qzoneComments` 一样直接改配置后重启）。
+- 本批未联网核实新协议，也未修改 PRD、根地图、state 或测试脚本。

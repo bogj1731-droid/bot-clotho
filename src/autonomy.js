@@ -14,7 +14,7 @@ const DEFAULT_INTERVAL_MINUTES = 240;
 const DEFAULT_PROMPT = "写一条自然简短的动态，不编造真实经历。";
 const STATE_FILE = path.join("data", "autonomy.json");
 
-function autonomyConfig(config) {
+export function autonomyConfig(config) {
   const raw = config?.autonomy ?? {};
   const interval = Number(raw.intervalMinutes);
   return {
@@ -173,13 +173,14 @@ export class Autonomy {
         const overdue = next.getTime() <= current.getTime();
         const intervalChanged = this.state.intervalMinutes !== autonomy.intervalMinutes;
         if (overdue) {
-          this.catchUp = this.state.quietDeferred !== true;
+          // 过期计划按新契约作废：不从旧 deadline 补发，也不把旧计划当作
+          // 一次“迟到但仍要发”的 slot；只基于 now 安排下一次未来计划。
+          this.catchUp = false;
+          this.state.nextAt = this.#nextDate(current, autonomy.intervalMinutes).toISOString();
           this.state.intervalMinutes = autonomy.intervalMinutes;
-          const status = this.catchUp ? "overdue" : "quiet_deferred";
-          if (intervalChanged || this.state.lastStatus !== status) {
-            this.state.lastStatus = status;
-            await this.#writeState();
-          }
+          this.state.quietDeferred = false;
+          this.state.lastStatus = "missed_no_catchup";
+          await this.#writeState();
         } else if (intervalChanged) {
           this.state.nextAt = this.#nextDate(current, autonomy.intervalMinutes).toISOString();
           this.state.intervalMinutes = autonomy.intervalMinutes;
@@ -241,13 +242,14 @@ export class Autonomy {
         const overdue = next.getTime() <= current.getTime();
         const intervalChanged = this.state.intervalMinutes !== autonomy.intervalMinutes;
         if (overdue) {
-          this.catchUp = this.state.quietDeferred !== true;
+          // 过期计划按新契约作废：不从旧 deadline 补发，也不把旧计划当作
+          // 一次“迟到但仍要发”的 slot；只基于 now 安排下一次未来计划。
+          this.catchUp = false;
+          this.state.nextAt = this.#nextDate(current, autonomy.intervalMinutes).toISOString();
           this.state.intervalMinutes = autonomy.intervalMinutes;
-          const status = this.catchUp ? "overdue" : "quiet_deferred";
-          if (intervalChanged || this.state.lastStatus !== status) {
-            this.state.lastStatus = status;
-            await this.#writeState();
-          }
+          this.state.quietDeferred = false;
+          this.state.lastStatus = "missed_no_catchup";
+          await this.#writeState();
         } else if (intervalChanged) {
           this.state.nextAt = this.#nextDate(current, autonomy.intervalMinutes).toISOString();
           this.state.intervalMinutes = autonomy.intervalMinutes;
@@ -680,7 +682,7 @@ export class Autonomy {
   }
 }
 
-function readinessReason(config, autonomy) {
+export function readinessReason(config, autonomy) {
   if (!autonomy.enabled) return "disabled";
   if (config?.qzone?.enabled !== true) return "qzone_disabled";
   if (config?.qzone?.autoPublish !== true) return "auto_publish_disabled";

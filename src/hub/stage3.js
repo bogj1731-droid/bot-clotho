@@ -37,6 +37,7 @@ const WORK_TYPES = Object.freeze([
   "autonomy",
   "qzone_publish",
   "qzone_comment",
+  "qzone_like",
   "sticker",
   "interaction",
   "goodnight",
@@ -796,7 +797,8 @@ export class Stage3Hub {
       const templateOnly =
         type === "first_contact" ||
         type === "group_participation" ||
-        type === "goodnight";
+        type === "goodnight" ||
+        type === "qzone_like";
       const providerAvailable = templateOnly
         ? true
         : config.demo !== true && Boolean(config.ai?.apiKey);
@@ -980,6 +982,7 @@ export class Stage3Hub {
       type === "autonomy" ||
       type === "qzone_publish" ||
       type === "qzone_comment" ||
+      type === "qzone_like" ||
       type === "interaction"
     ) {
       return "proactive";

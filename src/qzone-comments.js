@@ -5,6 +5,7 @@ import { chat as defaultChat } from "./ai.js";
 import { extractQzonePostLinks } from "./qzone-links.js";
 import { QzoneWebError } from "./qzone-web.js";
 import { createQzoneEdge } from "./edges/qzone.js";
+import { routeKey } from "./core/keys.js";
 
 const STATE_FILE = path.join("data", "qzone-comments.json");
 const STATE_VERSION = 2;
@@ -75,7 +76,7 @@ function safeError(error) {
     .slice(0, 300);
 }
 
-function postKey(owner, tid) {
+export function postKey(owner, tid) {
   return `${owner}_${tid}`;
 }
 
@@ -131,7 +132,7 @@ function commentParentOf(comment) {
   return value === undefined || value === null ? "" : String(value).trim();
 }
 
-function collectComments(mood, stats = null) {
+export function collectComments(mood, stats = null) {
   const out = [];
   const seen = new Set();
   const visit = (list, parentId = "") => {
@@ -312,6 +313,7 @@ export class QzoneCommentsManager {
     }
     this.stage3 = stage3;
     this.route = route;
+    this.owner = null;
     this.logger = logger;
     this.chat = chat;
     this.now = now;
@@ -433,6 +435,11 @@ export class QzoneCommentsManager {
   }
 
   async pollNow({ manual = false } = {}) {
+    // 阶段7 A2：生产轮询的唯一 owner 是 QzoneScenarioCoordinator。显式
+    // “立即检查”也转发给它，避免旧 JSON 轮询与场景 SQL 意图双写/双回复。
+    if (this.owner && typeof this.owner.manualPoll === "function") {
+      return this.owner.manualPoll();
+    }
     await this.init();
     if (this.inflight) return this.inflight;
     const task = this.#pollNow({ manual }).finally(() => {
@@ -1059,6 +1066,14 @@ export class QzoneCommentsManager {
       dedupeKey,
       joinExisting: false,
     };
+    // 显式 @ 的回复可能发生在某条被动回复（同一 route）正在执行时。此时
+    // 不能再放一个独立候选去等同一个 route 槽，否则父等子、子等父形成自锁；
+    // 合法地 join 当前父工作，让副作用仍在同一次受控执行里完成。
+    const parent = this.stage3.currentWork?.();
+    if (parent?.origin && parent.routeId && routeKey(route) === parent.routeId) {
+      options.origin = parent.origin;
+      options.joinExisting = true;
+    }
     const origin = this.stage3.captureWork(options);
     return this.stage3.runWork({ ...options, origin }, fn);
   }
@@ -1135,6 +1150,10 @@ export class QzoneCommentsManager {
     });
     if (run.blocked) return { status: "blocked", code: run.code };
     return run.value;
+  }
+
+  async composeReply({ kind, post, comment, config, chat = null }) {
+    return this.#decideReply({ kind, post, comment, config, chat });
   }
 
   async #decideReply({ kind, post, comment, config, chat = null }) {

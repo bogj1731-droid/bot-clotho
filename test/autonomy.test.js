@@ -109,9 +109,9 @@ async function dueScheduler(t, configOverrides = {}, dependencies = {}) {
   };
 }
 
-test("an overdue startup deadline posts one catch-up immediately and records the next time", async (t) => {
+test("an overdue startup deadline is dropped instead of posted (missed_no_catchup)", async (t) => {
   const root = await temporaryRoot(t);
-  const clock = new Date("2026-10-19T15:30:00.000Z");
+  let clock = new Date("2026-10-19T04:00:00.000Z");
   const stale = new Date(clock.getTime() - 5 * 60 * 60_000).toISOString();
   await writeSchedule(root, stale);
   let chatCalls = 0;
@@ -142,12 +142,19 @@ test("an overdue startup deadline posts one catch-up immediately and records the
     logger: { error() {}, debug() {} },
   });
   await autonomy.init();
-  assert.equal(autonomy.status().catchUp, true);
+  assert.equal(autonomy.status().catchUp, false);
+  assert.equal(autonomy.status().lastStatus, "missed_no_catchup");
+  assert.ok(new Date(autonomy.status().nextAt).getTime() > clock.getTime());
   await autonomy.start();
+  await autonomy.tick();
+  assert.equal(chatCalls, 0);
+  assert.equal(publishCalls, 0);
+
+  clock = new Date(autonomy.status().nextAt);
   await autonomy.tick();
   assert.equal(chatCalls, 1);
   assert.equal(publishCalls, 1);
-  assert.ok(new Date(autonomy.status().nextAt).getTime() > clock.getTime());
+  assert.equal(autonomy.status().catchUp, false);
   assert.equal(autonomy.status().quietDeferred, false);
   assert.match(chatRequest.messages[0].content, /南京当前天气：多云/);
   await autonomy.stop();

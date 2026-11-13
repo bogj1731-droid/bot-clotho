@@ -37,6 +37,7 @@ import { Engine } from "./engine.js";
 import { createCapabilityHost } from "./extensions/host.js";
 import { FollowUpScheduler } from "./follow-up.js";
 import { ScenarioScheduler } from "./hub/scenarios/scenario-scheduler.js";
+import { createQzoneScenarioCoordinator } from "./hub/scenarios/qzone.js";
 import { LearningRepository } from "./learning/repository.js";
 import { MemoryManager } from "./memory.js";
 import {
@@ -1602,6 +1603,35 @@ async function main() {
     onSent: () => qzoneComments.noteActivity(),
   });
   qzonePublisher = qzone;
+  // 空间生产（评论轮询、可选浏览/点赞、旧定时发布）统一收口到本协调器，
+  // 由 ScenarioScheduler 唯一 tick；Comments/Autonomy 的旧 timer 不再启动。
+  const qzoneScenario = createQzoneScenarioCoordinator({
+    root: stateRoot,
+    storage,
+    sources,
+    readGate,
+    getConfig,
+    stage3,
+    edge: qzoneEdge,
+    qzone,
+    comments: qzoneComments,
+    route: botRoute,
+    timeZone: "Asia/Shanghai",
+    logger,
+    isReady: () => gate.isBusinessReadEnabled(),
+    canInteractUser: async (uin) => {
+      const decision = await hub.checkContact({
+        ref: {
+          platform: "onebot",
+          namespace: "default",
+          externalId: String(uin),
+        },
+      });
+      return decision.ok === true && decision.value.allowed === true;
+    },
+    weather: capabilityHost.weather,
+  });
+  qzoneComments.owner = qzoneScenario;
   if (pendingQzoneCleanup.size) {
     const keys = [...pendingQzoneCleanup];
     pendingQzoneCleanup.clear();
@@ -1896,8 +1926,8 @@ async function main() {
       `晚安生命周期恢复失败：${goodnightInit?.message ?? goodnightInit?.code}`,
     );
   }
-  // 唯一生产 tick owner：回访/空闲收尾/群参与都挂到同一个 60 秒场景调度。
-  // autonomy/qzone 继续使用各自既有 timer，这里不重复触发，也不改变空间语义。
+  // 唯一生产 tick owner：回访/空闲收尾/群参与/晚安/空间场景都挂到同一个
+  // 60 秒场景调度；Autonomy 与 QzoneComments 不再保留各自的 60 秒生产 timer。
   const scenarioScheduler = new ScenarioScheduler({ logger });
   scenarioScheduler.register("follow-up", { tick: () => followUp.tick() });
   scenarioScheduler.register("idle-exit", { tick: () => idleExit.tick() });
@@ -1905,6 +1935,7 @@ async function main() {
     tick: () => groupParticipation.tick(),
   });
   scenarioScheduler.register("goodnight", { tick: () => goodnight.tick() });
+  scenarioScheduler.register("qzone-scenario", { tick: () => qzoneScenario.tick() });
   // 进程内真实回执登记：覆盖 route 尚未登记、没有持久 attempt 的控制面
   // 发送（G1），并处理“回声先于 RPC 回执”的短暂窗口。
   const sentRegistry = createSentMessageRegistry();
@@ -2447,7 +2478,8 @@ async function main() {
     stage3,
     route: botRoute,
   });
-  await autonomy.init();
+  // 不调用 autonomy.init()/start()：旧空间定时生产的唯一 owner 已交给
+  // qzoneScenario；保留实例仅为 Web 状态展示与显式转发入口。
 
   async function persistConfig(root, patch) {
     return controller.setConfig(await saveConfig(root, patch));
@@ -2456,8 +2488,7 @@ async function main() {
   async function onConfigChanged(next, { policyOnly = false } = {}) {
     controller.setConfig(next);
     if (!policyOnly) {
-      await autonomy.reconcile();
-      await qzoneComments.reconcile();
+      await qzoneScenario.reconcile();
     }
   }
 
@@ -2514,8 +2545,6 @@ async function main() {
   }
 
   await Promise.all([startAdapter(qq, "QQ"), startAdapter(onebot, "OneBot")]);
-  await qzoneComments.start();
-  await autonomy.start();
   await followUp.start();
   await scenarioScheduler.start();
   await userUnderstanding.start();
@@ -2543,6 +2572,7 @@ async function main() {
     await Promise.allSettled([
       autonomy.stop(),
       qzoneComments.stop(),
+      qzoneScenario.stop(),
       scenarioScheduler.stop(),
       followUp.stop(),
       qq.stop(),

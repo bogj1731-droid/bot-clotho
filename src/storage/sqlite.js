@@ -50,6 +50,10 @@ import {
   mainSql as groupParticipationMainSql,
   yearSql as groupParticipationYearSql,
 } from "./migrations/012-group-participation.js";
+import {
+  mainSql as qzoneScenarioMainSql,
+  yearSql as qzoneScenarioYearSql,
+} from "./migrations/013-qzone-scenario.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -111,6 +115,11 @@ const MIGRATIONS = Object.freeze([
     version: 12,
     mainSql: groupParticipationMainSql,
     yearSql: groupParticipationYearSql,
+  }),
+  Object.freeze({
+    version: 13,
+    mainSql: qzoneScenarioMainSql,
+    yearSql: qzoneScenarioYearSql,
   }),
 ]);
 
