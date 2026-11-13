@@ -24,6 +24,7 @@ const CHAT_ACTION_POLICY = new Set([
   "send_private_msg",
   "send_group_msg",
   "send_like",
+  "delete_msg",
   "set_input_status",
   "set_friend_add_request",
 ]);
@@ -215,6 +216,39 @@ export class OneBotAdapter {
       group_id: normalizeOneBotId(event.groupId ?? event.conversationId),
       message,
     });
+  }
+
+  /**
+   * 自身消息撤回能力声明。delete_msg 是 OneBot 标准动作，但当前实际实现
+   * 由 NapCat 提供；真实平台回执未在本阶段验证。
+   */
+  recallCapability(event) {
+    return Object.freeze({
+      supported: event?.channel === "onebot",
+      action: "delete_msg",
+      implementation: "napcat",
+      label: "NapCat delete_msg",
+    });
+  }
+
+  /** 仅撤回当前 bot 自己已发送的消息；ID 必须来自持久投递单元。 */
+  async recall(event, messageId) {
+    if (event?.channel !== "onebot") {
+      throw new AdapterError(
+        "OneBot recall is not supported for this channel",
+        "ONEBOT_RECALL_UNSUPPORTED",
+        { category: "unsupported" },
+      );
+    }
+    const raw = String(messageId ?? "").trim();
+    if (!raw) {
+      throw new AdapterError("OneBot recall needs a message id", "ONEBOT_RECALL_ID_INVALID", {
+        category: "validation",
+      });
+    }
+    const numeric = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    const paramsId = Number.isSafeInteger(numeric) ? numeric : raw;
+    return this.call("delete_msg", { message_id: paramsId });
   }
 
   async setInputStatus(event) {

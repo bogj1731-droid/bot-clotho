@@ -39,6 +39,7 @@ const OVERRIDE_RULES = Object.freeze({
   }),
   gateway: Object.freeze({
     maxUnits: Object.freeze({ kind: "integer", min: 1, max: 8 }),
+    typoProbability: Object.freeze({ kind: "number", min: 0, max: 0.1 }),
   }),
   budget: Object.freeze({
     dailyLimitMicros: Object.freeze({ kind: "positive-or-null" }),

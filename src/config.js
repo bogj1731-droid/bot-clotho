@@ -114,6 +114,8 @@ export const defaultConfig = deepFreeze({
   gateway: {
     // 单轮回复最多拆成几个有序语义单元；1 表示只允许一个单元。
     maxUnits: 4,
+    // 普通闲聊的本地轻微错字概率；0 关闭，最大 0.1。
+    typoProbability: 0,
   },
   ai: {
     baseUrl: "https://api.deepseek.com",
@@ -609,6 +611,14 @@ function validateConfig(config) {
     config.gateway.maxUnits > 8
   ) {
     throw new TypeError("gateway.maxUnits 必须是 1..8 的整数");
+  }
+  if (
+    typeof config.gateway.typoProbability !== "number" ||
+    !Number.isFinite(config.gateway.typoProbability) ||
+    config.gateway.typoProbability < 0 ||
+    config.gateway.typoProbability > 0.1
+  ) {
+    throw new TypeError("gateway.typoProbability 必须在 0..0.1 之间");
   }
   if (!isPlainObject(config.ai)) throw new TypeError("ai 必须是对象");
   assertUrl(config.ai.baseUrl, "ai.baseUrl");

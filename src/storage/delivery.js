@@ -23,6 +23,12 @@ const AUDIT_KINDS = Object.freeze({
   unknown: "delivery_unknown",
 });
 const DEFAULT_SEND_FAILED = "SEND_FAILED";
+const RECALL_STATUSES = new Set([
+  "recall_succeeded",
+  "recall_failed",
+  "recall_unknown",
+  "recall_unavailable",
+]);
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -660,6 +666,88 @@ export class DeliveryRepository {
         });
 
         return ok({ unitId, status: target });
+      }),
+    );
+  }
+
+  /**
+   * 自身已发送消息的撤回尝试事实。只追加 attempt，不改 sent 状态与正文；
+   * 撤回成功/失败/未知/无能力都如实记录，重复回执不覆盖首条事实。
+   *
+   * @param {string} unitId
+   * @param {{status: string, code?: string|null, platformMessageId?: string|null}} [options]
+   * @returns {Promise<{ok: true, value: {unitId: string, status: string, attemptNo: number}}
+   *   | {ok: false, code: string, retryable: boolean, message: string}>}
+   */
+  async recordRecall(unitId, options = {}) {
+    if (!isNonEmptyString(unitId)) {
+      return fail("INVALID_UNIT_ID", "unitId 必须是非空字符串");
+    }
+    if (!isRecord(options)) {
+      return fail("INVALID_OPTIONS", "options 必须是普通对象");
+    }
+    const { status, code = null, platformMessageId = null } = options;
+    if (!RECALL_STATUSES.has(status)) {
+      return fail("INVALID_RECALL_STATUS", "status 不是允许的撤回事实");
+    }
+    if (code !== null && !isNonEmptyString(code)) {
+      return fail("INVALID_ERROR_CODE", "code 必须是非空字符串或 null");
+    }
+    if (platformMessageId !== null && !isNonEmptyString(platformMessageId)) {
+      return fail("INVALID_RECEIPT", "platformMessageId 必须是非空字符串或 null");
+    }
+
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const unit = this.#selectUnit(db, unitId);
+        if (!unit) {
+          return fail("UNIT_NOT_FOUND", `delivery unit ${unitId} 不存在`);
+        }
+        if (unit.status !== "sent") {
+          return fail(
+            "UNIT_NOT_SENT",
+            `delivery unit ${unitId} 尚未确认发送，不能记录撤回`,
+          );
+        }
+        if (
+          platformMessageId !== null &&
+          unit.platform_message_id !== null &&
+          String(unit.platform_message_id) !== String(platformMessageId)
+        ) {
+          return fail(
+            "RECEIPT_CONFLICT",
+            `delivery unit ${unitId} 的平台消息 ID 不一致`,
+          );
+        }
+        const existing = db
+          .prepare(
+            `SELECT attempt_no, status FROM delivery_attempts
+              WHERE unit_id = ? AND status LIKE 'recall_%'
+              ORDER BY attempt_no DESC LIMIT 1`,
+          )
+          .get(unitId);
+        if (existing) {
+          if (existing.status === status) {
+            return ok({
+              unitId,
+              status,
+              attemptNo: existing.attempt_no,
+              idempotent: true,
+            });
+          }
+          return fail(
+            "RECEIPT_CONFLICT",
+            `delivery unit ${unitId} 已有不同的撤回回执`,
+          );
+        }
+        const now = Date.now();
+        const attemptNo = this.#latestAttemptNo(db, unitId) + 1;
+        db.prepare(
+          `INSERT INTO delivery_attempts
+             (id, unit_id, attempt_no, started_at, finished_at, status, error_code)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(newId("attempt"), unitId, attemptNo, now, now, status, code);
+        return ok({ unitId, status, attemptNo });
       }),
     );
   }

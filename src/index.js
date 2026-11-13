@@ -25,6 +25,8 @@ import {
   segmentReply,
 } from "./delivery.js";
 import { maxUnitsFor } from "./gateway/expression-plan.js";
+import { createCorrectionCoordinator } from "./gateway/correction.js";
+import { appendDeliveredCorrection } from "./gateway/commit.js";
 import { Engine } from "./engine.js";
 import { createCapabilityHost } from "./extensions/host.js";
 import { FollowUpScheduler } from "./follow-up.js";
@@ -608,6 +610,25 @@ export function createReplyFlow({
     });
   }
 
+  const corrections = createCorrectionCoordinator({
+    journal,
+    logger,
+    readGate,
+    governance,
+    deliver: ({ adapter, event, reply, plan, access, sourceEventIds, inputVersion, accessVersion, signal }) =>
+      deliverPreparedPlan(adapter, event, reply, {
+        plan,
+        access,
+        sourceEventIds,
+        inputVersion,
+        accessVersion,
+        signal,
+        delayMs: 0,
+      }),
+    appendCorrected: (reply, delivered) =>
+      appendDeliveredCorrection(engine, reply, delivered),
+  });
+
   async function processEventInner(
     adapter,
     event,
@@ -745,6 +766,20 @@ export function createReplyFlow({
             }
           : undefined,
       });
+      if (outcome?.status === "sent" && reply?.expressionPlan?.typo) {
+        try {
+          const correction = await corrections.handle({
+            adapter,
+            event,
+            reply,
+            outcome,
+            signal,
+          });
+          if (correction) outcome.correction = correction;
+        } catch (error) {
+          safeLog(logger, "warn", "typo correction failed", error);
+        }
+      }
       if (
         deferCommit &&
         !firstSegmentCommitted &&
@@ -816,7 +851,13 @@ export function createReplyFlow({
     }
   }
 
-  return { conversationAllowed, deliverReply, deliverPreparedPlan, processEvent };
+  return {
+    conversationAllowed,
+    deliverReply,
+    deliverPreparedPlan,
+    processEvent,
+    cancelCorrections: (scope) => corrections.cancelForScope(scope),
+  };
 }
 
 // 部分消费者在 ActionService/OneBot 就绪前就要构造。给它们一个晚绑定的
@@ -1135,6 +1176,7 @@ async function main() {
       if (scope?.type === "global") {
         for (const key of delivery._cancellations?.keys?.() ?? []) delivery.cancel(key);
       }
+      replyFlow?.cancelCorrections?.(scope);
     },
   });
   debugState.current = debugSessions;
@@ -1621,7 +1663,7 @@ async function main() {
     typing,
     activity,
     journal,
-    governance: { hub, gate },
+    governance: { hub, gate, sources },
     readGate,
     logger,
     isTakeover: async (event) => {

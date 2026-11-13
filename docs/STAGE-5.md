@@ -1,14 +1,14 @@
-# 阶段5：表达、轻互动与真实送达（S5A/A1 + S5B/A2 完成范围）
+# 阶段5：表达、轻互动与真实送达（S5A/A1 + S5B/A2 + S5C/A3 完成范围）
 
 ## 当前状态（2026-11-13）
 
 S5A 已完成 A1（有序表达单元与保护性本地格式化）及 A5 随批的“真实消费者消费 + 最小资源归一/拒绝”部分。真实 `Engine` 的主回复成功分支已经消费新模块：模型输出若是普通文本，就按单 text 计划本地格式化；若带可选 `[[alice-units]]` 信封，则按同一次生成给出的有序 text/face/image 单元生成可信计划。旧 `reply.text/faces/images` 保持兼容，`reply.expressionPlan` 是新接口。表情 claim 现在返回可信 `resource` 引用；裸 `send_image` URL 因没有既有可信解析边界而明确拒绝，不再进入旧发送器。
 
-S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯一 gateway 逐单元实际发送、逐单元核验、取消未开始单元，并按真实 sent/failed/unknown 结果写入既有 SQL 投递账本；Engine 原来的 assistant 投递提交实现已迁到唯一提交服务，`Engine.commitTurn/commitDeliveredTurn` 只做兼容转发。FollowUp、绑定控制与本机 HTTP 已在 S5B-CONSUMERS 中接入同一 gateway（见下节）；错字/撤回（S5C）与能力/轻互动（S5D）未开始。真实 QQ/NapCat、付费 AI、服务启动与部署仍未验证。
+S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯一 gateway 逐单元实际发送、逐单元核验、取消未开始单元，并按真实 sent/failed/unknown 结果写入既有 SQL 投递账本；Engine 原来的 assistant 投递提交实现已迁到唯一提交服务，`Engine.commitTurn/commitDeliveredTurn` 只做兼容转发。FollowUp、绑定控制与本机 HTTP 已在 S5B-CONSUMERS 中接入同一 gateway（见下节）。S5C 已完成 A3 的本批范围：普通闲聊的本地可逆错字、自身已发送消息的真实撤回、撤回成功后的来源/读路径失效与正确文本补发；轻互动/自消息匹配/接管（S5D）仍未开始。真实 QQ/NapCat、付费 AI、服务启动与部署仍未验证。
 
-本批真实执行的是定向小测试，不是阶段末全量：`npm test` / `npm run check` 未运行；这些数字不能替代 §7 的阶段末验收，也不能跨批相加。S5B 上游批次受影响子集 179/179 通过（含 6 项新增，既有 173 项）；S5B-CONSUMERS 另跑 7 个受影响文件 76/76（见下节），两者不累加。8 个改动源码语法检查通过。
+本批真实执行的是定向小测试，不是阶段末全量：`npm test` / `npm run check` 未运行；这些数字不能替代 §7 的阶段末验收，也不能跨批相加。S5B 上游批次受影响子集 179/179 通过（含 6 项新增，既有 173 项）；S5B-CONSUMERS 另跑 7 个受影响文件 76/76（见下节）；S5C 新增 7 项撤回/错字测试，受影响子集 9 个文件 60/60。三者不累加。12 个改动源码与新增测试的 `node --check` 通过。
 
-过程偏差：S5B代理两次用Python heredoc修改新增测试，违反已约定的read/edit编辑方式，已在自测记录及父状态保留并告知用户；未发生权限拒绝，也不声称全程编辑方式合规。S5B-CONSUMERS另披露多次以只读sed查看片段，违反使用read工具的约定，未用于写项目。未额外重写可用实现或重跑全量；后续实例禁止以shell/Python/inline JS写项目文件。
+过程偏差：S5B代理两次用Python heredoc修改新增测试，违反已约定的read/edit编辑方式，已在自测记录及父状态保留并告知用户；未发生权限拒绝，也不声称全程编辑方式合规。S5B-CONSUMERS另披露多次以只读sed查看片段，S5C披露数次只读shell grep取行号，均违反read/grep工具约定，未用于写项目。S5C未报告权限拒绝或写入方式偏差。未额外重写可用实现或重跑全量；后续实例禁止以shell/Python/inline JS写项目文件。
 
 待处理的已知缺口：S5B-CONSUMERS首次绑定若route尚未登记，仍发送但不记持久attempt。实现者报告succeeded，父会话按原gateway事实要求登记为partial；76项通过不证明这一分支满足完整验收。该缺口保留到阶段末唯一新增边界核对与预留修复，不因维持控制面可用性就视为已完成。其他消费者已接线，不阻塞不依赖此分支的撤回/轻互动实现。
 
@@ -78,6 +78,43 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 - 8 个改动源码（`gateway/delivery.js`、`gateway/expression-plan.js`、`storage/delivery.js`、`hub/binding-commands.js`、`hub/local-chat.js`、`server.js`、`follow-up.js`、`index.js`）`node --check` 均退出 0。
 - 未运行 `npm test`/`npm run check`/全量矩阵；这些数字不与其他批次相加。
 
+## S5C 完成范围（2026-11-13）
+
+本批把“普通闲聊的一处可逆错字”和“自身已发送消息的真实撤回/纠正”接入唯一 gateway；不复制发送、事实、来源或历史提交实现，也不做 S5D 的拍一拍/reaction/自消息匹配/接管。
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/gateway/typo.js`（新） | 只复制一个句末语气词（`吧/呢/啊/呀/嘛/哦/啦`）：纯中文 4–60 字、避开保护格式与时间/金额/地址/否定/危险/控制语境；`applyTypo` 返回可见错字 + `{position,char}`，`revertTypo` 只按该位置删除一个字符，不猜正文 |
+| `src/gateway/expression-plan.js` | `buildExpressionPlan` 新增可选 `typo`；概率只在该可信计划构建时决定一次，计划只持久 `{unitOrdinal,unitId,position,char}`，可见正文仍是带错字的唯一正文 |
+| `src/engine.js` | 仅最终模型回复、OneBot、普通 support、无工具/动作/媒体时允许 typo；工具耗尽/动作结果分支不制造错字 |
+| `src/gateway/correction.js`（新） | 撤回/纠正协调器：校验计划 typo、同一 route、本 bot 已 sent text 单元与真实平台 ID；调用适配器撤回；按真实结果写 recall 事实；只有平台撤回成功且来源投影成功后才补发正确文本；支持按 scope 取消未开始纠正、对在途调用等待真实 settle |
+| `src/adapters/onebot.js` | 新增 `recallCapability(event)` 与 `recall(event,messageId)`：经既有 `call` 走 `delete_msg`，标注 `implementation:"napcat"`；无独立网络/发送实现 |
+| `src/adapters/qq.js` | 未声明撤回能力；官方 QQ 纠正记录 `recall_unavailable`，不伪造成功 |
+| `src/security/read-gate.js` | 投递行除原来源可读性外，再按 `routeId + platformMessageId` 的来源状态过滤；已撤回的 assistant 行不再进入普通上下文 |
+| `src/storage/delivery.js` | 新增 `recordRecall`：只对已 sent 单元追加一条 attempt 事实（`recall_succeeded/failed/unknown/unavailable`），不改写原 sent 正文/状态/审计，重复同事实幂等、不同事实冲突 |
+| `src/gateway/delivery.js` | 真实回执 ID 统一转非空字符串后再落账，修复 OneBot 数字 `message_id` 导致 sent 被记 unknown、无法撤回的问题 |
+| `src/gateway/commit.js` | 新增 `appendDeliveredCorrection`：纠正文本作为新 sent unit 的 assistant-only 历史，不重写原正文、不重复 user 轮、不触发学习 |
+| `src/config.js`、`src/hub/debug-session.js` | `gateway.typoProbability` 默认 0、校验 0–0.1；调试白名单同名 number 覆盖，硬保护规则不随 debug 移除 |
+| `src/index.js` | `createReplyFlow` 在 sent 且计划带 typo 时调用协调器；`deliverPreparedPlan` 复用 fresh access/source/TTL；debug `onInvalidate` 取消该 scope 的未开始纠正 |
+| `test/gateway-correction.test.js`（新） | 7 项 Engine/SQLite → gateway + 假平台撤回定向测试（受控scope注入，不据此声称完整Hub ingress已验证） |
+
+### 撤回/纠正行为
+
+- 只有当前完整 route/bot、本 gateway 实际 sent 的 text 单元、且账本保存了真实平台消息 ID，才可能调用 `delete_msg`；模型文本、用户消息、其他 bot/route 的 ID 一律不猜、不撤回。
+- 能力缺失：记录 `recall_unavailable`，返回 unavailable，不补发、不声称撤回；能力声明来自适配器，OneBot 的 NapCat 实现仍属真实平台未验证。
+- 平台调用开始后等待真实 settle：成功记 `recall_succeeded`，明确未执行记 `recall_failed`，超时/无法判定记 `recall_unknown`；failed/unknown 不重放、不创建撤回墓碑、不补发。
+- 只有撤回成功并完成 `sources.invalidate(kind:"recall")` 投影后，才从原可见正文删除一处插入字符、用 `deliverPreparedPlan` 发送新的单 text 单元；新单元仍按当前 access/来源/TTL 复核，成功后才以新 unitId 写 assistant-only 历史。正确原文不建缓存、不用于复活已撤回 source。
+- 新输入/debug 停止可取消尚未调用平台的纠正；已开始的平台调用不被 Abort 打断，结果仍如实落账；撤回已成功但补发前被取消时只保留撤回事实，不重放。
+
+### S5C 测试
+
+均在 `.harness/stage5-implementation/S5C` 下、`TMPDIR=<own tmp>` 执行；详细命令/退出码/失败修复见同目录 `self-test.md`。
+
+- `node --test test/gateway-correction.test.js`：7/7（默认 0 与保护文本、可逆错字、真实 Engine 撤回成功→来源失效/历史隐藏/补发、failed 与 unknown 不假成功不重放、能力缺失 unavailable、开始前取消、在途取消仍落账）。
+- 受影响子集 9 个文件 60/60：`gateway-correction`、`gateway-delivery`、`delivery`、`persistent-delivery`、`read-engine`、`source-governance`、`consumer-gateway`、`stage3-runtime-debug`、`onebot-normalize`。
+- 12 个改动源码 + 新测试 `node --check` 均退出 0；`npm test`/`npm run check` 未运行。
+- 真实 QQ/NapCat `delete_msg`、真实 HTTP 断开、崩溃恢复、付费 AI 与阶段末全量验收均未验证；测试使用假发送/撤回 adapter，不声称真实平台回执。
+
 ## S5A 本批落点
 
 | 文件 | 职责 |
@@ -144,5 +181,5 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 2. `storage/delivery.js` 的 `createPlan` 已支持 text/face/image 三种 payload；旧文本类 kind 仍要求 `payload.text`，避免既有调用面断裂。真实 face/image 平台送达未验证。
 3. `review` 质量档若替换草稿，替换文本仍会作为该轮最终 `text` 进入计划；多单元信封在审校替换时可能丢失，仅在 cost/默认链验证。
 4. 信封前缀是保留哨兵；普通文本若恰好以 `[[alice-units]]` 开头会被当作信封解析，非法则明确抑制。
-5. 真实平台 capability、撤回/拍一拍/reaction、自消息匹配与人工接管均未实现/未验证（A3/A4）。
+5. 真实平台 capability、拍一拍/reaction、自消息匹配与人工接管均未实现/未验证（A4）；A3 的 OneBot `delete_msg` 只在假适配器验证，NapCat/QQ 真实撤回与撤回后的客户端显示未验证。S5B-CONSUMERS 首次绑定未登记 route 仍发送但不落 attempt 的 G1 缺口仍待父任务唯一核对/预留修复，本批未修。
 6. 不支持音视频/任意 URL 下载器/新媒体生成 provider；`send_image` 只做明确拒绝，未接入可信远程资源登记。

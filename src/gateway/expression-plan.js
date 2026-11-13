@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { formatText } from "../chat/format-text.js";
 import { routeKey } from "../core/keys.js";
+import { applyTypo, TYPO_MAX_PROBABILITY } from "./typo.js";
 
 export const EXPRESSION_PLAN_VERSION = 1;
 export const DEFAULT_MAX_UNITS = 4;
@@ -380,6 +381,31 @@ function formatUnitText(unit, { verbatim = false } = {}) {
   return { ...unit, payload: { text: formatText(unit.payload.text).text } };
 }
 
+function normalizeTypoOption(typo) {
+  if (typo === undefined || typo === null) return null;
+  if (typeof typo !== "object" || Array.isArray(typo)) {
+    throw new ExpressionPlanError("INVALID_TYPO", "typo 必须是对象或 null");
+  }
+  if (typo.allowed === false) return null;
+  const probability = typo.probability ?? 0;
+  if (
+    typeof probability !== "number" ||
+    !Number.isFinite(probability) ||
+    probability < 0 ||
+    probability > TYPO_MAX_PROBABILITY
+  ) {
+    throw new ExpressionPlanError(
+      "INVALID_TYPO",
+      `typo.probability 必须在 0..${TYPO_MAX_PROBABILITY} 之间`,
+    );
+  }
+  if (probability === 0) return null;
+  return {
+    probability,
+    random: typeof typo.random === "function" ? typo.random : Math.random,
+  };
+}
+
 /**
  * 生成可信表达计划。
  *
@@ -413,6 +439,7 @@ export function buildExpressionPlan({
   ttlMs = DEFAULT_PLAN_TTL_MS,
   inputVersion = null,
   verbatimText = false,
+  typo = null,
 } = {}) {
   if (typeof text !== "string") {
     throw new ExpressionPlanError("INVALID_TEXT", "表达计划需要字符串正文");
@@ -464,7 +491,21 @@ export function buildExpressionPlan({
   }
   units.push(...collectImages({ media, images }, access, warnings));
   enforceMaxUnits(units, maxUnits, warnings);
-  units = units.map((unit) => formatUnitText(unit, { verbatim: verbatimText }));
+  const typoOption = normalizeTypoOption(typo);
+  let typoCorrection = null;
+  units = units.map((unit, ordinal) => {
+    const formatted = formatUnitText(unit, { verbatim: verbatimText });
+    if (!typoCorrection && typoOption && formatted.kind === "text") {
+      const changed = applyTypo(formatted.payload.text, {
+        random: typoOption.random,
+      });
+      if (changed) {
+        typoCorrection = { ...changed.correction, unitOrdinal: ordinal };
+        return { ...formatted, payload: { text: changed.text } };
+      }
+    }
+    return formatted;
+  });
 
   const routeInfo = routeSnapshot(route) ?? routeSnapshot(access?.route) ?? null;
   const routeId = resolveRouteId(routeInfo, access);
@@ -507,6 +548,14 @@ export function buildExpressionPlan({
     };
   });
 
+  const typoInfo = typoCorrection
+    ? {
+        unitOrdinal: typoCorrection.unitOrdinal,
+        unitId: planUnits[typoCorrection.unitOrdinal]?.unitId ?? null,
+        position: typoCorrection.position,
+        char: typoCorrection.char,
+      }
+    : null;
   const textUnits = planUnits.filter((unit) => unit.kind === "text");
   const legacyText =
     textUnits.length === 0
@@ -545,6 +594,7 @@ export function buildExpressionPlan({
     expiresAt,
     maxUnits,
     units: planUnits,
+    typo: typoInfo,
     legacy: {
       text: legacyText,
       faces: legacyFaces,

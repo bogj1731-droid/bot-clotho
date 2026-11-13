@@ -4,7 +4,7 @@
 // 通过后才允许 StoreRepository 解析正文或参与排序/限额。本模块不构造宽松 access，
 // 也不从模型输入读取 actor/purpose；local 聊天是唯一由代码构造的受限本地 access。
 import { canRead, intersectAudiences, makeAccessContext } from "./access.js";
-import { parseAudienceJson } from "../sources/keys.js";
+import { parseAudienceJson, sourceKey } from "../sources/keys.js";
 import { routeKey } from "../core/keys.js";
 
 const CHUNK = 200;
@@ -157,7 +157,8 @@ export class ReadGate {
       const placeholders = part.map(() => "?").join(",");
       const rows = this.#storage.main
         .prepare(
-          `SELECT du.id AS unit_id, dp.id AS plan_id, t.source_ids_json
+          `SELECT du.id AS unit_id, du.platform_message_id,
+                  dp.id AS plan_id, dp.route_id AS plan_route_id, t.source_ids_json
              FROM delivery_units du
              JOIN delivery_plans dp ON dp.id = du.plan_id
              LEFT JOIN turns t ON t.id = dp.turn_id
@@ -167,6 +168,45 @@ export class ReadGate {
       for (const row of rows) map.set(row.unit_id, row);
     }
     return map;
+  }
+
+  /**
+   * 已撤回的自身投递单元：只按 routeId + 平台消息 ID 的独立来源墓碑判断，
+   * 不读正文，也不把“本地没有原文”当成可见。
+   */
+  async #recalledUnitIds(rows, unitSources) {
+    const byKey = new Map();
+    for (const row of rows) {
+      if (row.kind !== "delivery") continue;
+      const info = unitSources.get(row.unit_id);
+      if (!info?.plan_route_id || !info?.platform_message_id) continue;
+      let key = null;
+      try {
+        key = sourceKey({
+          routeId: info.plan_route_id,
+          platformMessageId: info.platform_message_id,
+        });
+      } catch {
+        key = null;
+      }
+      if (key) byKey.set(key, row.unit_id);
+    }
+    const recalled = new Set();
+    const keys = [...byKey.keys()];
+    if (keys.length === 0) return recalled;
+    for (const part of chunks(keys)) {
+      const placeholders = part.map(() => "?").join(",");
+      const records = this.#storage.main
+        .prepare(
+          `SELECT source_key, status FROM source_status
+            WHERE source_key IN (${placeholders})`,
+        )
+        .all(...part);
+      for (const record of records) {
+        if (record.status !== "active") recalled.add(byKey.get(record.source_key));
+      }
+    }
+    return recalled;
   }
 
   /** 事件 ID → 来源键，供记忆证据/交付快照使用。 */
@@ -486,6 +526,7 @@ export class ReadGate {
       .map((row) => row.unit_id);
     const eventSources = await this.#eventSources(eventIds);
     const unitSources = await this.#unitSources(unitIds);
+    const recalledUnitIds = await this.#recalledUnitIds(rows, unitSources);
     const allowed = [];
     for (const row of rows) {
       if (row.kind === "legacy_history") {
@@ -519,6 +560,7 @@ export class ReadGate {
         continue;
       }
       if (row.kind === "delivery") {
+        if (recalledUnitIds.has(row.unit_id)) continue;
         const sourceInfo = unitSources.get(row.unit_id);
         let sourceIds = [];
         try {

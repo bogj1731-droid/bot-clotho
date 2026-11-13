@@ -730,7 +730,13 @@ async function deliverUnitPlan({
               ...extraResult(),
             };
           }
-          const platformMessageId = receiptMessageId(receipt);
+          const receiptId = receiptMessageId(receipt);
+          const platformMessageId =
+            receiptId === null ||
+            receiptId === undefined ||
+            String(receiptId).trim() === ""
+              ? null
+              : String(receiptId);
           if (journal && unitId) {
             try {
               const recorded = await journal.recordSent(unitId, {

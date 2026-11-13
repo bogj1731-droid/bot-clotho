@@ -338,6 +338,7 @@ export class Engine {
     access = null,
     sourceSnapshot = null,
     sourceEventIds = [],
+    typo = null,
   }) {
     const inputVersion =
       this.readGate &&
@@ -358,6 +359,7 @@ export class Engine {
         sourceEventIds,
         maxUnits: maxUnitsFor(config),
         inputVersion,
+        typo,
       });
       return { plan };
     } catch (error) {
@@ -1815,6 +1817,17 @@ export class Engine {
       let finalFaces = faces;
       let finalImages = replyImages;
       if (!reviewed.silent) {
+        const typoProbability = config?.gateway?.typoProbability ?? 0;
+        const typoAllowed =
+          typoProbability > 0 &&
+          event?.channel === "onebot" &&
+          support?.level === "ordinary" &&
+          support?.style?.noTypos !== true &&
+          !actionExecuted &&
+          !event?.qzoneCommentResult &&
+          faces.length === 0 &&
+          replyImages.length === 0 &&
+          replyMedia.length === 0;
         const expression = this._expressionPlanFor({
           text,
           faces,
@@ -1825,6 +1838,7 @@ export class Engine {
           access,
           sourceSnapshot,
           sourceEventIds: sourceEventIdList,
+          typo: typoAllowed ? { probability: typoProbability } : null,
         });
         if (expression.error) {
           return {

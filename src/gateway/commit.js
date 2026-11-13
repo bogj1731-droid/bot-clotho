@@ -258,6 +258,42 @@ export async function commitDeliveredTurn(
   });
 }
 
+/**
+ * 错字纠正的 assistant-only 历史追加：只写真实已发送的纠正文本，不重复写
+ * user、不触发关系/长期记忆/理解学习，也不复活被撤回的旧 unit。
+ *
+ * @param {import("../engine.js").Engine} engine
+ * @param {object} reply 原回复（提供 turn）
+ * @param {{assistantText: string, assistantUnitId: string}} delivered
+ * @returns {Promise<boolean>}
+ */
+export async function appendDeliveredCorrection(
+  engine,
+  reply,
+  { assistantText, assistantUnitId } = {},
+) {
+  const turn = reply?.turn;
+  if (!turn || typeof assistantText !== "string" || assistantText.trim() === "") {
+    return false;
+  }
+  if (typeof assistantUnitId !== "string" || assistantUnitId === "") {
+    throw new TypeError("纠正正文需要已发送的投递单元");
+  }
+  return engine._serialize(turn.conversationKey, async () => {
+    const accessOk = await currentAccess(engine, turn);
+    turn.stale = !accessOk;
+    if (!accessOk) return false;
+    await engine.store.append(turn.conversationKey, [
+      {
+        role: "assistant",
+        content: assistantText,
+        unitId: assistantUnitId,
+      },
+    ]);
+    return true;
+  });
+}
+
 /** 给 Engine 挂载唯一的提交服务；方法签名与旧 Engine 方法保持一致。 */
 export function createDeliveryCommitService(engine) {
   if (!engine || typeof engine !== "object") {
