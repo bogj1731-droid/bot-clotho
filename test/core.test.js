@@ -330,6 +330,7 @@ test("config deep merge, validation, secret preservation, and public scrubbing",
     quietHours: { start: 23, end: 8 },
     timezone: "Asia/Shanghai",
     retryDelayMinutes: 5,
+    expiresMinutes: 30,
   });
   assert.deepEqual(defaultConfig.firstContact, {
     enabled: false,

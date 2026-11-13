@@ -86,6 +86,8 @@ import {
   canCollectEvent,
   canCollectTrustedNotice,
   canInteractEvent,
+  isBotSender,
+  isSelfFact,
   listRestrictedSupportSource,
   loadRuntimeGate,
 } from "./hub/runtime-policy.js";
@@ -680,9 +682,15 @@ export function createReplyFlow({
     } = {},
   ) {
     if (signal?.aborted) throw new BatchCancelledError();
+    const latest = getConfig();
+    const fact = event?.fact ?? null;
+    // 统一发送边界信任上游 fact：自身回声/bot 发送者即使带采集例外，也绝不
+    // 进入 Engine 或本地支持发送。真实入口的 interaction 门之外再兜一层。
+    if (fact?.route && (isSelfFact(fact) || isBotSender(latest, fact, fact.senderId))) {
+      return { status: "suppressed" };
+    }
     const stopTyping = typing.start(event);
     try {
-      const latest = getConfig();
       const restrictedSupport = restrictedLocalSupportDanger(event, latest);
       if (latest.policy?.paused) {
         return { status: "suppressed" };

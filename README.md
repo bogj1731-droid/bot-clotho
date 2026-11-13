@@ -671,6 +671,9 @@ releases/                    历史发布包
 - [协作约定](docs/WORKING-AGREEMENTS.md)：git、文档、DeepSeek max 委派与必要验证边界。
 - [阶段2记录](docs/STAGE-2.md)：身份、名单、来源权限和撤回删除治理。
 - [阶段3记录](docs/STAGE-3.md)：预算、关系作息、统一动作和 debug；实施与验证状态以记录为准。
+- [阶段4记录](<docs/STAGE-4.md>)：授权上下文、工具生成、人格、增量学习与现有能力 Host。
+- [阶段5记录](<docs/STAGE-5.md>)：统一 gateway、逐单元送达、撤回补正与自消息接管。
+- [阶段6记录](<docs/STAGE-6.md>)：初见、群场景、统一回访与晚安；当前进度、验证结果和限制以记录为准。
 - `docs/TROUBLESHOOTING.md`：常见故障排查。
 - `docs/HUMANLIKE-CHECKLIST.md`：15 项拟人化目标的代码、测试与边界验收矩阵。
 

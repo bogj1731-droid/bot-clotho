@@ -24,6 +24,9 @@ import { collectionAllowsRoute } from "../runtime-policy.js";
  * - 任何新群消息取消 bubble；同一 actor 新话取消其 interest；跨 actor
  *   只在可核验引用 + 有限纠正证据时取消，不做 AI 分类；
  * - 自身禁言/离群/群关闭立即取消 pending；解禁/新入群只清状态，不重放。
+ * - 自身禁言、整群禁言、自身离群是三个独立派生位，落 SQLite
+ *   group_participation_state；重启后仍拦截，只有对应解除或真实重新入群
+ *   才恢复，解除不重放旧稿。
  *
  * 本模块没有自己的永久 interval：由 index 的既有 60s tick 显式调用，
  * close/drain/tick/cancelForRoute 已导出给 S6C 统一调度。
@@ -186,6 +189,7 @@ export class GroupParticipationCoordinator {
   #states = new Map();
   #seenInterests = new Set();
   #inflight = new Set();
+  #persistedLoaded = false;
 
   constructor({
     getConfig,
@@ -274,24 +278,99 @@ export class GroupParticipationCoordinator {
     return isPlainObject(config?.policy) ? config.policy : {};
   }
 
+  #db() {
+    try {
+      const db = this.#store?.storage?.main;
+      return db ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  #lifecycleOf(state) {
+    if (state.leftGroup) return "left";
+    if (state.selfBanned || state.wholeBanned) return "banned";
+    return "active";
+  }
+
+  #newState(routeId) {
+    return {
+      routeId,
+      samples: [],
+      pending: null,
+      inflight: false,
+      awaiting: null,
+      missedBubbles: 0,
+      lifecycle: "active",
+      selfBanned: false,
+      wholeBanned: false,
+      leftGroup: false,
+      lastBubbleAttemptAt: 0,
+      lastInterestAttemptAt: 0,
+      lastInterestAttemptActor: null,
+      lastInterestAttemptActorAt: 0,
+      interestDay: 0,
+      bubbleDay: 0,
+      dayKey: null,
+    };
+  }
+
+  #ensurePersisted() {
+    if (this.#persistedLoaded) return;
+    this.#persistedLoaded = true;
+    const db = this.#db();
+    if (!db) return;
+    try {
+      const rows = db
+        .prepare(
+          "SELECT route_id, self_banned, whole_banned, left_group " +
+            "FROM group_participation_state",
+        )
+        .all();
+      for (const row of rows) {
+        const routeId = String(row.route_id);
+        const state = this.#states.get(routeId) ?? this.#newState(routeId);
+        state.selfBanned = row.self_banned === 1;
+        state.wholeBanned = row.whole_banned === 1;
+        state.leftGroup = row.left_group === 1;
+        state.lifecycle = this.#lifecycleOf(state);
+        this.#states.set(routeId, state);
+      }
+    } catch (error) {
+      this.#warn("群生命周期恢复失败", error);
+    }
+  }
+
+  #persistState(state) {
+    const db = this.#db();
+    if (!db) return;
+    try {
+      db.prepare(
+        "INSERT INTO group_participation_state " +
+          "(route_id, self_banned, whole_banned, left_group, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT(route_id) DO UPDATE SET " +
+          "self_banned = excluded.self_banned, " +
+          "whole_banned = excluded.whole_banned, " +
+          "left_group = excluded.left_group, " +
+          "updated_at = excluded.updated_at",
+      ).run(
+        state.routeId,
+        state.selfBanned ? 1 : 0,
+        state.wholeBanned ? 1 : 0,
+        state.leftGroup ? 1 : 0,
+        this.#now(),
+      );
+    } catch (error) {
+      this.#warn("群生命周期持久化失败", error);
+    }
+  }
+
   #state(routeId) {
+    this.#ensurePersisted();
     let state = this.#states.get(routeId);
     if (!state) {
-      state = {
-        samples: [],
-        pending: null,
-        inflight: false,
-        awaiting: null,
-        missedBubbles: 0,
-        lifecycle: "active",
-        lastBubbleAttemptAt: 0,
-        lastInterestAttemptAt: 0,
-        lastInterestAttemptActor: null,
-        lastInterestAttemptActorAt: 0,
-        interestDay: 0,
-        bubbleDay: 0,
-        dayKey: null,
-      };
+      state = this.#newState(routeId);
       this.#states.set(routeId, state);
     }
     return state;
@@ -984,13 +1063,20 @@ export class GroupParticipationCoordinator {
       const metadata = isPlainObject(fact.metadata) ? fact.metadata : {};
       if (fact.kind === "group_increase") {
         if (metadata.selfJoined === true) {
-          state.lifecycle = "active";
+          // 真实自身重新入群是“当前已在群内”的可靠事实：清掉三类拦截。
+          state.selfBanned = false;
+          state.wholeBanned = false;
+          state.leftGroup = false;
+          state.lifecycle = this.#lifecycleOf(state);
+          this.#persistState(state);
         }
         return;
       }
       if (fact.kind === "group_decrease") {
         if (metadata.selfAffected !== true) return;
-        state.lifecycle = "left";
+        state.leftGroup = true;
+        state.lifecycle = this.#lifecycleOf(state);
+        this.#persistState(state);
         this.#cancelState(state, "self_left");
         return;
       }
@@ -1005,11 +1091,20 @@ export class GroupParticipationCoordinator {
         subType.includes("解除") ||
         subType.includes("恢复");
       if (lifted) {
-        state.lifecycle = "active";
+        // 只清与通知对应的位：整群解除不洗白自身禁言，自身解除也不清
+        // 整群禁言；两者同时存在时仍需另一个可靠解除。
+        if (wholeGroup) {
+          state.wholeBanned = false;
+        } else if (metadata.selfAffected === true) {
+          state.selfBanned = false;
+        }
       } else {
-        state.lifecycle = "banned";
+        if (wholeGroup) state.wholeBanned = true;
+        if (metadata.selfAffected === true) state.selfBanned = true;
         this.#cancelState(state, "self_banned");
       }
+      state.lifecycle = this.#lifecycleOf(state);
+      this.#persistState(state);
     } catch (error) {
       this.#warn("群生命周期处理失败", error);
     }
@@ -1041,10 +1136,16 @@ export class GroupParticipationCoordinator {
 
   /** 只为交接/测试观察，不参与选择。 */
   inspect(routeId) {
+    this.#ensurePersisted();
     const state = this.#states.get(routeId);
     if (!state) return null;
     return {
       lifecycle: state.lifecycle,
+      bans: {
+        self: state.selfBanned === true,
+        whole: state.wholeBanned === true,
+        left: state.leftGroup === true,
+      },
       pending: state.pending
         ? { kind: state.pending.kind, phase: state.pending.phase }
         : null,

@@ -206,7 +206,10 @@ function messagePayload(userId, text, messageId) {
   };
 }
 
-async function createHarness(t, { personaTemplates = true } = {}) {
+async function createHarness(
+  t,
+  { personaTemplates = true, sleep = async () => {} } = {},
+) {
   const root = mkdtempSync(TMP_ROOT);
   const storage = new SqliteStorage(root, { dataDir: "data" });
   await storage.init();
@@ -312,7 +315,7 @@ async function createHarness(t, { personaTemplates = true } = {}) {
     },
     async beforeDelivery() {},
   };
-  const queue = new ConversationDeliveryQueue({ sleep: async () => {} });
+  const queue = new ConversationDeliveryQueue({ sleep });
   const replyFlow = createReplyFlow({
     getConfig: () => config,
     engine,
@@ -945,4 +948,111 @@ test("pause/来源失效/过期/unknown：不发送、不重发、unknown 保持
   h.clock.advance(60 * 60_000);
   assert.equal(h.clock.fireDue(), 0);
   restarted.close();
+});
+
+test("F3 排队延迟期用户输入只落 cancelled；真正开始时只等真实 settle", async (t) => {
+  const waits = [];
+  const sleep = (_ms, signal) =>
+    new Promise((resolve, reject) => {
+      const entry = { resolve, reject };
+      waits.push(entry);
+      const onAbort = () => {
+        const error = new Error("delivery aborted");
+        error.name = "AbortError";
+        reject(error);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+    });
+  const h = await createHarness(t, { sleep });
+  h.config.replyDelay = {
+    ...h.config.replyDelay,
+    enabled: true,
+    baseMs: 3_000,
+    msPerChar: 0,
+    maxMs: 3_000,
+    jitter: 0,
+    typingIndicator: false,
+  };
+  const accepted = await h.acceptNotice(friendAddPayload("u-queued-first"));
+  const ingested = await h.firstContact.ingest(accepted);
+  const id = ingested.value.id;
+  h.clock.advance(5_000);
+  h.clock.fireDue();
+  await waitFor(() => waits.length === 1, "进入发送延迟");
+  assert.equal(h.lifecycle(id).state, "pending");
+
+  const messageFact = normalizeOneBotEvent(
+    messagePayload("u-queued-first", "我先打个招呼", "m-queued-1"),
+    {
+      namespace: "default",
+      epoch: "s6a-test",
+      sequence: 2,
+      receivedAt: h.clock.now(),
+    },
+  );
+  const messageEvent = makeMessageEvent(messageFact);
+  const cancelled = await h.firstContact.cancelForInput(messageEvent);
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.value.cancelled, 1);
+  assert.equal(h.lifecycle(id).state, "cancelled");
+  assert.equal(h.lifecycle(id).reason, "user_input");
+  waits[0].resolve();
+  await waitFor(() => h.lifecycle(id).state === "cancelled");
+  assert.equal(h.stats.sent.length, 0);
+  assert.equal((await h.store.history(h.lifecycle(id).route_id)).length, 0);
+
+  // 已真正开始 transport：取消只影响等待中的候选，不得把在途发送伪造成
+  // cancelled/unknown；必须等 adapter.send 的真实 settle 后落 sent。
+  const inflight = await createHarness(t);
+  const inflightAccepted = await inflight.acceptNotice(
+    friendAddPayload("u-inflight-first"),
+  );
+  const inflightIngest = await inflight.firstContact.ingest(inflightAccepted);
+  const inflightId = inflightIngest.value.id;
+  let releaseSend;
+  let sendStarted = false;
+  const sendGate = new Promise((resolve) => {
+    releaseSend = resolve;
+  });
+  inflight.adapter.send = async (_event, reply) => {
+    sendStarted = true;
+    await sendGate;
+    inflight.stats.sent.push({ text: reply.text });
+    return { message_id: "inflight-first-1" };
+  };
+  inflight.clock.advance(5_000);
+  inflight.clock.fireDue();
+  await waitFor(() => sendStarted, "等待真实 transport 开始");
+  assert.equal(inflight.lifecycle(inflightId).state, "sending");
+  const extraFact = normalizeOneBotEvent(
+    messagePayload("u-inflight-first", "在吗", "m-inflight-1"),
+    {
+      namespace: "default",
+      epoch: "s6a-test",
+      sequence: 3,
+      receivedAt: inflight.clock.now(),
+    },
+  );
+  const extra = await inflight.firstContact.cancelForInput(
+    makeMessageEvent(extraFact),
+  );
+  assert.equal(extra.ok, true);
+  assert.equal(extra.value.cancelled, 0);
+  releaseSend();
+  await waitFor(
+    () => inflight.lifecycle(inflightId).state === "sent",
+    () =>
+      `真实 settle ${JSON.stringify(inflight.lifecycle(inflightId))} warnings=${JSON.stringify(inflight.warnings)}`,
+  );
+  assert.ok(inflight.lifecycle(inflightId).unit_id);
+  assert.equal(inflight.stats.sent.length, 1);
+  const history = await inflight.store.history(
+    inflight.lifecycle(inflightId).route_id,
+  );
+  assert.equal(history.length, 1);
+  assert.equal(history[0].role, "assistant");
 });

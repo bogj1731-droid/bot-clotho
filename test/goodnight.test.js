@@ -61,6 +61,36 @@ function createClock(start) {
   };
 }
 
+async function waitFor(predicate, label) {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
+// 可控延迟：让真实 delivery queue 停在 sleep 阶段，便于在“已排队、未开始
+// transport”的窗口内触发取消；resolve 后再继续进入发送边界。
+function controllableDelay() {
+  const waits = [];
+  const sleep = (_ms, signal) =>
+    new Promise((resolve, reject) => {
+      const entry = { resolve, reject };
+      waits.push(entry);
+      const onAbort = () => {
+        const error = new Error("delivery aborted");
+        error.name = "AbortError";
+        reject(error);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+    });
+  return { waits, sleep };
+}
+
 function shanghaiParts(ms) {
   const formatter = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Shanghai",
@@ -175,7 +205,7 @@ function manualFact(route, text, clock) {
   };
 }
 
-async function createHarness(t, { sendFails = false } = {}) {
+async function createHarness(t, { sendFails = false, sleep = async () => {} } = {}) {
   const root = mkdtempSync(TMP_ROOT);
   const storage = new SqliteStorage(root, { dataDir: "data" });
   await storage.init();
@@ -261,7 +291,7 @@ async function createHarness(t, { sendFails = false } = {}) {
     async beforeDelivery() {},
   };
   const delivery = new DeliveryRepository(storage);
-  const queue = new ConversationDeliveryQueue({ sleep: async () => {} });
+  const queue = new ConversationDeliveryQueue({ sleep });
   const replyFlow = createReplyFlow({
     getConfig: () => config,
     engine,
@@ -769,4 +799,158 @@ test("⑤私聊 /晚安偏好 是真实可信写入口，未知默认 neutral，
   assert.equal(command.isShaped(groupEvent), true);
   const groupHandled = await command.handle(adapter, groupEvent);
   assert.deepEqual(groupHandled, { handled: false });
+});
+
+test("⑥sent/unknown 后显式 merge 仍按真实 link 同周期去重，不重置全局名额", async (t) => {
+  const harness = await createHarness(t);
+  const earlyRoute = onebotRoute("u-merge-early");
+  const lateRoute = qqRoute("u-merge-late");
+  const early = await harness.seedExchange(earlyRoute, "早先聊过");
+  const late = await harness.seedExchange(lateRoute, "晚点聊过");
+  // 固定身份创建顺序：最早创建的 identity 是 merge 目标，后建身份承载
+  // 先发生的 sent/unknown 占位（回归：旧查询只按 target id 找 claim）。
+  harness.storage.main
+    .prepare("UPDATE identities SET created_at = ? WHERE id = ?")
+    .run(1_000, early.identityId);
+  harness.storage.main
+    .prepare("UPDATE identities SET created_at = ? WHERE id = ?")
+    .run(2_000, late.identityId);
+  await harness.seedRelationship(late.identityId);
+  harness.clock.advance(110 * 60_000);
+  const sent = await harness.coordinator.tick();
+  assert.equal(sent.status, "sent", JSON.stringify(sent));
+  assert.equal(harness.stats.sent.length, 1);
+  const claimBefore = harness.claims(sent.sleepCycleId)[0];
+  assert.equal(claimBefore.identity_id, late.identityId);
+
+  const merged = await harness.identity.merge(
+    [early.linkId, late.linkId],
+    { operationId: "merge-after-sent", reason: "explicit" },
+  );
+  assert.equal(merged.ok, true, merged.message);
+  assert.equal(merged.value.identityId, early.identityId);
+  await harness.seedRelationship(early.identityId);
+
+  const again = await harness.coordinator.tick();
+  assert.equal(again.status, "none", JSON.stringify(again));
+  assert.equal(harness.stats.sent.length, 1);
+  assert.equal(harness.stats.attempts, 1);
+  const claims = harness.claims(sent.sleepCycleId);
+  assert.equal(claims.length, 1);
+  assert.equal(claims[0].state, "sent");
+  assert.equal(claims[0].identity_id, late.identityId);
+
+  // unknown 同样保留占位；merge 后不得借另一平台补投或重置名额。
+  const failed = await createHarness(t, { sendFails: true });
+  const failedEarlyRoute = onebotRoute("u-merge-unknown-early");
+  const failedLateRoute = qqRoute("u-merge-unknown-late");
+  const failedEarly = await failed.seedExchange(failedEarlyRoute, "早先聊过");
+  const failedLate = await failed.seedExchange(failedLateRoute, "晚点聊过");
+  failed.storage.main
+    .prepare("UPDATE identities SET created_at = ? WHERE id = ?")
+    .run(1_000, failedEarly.identityId);
+  failed.storage.main
+    .prepare("UPDATE identities SET created_at = ? WHERE id = ?")
+    .run(2_000, failedLate.identityId);
+  await failed.seedRelationship(failedLate.identityId);
+  failed.clock.advance(110 * 60_000);
+  const unknown = await failed.coordinator.tick();
+  assert.equal(unknown.status, "unknown", JSON.stringify(unknown));
+  const unknownClaim = failed.claims(unknown.sleepCycleId)[0];
+  assert.equal(unknownClaim.identity_id, failedLate.identityId);
+  const failedMerge = await failed.identity.merge(
+    [failedEarly.linkId, failedLate.linkId],
+    { operationId: "merge-after-unknown", reason: "explicit" },
+  );
+  assert.equal(failedMerge.ok, true, failedMerge.message);
+  assert.equal(failedMerge.value.identityId, failedEarly.identityId);
+  await failed.seedRelationship(failedEarly.identityId);
+  const failedAgain = await failed.coordinator.tick();
+  assert.equal(failedAgain.status, "none", JSON.stringify(failedAgain));
+  assert.equal(failed.stats.attempts, 1);
+  assert.equal(failed.stats.sent.length, 0);
+  const failedClaims = failed.claims(unknown.sleepCycleId);
+  assert.equal(failedClaims.length, 1);
+  assert.equal(failedClaims[0].state, "unknown");
+});
+
+test("⑦排队延迟期间取消只落 cancelled；已开始 transport 必须等真实 settle", async (t) => {
+  const delay = controllableDelay();
+  const queued = await createHarness(t, { sleep: delay.sleep });
+  queued.config.replyDelay = {
+    ...queued.config.replyDelay,
+    enabled: true,
+    baseMs: 3_000,
+    msPerChar: 0,
+    maxMs: 3_000,
+    jitter: 0,
+    typingIndicator: false,
+  };
+  const route = onebotRoute("u-queued-cancel");
+  const seeded = await queued.seedExchange(route, "今晚聊得挺晚");
+  await queued.seedRelationship(seeded.identityId);
+  const queuedBaseline = (
+    await queued.store.repository.historyMeta(routeKey(route))
+  ).filter((row) => row.role === "assistant").length;
+  queued.clock.advance(110 * 60_000);
+  const pendingTick = queued.coordinator.tick();
+  await waitFor(() => delay.waits.length === 1, "等待进入发送延迟队列");
+  const queuedClaim = queued.claims().at(-1);
+  assert.equal(queuedClaim.state, "pending");
+
+  const cancelled = await queued.coordinator.cancelForInput({
+    fact: { route, direction: "in" },
+  });
+  assert.equal(cancelled, 1);
+  assert.equal(queued.claims().at(-1).state, "cancelled");
+  assert.equal(queued.claims().at(-1).reason, "user_input");
+  delay.waits[0].resolve();
+  const outcome = await pendingTick;
+  assert.equal(outcome.status, "cancelled", JSON.stringify(outcome));
+  assert.equal(queued.stats.sent.length, 0);
+  const history = await queued.store.repository.historyMeta(routeKey(route));
+  assert.equal(
+    history.filter((row) => row.role === "assistant").length,
+    queuedBaseline,
+  );
+
+  // 已真正开始 transport：用户输入只能取消 pending，不能伪取消在途发送。
+  const inflight = await createHarness(t);
+  const inflightRoute = onebotRoute("u-inflight-real");
+  const inflightSeed = await inflight.seedExchange(inflightRoute, "睡前聊两句");
+  await inflight.seedRelationship(inflightSeed.identityId);
+  const inflightBaseline = (
+    await inflight.store.repository.historyMeta(routeKey(inflightRoute))
+  ).filter((row) => row.role === "assistant").length;
+  inflight.clock.advance(110 * 60_000);
+  let releaseSend;
+  let sendStarted = false;
+  const sendGate = new Promise((resolve) => {
+    releaseSend = resolve;
+  });
+  inflight.adapter.send = async () => {
+    sendStarted = true;
+    await sendGate;
+    return { message_id: "inflight-real-1" };
+  };
+  const inflightTick = inflight.coordinator.tick();
+  await waitFor(() => sendStarted, "等待真实 transport 开始");
+  assert.equal(inflight.claims().at(-1).state, "sending");
+  const inFlightCancel = await inflight.coordinator.cancelForInput({
+    fact: { route: inflightRoute, direction: "in" },
+  });
+  assert.equal(inFlightCancel, 0);
+  releaseSend();
+  const inflightOutcome = await inflightTick;
+  assert.equal(inflightOutcome.status, "sent", JSON.stringify(inflightOutcome));
+  const inflightClaim = inflight.claims().at(-1);
+  assert.equal(inflightClaim.state, "sent");
+  assert.ok(inflightClaim.unit_id);
+  const inflightHistory = await inflight.store.repository.historyMeta(
+    routeKey(inflightRoute),
+  );
+  assert.equal(
+    inflightHistory.filter((row) => row.role === "assistant").length,
+    inflightBaseline + 1,
+  );
 });

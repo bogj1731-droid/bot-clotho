@@ -269,21 +269,23 @@ async function createHarness(t) {
     canCollect: (event) =>
       canCollectEvent(config, event) || canCollectTrustedNotice(config, event),
   });
-  const group = new GroupParticipationCoordinator({
-    getConfig: () => config,
-    getPersona: () => ({
-      preferences: ["喜欢雨声和安静的室内", "喜欢橘子汽水，不太能接受苦咖啡"],
-      opinions: ["熟悉感应该来自相处，不该靠催回复证明"],
-    }),
-    stage3,
-    readGate,
-    governance: hub,
-    activity,
-    store,
-    deliver,
-    logger: SILENT,
-    now: () => clock.now(),
-  });
+  const makeGroup = () =>
+    new GroupParticipationCoordinator({
+      getConfig: () => config,
+      getPersona: () => ({
+        preferences: ["喜欢雨声和安静的室内", "喜欢橘子汽水，不太能接受苦咖啡"],
+        opinions: ["熟悉感应该来自相处，不该靠催回复证明"],
+      }),
+      stage3,
+      readGate,
+      governance: hub,
+      activity,
+      store,
+      deliver,
+      logger: SILENT,
+      now: () => clock.now(),
+    });
+  const group = makeGroup();
 
   let sequence = 0;
   const harness = {
@@ -293,6 +295,7 @@ async function createHarness(t) {
     clock,
     config,
     group,
+    newGroup: makeGroup,
     stage3,
     actions,
     activity,
@@ -300,7 +303,10 @@ async function createHarness(t) {
     ingress,
     stats,
     routeId: ROUTE_ID,
-    async acceptMessage(payload, { interactionEligible = false } = {}) {
+    async acceptMessage(
+      payload,
+      { interactionEligible = false, coordinator = group } = {},
+    ) {
       sequence += 1;
       const fact = normalizeOneBotEvent(payload, {
         namespace: "default",
@@ -318,7 +324,7 @@ async function createHarness(t) {
         eventId: accepted.value.eventId,
       });
       assert.equal(observed.ok, true, observed.message);
-      group.observe(event, {
+      coordinator.observe(event, {
         sourceKey: observed.value.key,
         sourceEventId: accepted.value.eventId,
       });
@@ -335,9 +341,9 @@ async function createHarness(t) {
       assert.ok(fact, "群生命周期通知应通过真实 OneBot 归一化");
       return fact;
     },
-    async settle() {
-      group.tick();
-      await group.drain();
+    async settle(coordinator = group) {
+      coordinator.tick();
+      await coordinator.drain();
     },
     async history() {
       return store.history(ROUTE_ID);
@@ -648,4 +654,119 @@ test("真实发送失败/未知不重发、不写历史、不伪造 user 被冷�
   await h.settle();
   assert.equal(h.stats.attempts, attemptsAfterFirst, "unknown 不自动重发");
   assert.equal(h.group.inspect(h.routeId)?.missedBubbles ?? 0, 0);
+});
+
+test("F5 自身禁言只由自身解除；整群解除不洗白，解除不重放旧稿", async (t) => {
+  const h = await createHarness(t);
+  await h.acceptMessage(
+    groupMessagePayload("u-a", "最近雨声真的挺好听的", "m-f5-self-1"),
+  );
+  assert.equal(h.group.inspect(h.routeId)?.pending?.kind, "interest");
+
+  h.group.observeLifecycle(
+    h.notice(lifecyclePayload("group_ban", BOT_ID, { subType: "ban" })),
+  );
+  assert.equal(h.group.inspect(h.routeId)?.lifecycle, "banned");
+  assert.deepEqual(h.group.inspect(h.routeId)?.bans, {
+    self: true,
+    whole: false,
+    left: false,
+  });
+
+  // 整群解除与自身禁言无关，不能清自身位。
+  h.group.observeLifecycle(
+    h.notice(lifecyclePayload("group_ban", "all", { subType: "lift_ban" })),
+  );
+  assert.equal(h.group.inspect(h.routeId)?.lifecycle, "banned");
+  assert.deepEqual(h.group.inspect(h.routeId)?.bans, {
+    self: true,
+    whole: false,
+    left: false,
+  });
+  h.clock.advance(31_000);
+  await h.settle();
+  assert.equal(h.stats.attempts, 0, "自身禁言期间不发");
+
+  // 自身解除只恢复状态；旧 pending 已取消，不重放。
+  h.group.observeLifecycle(
+    h.notice(lifecyclePayload("group_ban", BOT_ID, { subType: "lift_ban" })),
+  );
+  assert.equal(h.group.inspect(h.routeId)?.lifecycle, "active");
+  assert.equal(h.group.inspect(h.routeId)?.pending, null);
+
+  await h.acceptMessage(
+    groupMessagePayload("u-b", "雨声真的挺好听的", "m-f5-self-2"),
+  );
+  assert.equal(h.group.inspect(h.routeId)?.pending?.kind, "interest");
+  h.clock.advance(31_000);
+  await h.settle();
+  assert.equal(h.stats.attempts, 1, "解除后只有新消息形成的新候选");
+});
+
+test("F5 整群禁言/自身离群跨重建保持，对应解除与真实入群才恢复", async (t) => {
+  const h = await createHarness(t);
+  h.group.observeLifecycle(
+    h.notice(lifecyclePayload("group_ban", "all", { subType: "ban" })),
+  );
+  h.group.observeLifecycle(
+    h.notice(lifecyclePayload("group_ban", BOT_ID, { subType: "lift_ban" })),
+  );
+  assert.deepEqual(h.group.inspect(h.routeId)?.bans, {
+    self: false,
+    whole: true,
+    left: false,
+  });
+
+  // 重建读取同一 SQLite 派生状态：整群禁言仍在，且没有旧 pending 可重放。
+  const restarted = h.newGroup();
+  t.after(() => restarted.close().catch(() => {}));
+  assert.equal(restarted.inspect(h.routeId)?.lifecycle, "banned");
+  assert.deepEqual(restarted.inspect(h.routeId)?.bans, {
+    self: false,
+    whole: true,
+    left: false,
+  });
+  assert.equal(restarted.inspect(h.routeId)?.pending ?? null, null);
+
+  restarted.observeLifecycle(
+    h.notice(lifecyclePayload("group_ban", "all", { subType: "lift_ban" })),
+  );
+  assert.equal(restarted.inspect(h.routeId)?.lifecycle, "active");
+  await h.acceptMessage(
+    groupMessagePayload("u-a", "最近雨声真的挺好听的", "m-f5-whole-1"),
+    { coordinator: restarted },
+  );
+  assert.equal(restarted.inspect(h.routeId)?.pending?.kind, "interest");
+  h.clock.advance(31_000);
+  await h.settle(restarted);
+  assert.equal(h.stats.attempts, 1);
+
+  // 自身离群跨重建保持；期间新消息不形成候选，真实入群后才恢复。
+  restarted.observeLifecycle(
+    h.notice(lifecyclePayload("group_decrease", BOT_ID, { subType: "kick" })),
+  );
+  const afterLeft = h.newGroup();
+  t.after(() => afterLeft.close().catch(() => {}));
+  assert.equal(afterLeft.inspect(h.routeId)?.lifecycle, "left");
+  await h.acceptMessage(
+    groupMessagePayload("u-b", "雨声真的挺好听的", "m-f5-left-1"),
+    { coordinator: afterLeft },
+  );
+  assert.equal(afterLeft.inspect(h.routeId)?.pending ?? null, null);
+  h.clock.advance(31_000);
+  await h.settle(afterLeft);
+  assert.equal(h.stats.attempts, 1, "离群期间不形成候选");
+
+  afterLeft.observeLifecycle(
+    h.notice(lifecyclePayload("group_increase", BOT_ID, { subType: "invite" })),
+  );
+  assert.equal(afterLeft.inspect(h.routeId)?.lifecycle, "active");
+  await h.acceptMessage(
+    groupMessagePayload("u-c", "最近雨声真的挺好听的", "m-f5-left-2"),
+    { coordinator: afterLeft },
+  );
+  assert.equal(afterLeft.inspect(h.routeId)?.pending?.kind, "interest");
+  h.clock.advance(31_000);
+  await h.settle(afterLeft);
+  assert.equal(h.stats.attempts, 2);
 });

@@ -561,12 +561,44 @@ export class GoodnightCoordinator {
     const templateId = `goodnight:${templateIndex}`;
     return this.#storage.withWriteBarrier(() =>
       this.#storage.transaction((db) => {
+        // 身份可能刚被显式 merge/split：以真实 link 当前归属为准，避免在旧
+        // identity_id 上重复占位，或按已失效归属补投。
+        const link = db
+          .prepare(
+            `SELECT identity_id AS identityId FROM platform_links
+              WHERE platform = ? AND namespace = ? AND external_id = ?
+                AND status = 'active'`,
+          )
+          .get(
+            candidate.route.platform,
+            candidate.route.namespace,
+            candidate.route.conversationId,
+          );
+        if (!link) {
+          return { claimed: false, reason: "identity_unavailable" };
+        }
+        const identityId = link.identityId;
+        if (identityId !== candidate.identityId) {
+          return { claimed: false, reason: "identity_changed" };
+        }
+        // 同人同周期去重按真实 link 归属匹配：早先 sent/unknown 的 claim 若
+        // 因显式 merge 改挂到当前身份，仍必须抑制；split 后 link 归新身份，
+        // 不会把旧 claim 盲迁过去。
         const existing = db
           .prepare(
-            `SELECT id, state FROM goodnight_claims
-              WHERE persona_id = ? AND sleep_cycle_id = ? AND identity_id = ?`,
+            `SELECT c.id, c.state
+               FROM goodnight_claims c
+               LEFT JOIN routes r ON r.id = c.route_id
+               LEFT JOIN platform_links l
+                 ON l.platform = c.platform
+                AND l.namespace = c.namespace
+                AND l.external_id = r.external_id
+                AND l.status = 'active'
+              WHERE c.persona_id = ? AND c.sleep_cycle_id = ?
+                AND (c.identity_id = ? OR l.identity_id = ?)
+              LIMIT 1`,
           )
-          .get(this.#personaId, cycleId, candidate.identityId);
+          .get(this.#personaId, cycleId, identityId, identityId);
         if (existing) {
           return { claimed: false, reason: `existing_${existing.state}` };
         }
@@ -595,8 +627,8 @@ export class GoodnightCoordinator {
             id,
             this.#personaId,
             cycleId,
-            candidate.identityId,
-            JSON.stringify(["user", candidate.identityId]),
+            identityId,
+            JSON.stringify(["user", identityId]),
             candidate.routeId,
             candidate.route.platform,
             candidate.route.namespace,
@@ -804,12 +836,14 @@ export class GoodnightCoordinator {
   }
 
   async #deliverClaim(scope, claim, candidate, context) {
-    const claimed = await this.#transition(claim.id, ["pending"], "sending");
-    if (!claimed) return { status: "cancelled", reason: "not_pending" };
+    const pending = this.#readClaim(claim.id);
+    if (!pending || pending.state !== "pending") {
+      return { status: "cancelled", reason: "not_pending" };
+    }
 
     const at = this.#nowMillis();
     if (at >= context.expiresAt || at >= context.sleepAt) {
-      await this.#transition(claim.id, ["sending"], "expired", {
+      await this.#transition(claim.id, ["pending"], "expired", {
         reason: "window_closed",
       });
       return { status: "expired", reason: "window_closed" };
@@ -822,7 +856,7 @@ export class GoodnightCoordinator {
       event: context.event,
     });
     if (!eligibility.ok) {
-      await this.#transition(claim.id, ["sending"], "suppressed", {
+      await this.#transition(claim.id, ["pending"], "suppressed", {
         reason: eligibility.reason,
       });
       return { status: "suppressed", reason: eligibility.reason };
@@ -871,15 +905,64 @@ export class GoodnightCoordinator {
         accessVersion: context.access?.permissionVersion ?? 0,
         beforeSend: async () => {
           const current = this.#readClaim(claim.id);
-          if (!current || current.state !== "sending") {
+          if (!current || current.state !== "pending") {
             throw codedError("GOODNIGHT_CANCELLED");
           }
-          if (this.#nowMillis() >= context.expiresAt) {
+          // 排队/延迟后复核当前配置、周期与窗口，而不是沿用 tick 时快照。
+          const window = await this.inspectWindow();
+          if (!window.available) {
+            await this.#transition(claim.id, ["pending"], "suppressed", {
+              reason: "rhythm_unavailable",
+            });
+            throw codedError("GOODNIGHT_CANCELLED");
+          }
+          if (window.enabled !== true) {
+            await this.#transition(claim.id, ["pending"], "suppressed", {
+              reason: "disabled",
+            });
+            throw codedError("GOODNIGHT_CANCELLED");
+          }
+          if (window.sleepCycleId !== context.cycleId) {
+            await this.#transition(claim.id, ["pending"], "expired", {
+              reason: "cycle_changed",
+            });
             throw codedError("GOODNIGHT_EXPIRED");
+          }
+          const now = this.#nowMillis();
+          if (
+            now >= context.expiresAt ||
+            now >= (window.sleepAt ?? context.sleepAt)
+          ) {
+            await this.#transition(claim.id, ["pending"], "expired", {
+              reason: "window_closed",
+            });
+            throw codedError("GOODNIGHT_EXPIRED");
+          }
+          if (!window.ready) {
+            await this.#transition(claim.id, ["pending"], "suppressed", {
+              reason: "outside_window",
+            });
+            throw codedError("GOODNIGHT_CANCELLED");
+          }
+          const recheck = await this.#eligible({
+            route: candidate.route,
+            identityId: candidate.identityId,
+            settings: goodnightSettings(this.#config()),
+            cutoff: context.cutoff,
+            event: context.event,
+          });
+          if (!recheck.ok) {
+            await this.#transition(claim.id, ["pending"], "suppressed", {
+              reason: recheck.reason,
+            });
+            throw codedError("GOODNIGHT_CANCELLED");
           }
           if (scope && typeof scope.beforeSend === "function") {
             await scope.beforeSend();
           }
+          // 真实 transport 前的最后一步：仍在 pending 才占用发送位。
+          const claimed = await this.#transition(claim.id, ["pending"], "sending");
+          if (!claimed) throw codedError("GOODNIGHT_CANCELLED");
         },
         onStatus: (status, extra) => {
           if (status === "suppressed") {
@@ -889,23 +972,44 @@ export class GoodnightCoordinator {
       });
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : "";
-      if (code === "GOODNIGHT_CANCELLED") {
-        await this.#transition(claim.id, ["sending"], "cancelled", {
-          reason: "cancelled",
+      const latest = this.#readClaim(claim.id);
+      if (latest?.state === "pending") {
+        // 尚未跨过真实 transport 边界：按真实原因落定，不伪造 unknown。
+        if (code === "GOODNIGHT_EXPIRED") {
+          await this.#transition(claim.id, ["pending"], "expired", {
+            reason: "window_closed",
+          });
+          return { status: "expired", reason: "window_closed" };
+        }
+        if (code === "GOODNIGHT_CANCELLED") {
+          await this.#transition(claim.id, ["pending"], "cancelled", {
+            reason: "cancelled",
+          });
+          return { status: "cancelled", reason: "cancelled" };
+        }
+        await this.#transition(claim.id, ["pending"], "suppressed", {
+          reason: code || "deliver_error",
         });
-        return { status: "cancelled", reason: "cancelled" };
+        return { status: "suppressed", reason: code || "deliver_error" };
       }
-      if (code === "GOODNIGHT_EXPIRED") {
-        await this.#transition(claim.id, ["sending"], "expired", {
-          reason: "window_closed",
+      if (latest?.state === "sending") {
+        // 已开始真实传输：等真实 settle；异常记 unknown，绝不伪取消。
+        await this.#transition(claim.id, ["sending"], "unknown", {
+          reason: "deliver_error",
         });
-        return { status: "expired", reason: "window_closed" };
+        this.#warn("发送结果未知", error);
+        return { status: "unknown", reason: "deliver_error" };
       }
-      await this.#transition(claim.id, ["sending"], "unknown", {
-        reason: "deliver_error",
-      });
-      this.#warn("发送结果未知", error);
-      return { status: "unknown", reason: "deliver_error" };
+      // 已被 cancelForInput/cancelForRoute 或其它 CAS 落定：返回既有事实。
+      return {
+        status:
+          latest?.state === "expired"
+            ? "expired"
+            : latest?.state === "suppressed"
+              ? "suppressed"
+              : "cancelled",
+        reason: latest?.reason ?? "cancelled",
+      };
     }
 
     const sentUnits = Array.isArray(outcome?.sentUnits) ? outcome.sentUnits : [];
@@ -915,27 +1019,30 @@ export class GoodnightCoordinator {
       : null;
 
     if (unitId !== null && (status === "sent" || status === "partial")) {
-      await this.#transition(claim.id, ["sending"], "sent", {
+      const claimed = await this.#transition(claim.id, ["sending"], "sent", {
         reason: status,
         unitId,
       });
+      if (!claimed) {
+        return { status: "cancelled", reason: "settled_after_cancel" };
+      }
       await this.#recordSent(candidate.route, sentText, unitId);
       return { status: "sent", unitId };
     }
     if (status === "suppressed") {
-      await this.#transition(claim.id, ["sending"], "suppressed", {
+      await this.#transition(claim.id, ["pending", "sending"], "suppressed", {
         reason: suppressedReason ?? "suppressed",
       });
       return { status: "suppressed", reason: suppressedReason ?? "suppressed" };
     }
     if (status === "failed") {
       const reason = typeof outcome?.reason === "string" ? outcome.reason : "failed";
-      await this.#transition(claim.id, ["sending"], "failed", { reason });
+      await this.#transition(claim.id, ["pending", "sending"], "failed", { reason });
       return { status: "failed", reason };
     }
     // 没有真实 sent unit 或 gateway 结果 unknown：不写历史、不 noteBot、不补发。
     const reason = unitId === null ? "missing_unit" : `status_${status}`;
-    await this.#transition(claim.id, ["sending"], "unknown", { reason });
+    await this.#transition(claim.id, ["pending", "sending"], "unknown", { reason });
     return { status: "unknown", reason };
   }
 

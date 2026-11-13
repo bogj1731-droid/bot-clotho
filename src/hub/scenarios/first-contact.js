@@ -537,13 +537,11 @@ export class FirstContactCoordinator {
   }
 
   /**
-   * 发送回调：CAS pending→sending，首次发送前复核状态；sent 后写
-   * activity.noteBot 与 assistant-only 引用；其余状态忠实记录。
+   * 发送回调：排队/延迟期间保持 pending，真正 transport 前才 CAS
+   * pending→sending；开始传输后按 gateway 真实 settle 记 sent/unknown，
+   * 绝不把发送边界前的取消伪造成已发送的 unknown。
    */
   async #deliverGreeting(scope, row, context, controller) {
-    const claimed = await this.#transition(row.id, ["pending"], "sending");
-    if (!claimed) return { status: "cancelled", reason: "not_pending" };
-
     const template = this.#pickTemplate(row, context);
     const at = this.#now();
     const plan = buildExpressionPlan({
@@ -581,12 +579,15 @@ export class FirstContactCoordinator {
         signal: controller.signal,
         beforeSend: async () => {
           const current = this.#readRow(row.id);
-          if (!current || current.state !== "sending") {
+          if (!current || current.state !== "pending") {
             throw cancelledError();
           }
           if (scope && typeof scope.beforeSend === "function") {
             await scope.beforeSend();
           }
+          // 真实 transport 前的最后一步：仍在 pending 才占用发送位。
+          const claimed = await this.#transition(row.id, ["pending"], "sending");
+          if (!claimed) throw cancelledError();
         },
         onStatus: (status, extra) => {
           if (status === "suppressed") {
@@ -595,17 +596,40 @@ export class FirstContactCoordinator {
         },
       });
     } catch (error) {
-      if (controller.signal.aborted || this.#closed) {
-        await this.#transition(row.id, ["sending"], "cancelled", {
-          reason: "aborted",
+      const current = this.#readRow(row.id);
+      const code = typeof error?.code === "string" ? error.code : null;
+      if (current?.state === "pending") {
+        // 尚未跨过真实 transport 边界：取消/关闭落 cancelled，其余发送
+        // 边界失败落 failed；不得伪造成已开始传输的 unknown。
+        if (
+          controller.signal.aborted ||
+          this.#closed ||
+          code === "FIRST_CONTACT_CANCELLED"
+        ) {
+          await this.#transition(row.id, ["pending"], "cancelled", {
+            reason:
+              controller.signal.aborted || this.#closed ? "aborted" : "cancelled",
+          });
+          return { status: "cancelled" };
+        }
+        await this.#transition(row.id, ["pending"], "failed", {
+          reason: code ?? "deliver_error",
         });
-        return { status: "cancelled" };
+        this.#warn("初见发送边界失败", error);
+        return { status: "failed" };
       }
-      await this.#transition(row.id, ["sending"], "unknown", {
-        reason: typeof error?.code === "string" ? error.code : "deliver_error",
-      });
-      this.#warn("初见发送结果未知", error);
-      return { status: "unknown" };
+      if (current?.state === "sending") {
+        // 已开始真实传输：等真实 settle；异常只能记 unknown，绝不伪取消。
+        await this.#transition(row.id, ["sending"], "unknown", {
+          reason: code ?? "deliver_error",
+        });
+        this.#warn("初见发送结果未知", error);
+        return { status: "unknown" };
+      }
+      // 已被 cancelForRoute/close 或其它 CAS 落定：返回既有事实，不覆盖。
+      return {
+        status: current?.state === "cancelled" ? "cancelled" : "unknown",
+      };
     }
 
     const sentUnits = Array.isArray(outcome?.sentUnits)
@@ -616,23 +640,26 @@ export class FirstContactCoordinator {
     const unitId = nonEmptyString(firstUnit?.unitId);
 
     if (unitId !== null && (status === "sent" || status === "partial")) {
-      await this.#transition(row.id, ["sending"], "sent", {
+      const claimed = await this.#transition(row.id, ["sending"], "sent", {
         reason: status,
         templateId: template.id,
         unitId,
       });
+      if (!claimed) {
+        return { status: "cancelled", reason: "settled_after_cancel" };
+      }
       await this.#recordSent(row, context, sentText, unitId);
       return { status: "sent", unitId };
     }
 
     if (status === "suppressed") {
-      await this.#transition(row.id, ["sending"], "suppressed", {
+      await this.#transition(row.id, ["pending", "sending"], "suppressed", {
         reason: suppressedReason ?? "suppressed",
       });
       return { status: "suppressed" };
     }
     if (status === "failed") {
-      await this.#transition(row.id, ["sending"], "failed", {
+      await this.#transition(row.id, ["pending", "sending"], "failed", {
         reason: typeof outcome?.reason === "string" ? outcome.reason : "failed",
       });
       return { status: "failed" };
@@ -640,7 +667,7 @@ export class FirstContactCoordinator {
 
     // 没有可引用的真实 sent unit，或 gateway 结果 unknown：不得写 assistant
     // 历史、不得 noteBot，也不自动重发。
-    await this.#transition(row.id, ["sending"], "unknown", {
+    await this.#transition(row.id, ["pending", "sending"], "unknown", {
       reason: unitId === null ? "missing_unit" : `status_${status}`,
     });
     return { status: "unknown" };

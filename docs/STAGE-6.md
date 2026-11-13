@@ -1,6 +1,8 @@
-# 阶段 6：可信初见、群参与与统一回访（A1–A5）
+# 阶段 6：可信初见、群参与与统一回访（A1–A5完成）
 
 ## 当前状态
+
+阶段6在已确认的实现与合成验证范围内完成。四批实现与一次定向修复均已原生退出；下列全量与修后子集证据分开记载，真实平台/进程崩溃仍未验证，许可任务仍暂停，不 push。
 
 - **A1（可信初见与至多一次欢迎）已完成**：真实 `friend_add` 与 bot 自身
   `group_increase` 通知经 OneBot 归一化、窄信任采集、持久生命周期与
@@ -10,27 +12,32 @@
   授权并已成功登记来源的群消息才进入本地有界统计；默认**全部关闭**。
   兴趣接话与冒泡只使用内部 synthetic 场景事件构造未 @ 资格，不能靠用户
   载荷伪造 `mentionedSelf`，`collection` 本身也不授予互动资格。
-- **A5（真实接线）本批覆盖**：normalized notice → Hub 场景 → actions →
+- **A5（真实接线）已完成**：normalized notice → Hub 场景 → actions →
   gateway → 既有 delivery unit/attempt，未新增平行正文/预算/资源权威。
-- **A4的C部分（统一回访/收尾）已接线；D晚安也已接线，均待阶段末缺口修复后验收**：回访时间只来自已有明确时间语义与本地
+- **A4的C部分（统一回访/收尾）与D晚安均已接线，并完成阶段末定向修复**：回访时间只来自已有明确时间语义与本地
   24 小时时/分规则，非法或歧义时本地放弃；删除独立 `needs_time` 解析 AI 与
   发送前 check AI；创建时一次性固定 `dueAt`/`expiresAt`（默认到期后 30
   分钟），作息只在创建时顺延一次，执行迟到不续命。`sending` 恢复为
   `unknown`，旧 `needs_time`/`resolving` 本地过期，不重新付费求时间。
-- **A5的A–D批接线已完成，阶段末验收尚未完成**：新增
+  验收证据仍只是受影响子集，不是全量通过。
+- **A5的A–D批接线与阶段末定向修复已完成**：新增
   `src/hub/scenarios/scenario-scheduler.js`，生产环境只有一个 60 秒 tick
-  owner，注册 `follow-up`/`idle-exit`/`group-participation`；旧
+  owner，注册 `follow-up`/`idle-exit`/`group-participation`/`goodnight`；旧
   `FollowUpScheduler.start()` 不再自建 interval，`onTick` 传入被移除。
   Autonomy/QZone 保留各自既有 timer 与外部契约，不被误停或双触发。
   真实回访仍经 `Stage3Hub`/actions/唯一 gateway，只有 gateway `sent` 才写
-  assistant-only 历史并 `activity.noteBot`。
-- **阶段末状态（最终定向修复前）**：一次现有 `npm test` 为 726 项/700 通过/10 失败/0 cancelled/16 skipped，`npm run check` 退出0。唯一新增边界核对确认：旧迁移/配置/回访测试契约需收敛，replyFlow自消息硬门、首发前场景取消/偏好复核、合并后晚安去重、群生命周期持久与对应解除仍有缺口。不得把5项晚安通过或子代理“非D引入”归因当作全阶段通过；只做定向修复及相关子集，不再全量/第二review。
-- **D（睡眠周期/偏好/晚安）已接线，待上述边界修复**：`RhythmService` 在原有
+  assistant-only 历史并 `activity.noteBot`。阶段末只跑受影响子集（见证据节），
+  未重跑全量。
+- **阶段末状态**：FINAL-FIXES 修改前的全阶段一次现有 `npm test` 为 726 项/700 通过/10 失败/0 cancelled/16 skipped，`npm run check` 退出0。唯一定向修复批次只修 F1–F5：①旧迁移/配置/回访测试契约收敛到 001–012 与固定窗口；②`replyFlow.processEvent` 对可信 self/bot 事实硬拒，名单受限但合法采集的直接危险仍走本地 0 AI 支持；③场景排队期保持可取消、`beforeSend` 才 CAS `sending`，在途传输只等真实 settle；④晚安 sent/unknown 后显式 merge 按当前 `platform_links` 同周期去重且不重置全局名额；⑤群自身禁言/整群禁言/自身离群三态持久化，只有对应解除或真实重新入群恢复。修后只跑 11 个受影响文件 154 项全绿，未重跑全量，不把子集绿冒充全量通过，也不做第二 review。
+- **D（睡眠周期/偏好/晚安）已接线并完成阶段末边界修复**：`RhythmService` 在原有
   `rhythm_days` 持久计划上生成稳定 `sleepCycleId`（按 persona/时区/当晚
   `sleepAt` 派生，重复 `ensureDay`、普通重启与跨午夜不重算）；新增
-  `goodnight_claims` 原子预占内部身份 + 周期，生成/发送前先占坑，同一周期
+  `goodnight_claims` 原子预占内部身份 + 周期，生成/发送前先占坑（排队期
+  保持 `pending`，真正传输边界才 CAS `sending`），同一周期
   最多 3 个不同内部身份，同一内部身份跨平台至多一条有效晚安；`sent`/
-  `unknown` 保留 claim，过期/重启不补投。候选只来自最近 24h「真实用户事件
+  `unknown` 保留 claim，过期/重启不补投。显式 Identity merge 后按当前
+  `platform_links` 身份匹配既有 claim，同周期不重复；split 移动 link 后旧
+  claim 不会被盲迁。候选只来自最近 24h「真实用户事件
   + 之后真实 `sent` 单元」的既有私聊 route，且关系 closeness ≥ 70、显式
   `contactPreference=welcome`；晚安窗口只落在原 `preparing_sleep` 最后
   ≤15 分钟且不超过原 `sleepAt`，纯本地模板 0 AI。新增私聊
@@ -40,12 +47,15 @@
   处理保持原行为；已启用的回访仍按 `followUp.enabled` 工作。
 - 本批证据：新增 `test/follow-up-window.test.js` 7 项；更新
   `chat-exit`/`chat-activity`/`follow-up` 受影响断言；相关既有小集
-  `integration-wiring` 9 项、`server` 19 项、`group-participation` 11 项、
-  `support-debug` 10 项、`gateway-interactions` 3 项全绿。`follow-up.test.js`
+  `integration-wiring` 9 项、`server` 19 项、`group-participation` 11 项
+  （FINAL-FIXES 后同一文件 13 项）、`support-debug` 10 项、
+  `gateway-interactions` 3 项全绿。`follow-up.test.js`
   3 过 / 16 个已删除 AI 契约用例显式 skip（数量不累加为新覆盖）。
 - 操作偏差：S6B 两次用 shell `grep` 读取源码；S6C 仍多次使用 shell
   `sed`/`grep` 读源码，违反工具读取纪律（自测记录第83–89行已披露）。
-  无权限拒绝，不把只读偏差冒称完全合规。许可调整仍暂停，不 push。
+  FINAL-FIXES 又两次用 shell `grep` 管道读目录/日志，并三次执行只读占位
+  `node -e`（无输出、无文件效果）；同样在 `FINAL-FIXES/self-test.md` 披露，
+  不冒充完全合规。无权限拒绝。许可调整仍暂停，不 push。
   C 的精确命令、退出码与失败修复见其内部 `self-test.md`。
 
 ## 配置
@@ -210,8 +220,12 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
 - 取消：任何新群消息使冒泡 pending 作废；同一 actor 的补充取消其兴趣
   pending；跨 actor 只有在 `replyToKey` 指向旧来源且文本含有限纠正词
   （不是/不对/说错/纠正/其实/错了/误会/别听）时才取消对应候选，普通讨论
-  不无限推迟。自身禁言/离群/群关闭取消 pending；普通成员禁言/退群不影响
-  本 route；解禁/新自身入群只清状态，不重放旧稿。
+  不无限推迟。自身禁言/自身离群/群关闭取消 pending，并把三种来源分别持久为
+  `group_participation_state.self_banned` / `whole_banned` / `left_group`
+  派生位；普通成员禁言/退群不影响本 route。自身解除只清 `self_banned`，
+  整群解除只清 `whole_banned`，整群解除不能洗白仍有效的自身禁言；重启从
+  SQLite 恢复同一状态并继续抑制候选。只有对应解除或真实自身重新入群恢复，
+  恢复后只对新消息生成新候选，不重放旧稿。
 - 无回应只降低后续主动意愿/维持冷却，不追问、不补投；没有真实回执不宣称
   成功。autonomy/QZone 的既有 timer 未被改动。
 
@@ -281,14 +295,20 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   没有候选安静收尾，不强行把普通主动工作塞进夜晚。
 - **发送链**：合成事件仍走 `readGate.access`、`captureSnapshot`/
   `snapshotIsCurrent` 与 `Stage3Hub.runWork({type:"goodnight"})`（父槽、
-  actions 唯一键、原预算/资源门），发送前再核对 claim 仍是 `sending`、
-  route/身份/偏好/交流/收尾未变。只有 gateway `sent`/`partial` 且拿到
-  `unitId` 才 CAS `sent`，随后 `activity.noteBot(routeKey, unitId)` +
-  `store.append` 一条 assistant-only 历史；`unknown` 保持 unknown、不写
-  历史、不重发。
-- **取消/恢复**：新的真实私聊输入、recall、debug、takeover 只取消仍
-  `pending` 的晚安；在途 `sending` 等 gateway 真实 settle，保留费用与
-  `sent`/`unknown` 回执。`init()` 把重启前的 `pending` 归一为 `expired`、
+  actions 唯一键、原预算/资源门）。claim 在排队与 delivery 延迟期保持
+  `pending`；真正 `adapter.send` 前的 `beforeSend` 重新读当前 config 并再
+  核对 `enabled`、`preparing_sleep` 窗口/`sleepCycleId` 未变、route/身份/
+  真实交流/偏好/收尾/名单/access/source 未变，任一项失败按原因落
+  `suppressed`/`expired`，不发送。全部通过后才 CAS `pending → sending`
+  并立即开始传输；CAS 之后只等 gateway 真实 settle，不再伪造取消。只有
+  gateway `sent`/`partial` 且拿到 `unitId` 才 CAS `sent`，随后
+  `activity.noteBot(routeKey, unitId)` + `store.append` 一条 assistant-only
+  历史；`unknown` 保持 unknown、不写历史、不重发；传输已开始时不会被取消
+  改写成 `cancelled`。
+- **取消/恢复**：新的真实私聊输入、recall、debug、takeover 以及场景取消只
+  取消队列/延迟期仍 `pending` 的晚安；已进入 `sending` 的在途传输等 gateway
+  真实 settle，保留费用与 `sent`/`unknown` 回执，绝不把已开始传输伪造成
+  `cancelled`。`init()` 把重启前的 `pending` 归一为 `expired`、
   `sending` 归一为 `unknown`，两者都不会重放旧候选。
 - **偏好优先级**：`welcome` 只是晚安的额外必要条件，不放宽 space/avoid/
   pause/takeover/restore/名单/平台门；普通被动回复不受 `/晚安偏好` 影响，
@@ -297,22 +317,25 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
 
 ## 证据（本次实际运行）
 
-- S6A `test/first-contact.test.js`：6 个用例，真实 SQLite/Store/Ingress/
-  GovernanceHub/Identity/Source/List/ReadGate/Action/Stage3Hub/Activity/
-  Relationship/persona loader + 真实 `deliverPreparedPlan`，假 adapter 不触网。
-  覆盖：归一化与窄信任门、persona 模板、好友初见至多一次与重放/重启、
-  自身入群与普通成员区分、等待期用户先说话与通知晚到、pause/来源失效/TTL/
-  unknown。
-- S6B `test/group-participation.test.js`：11 个用例，真实 SQLite/Store/
-  Source/List/Governance/ReadGate/Activity/Relationship/Action/Stage3Hub、
-  真实 `IngressService`、`createReplyFlow().deliverPreparedPlan` 与可推进时钟；
-  假 adapter 记录真实发送回执，`Engine.handle`/`budgetedChat` 一旦调用即失败。
-  覆盖：默认关闭；未 @ 资格只认内部 synthetic（用户 `mentionedSelf` 伪造无效，
-  子开关与 collection route 正反）；兴趣 0 AI 且 sent 后才写 assistant-only/
+- S6A `test/first-contact.test.js`：7 个用例（FINAL-FIXES 增 1 个 F3），真实
+  SQLite/Store/Ingress/GovernanceHub/Identity/Source/List/ReadGate/Action/
+  Stage3Hub/Activity/Relationship/persona loader + 真实 `deliverPreparedPlan`，
+  假 adapter 不触网。覆盖：归一化与窄信任门、persona 模板、好友初见至多
+  一次与重放/重启、自身入群与普通成员区分、等待期用户先说话与通知晚到、
+  pause/来源失效/TTL/unknown、排队延迟期真实输入取消、已开始传输等待真实
+  settle。
+- S6B `test/group-participation.test.js`：13 个用例（FINAL-FIXES 增 2 个
+  F5），真实 SQLite/Store/Source/List/Governance/ReadGate/Activity/
+  Relationship/Action/Stage3Hub、真实 `IngressService`、
+  `createReplyFlow().deliverPreparedPlan` 与可推进时钟；假 adapter 记录真实
+  发送回执，`Engine.handle`/`budgetedChat` 一旦调用即失败。覆盖：默认关闭；
+  未 @ 资格只认内部 synthetic（用户 `mentionedSelf` 伪造无效，子开关与
+  collection route 正反）；兴趣 0 AI 且 sent 后才写 assistant-only/
   `noteBot`/delivery unit；同 actor 补充取消而乙无关不取消；跨 actor 仅在
   可核验引用 + 纠正词时取消；冒泡候选/下一 tick 发送/新群话取消；自身禁言
   与自身退群取消、普通成员不影响、解禁不重放；collection 未覆盖不生成；
-  发送失败/unknown 不重发不写历史。
+  发送失败/unknown 不重发不写历史；自身禁言/整群禁言/离群三态持久与
+  重启、整群解除不洗白自身禁言、对应解除或真实重新入群才恢复且不重放旧稿。
 - 本次受影响小集：`runtime-policy` + `first-contact` + `message-batcher`
   共 57 项全绿（含 runtime-policy 中 collection/可信通知相关既有用例）。
   重跑只更新同一批断言，不把重叠数量累加为新总数。
@@ -330,18 +353,21 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   `group-participation` 11 项、`support-debug` 10 项、
   `gateway-interactions` 3 项，全部 0 fail。`follow-up` 的 16 个 skip 是
   已删除的时间解析/发送前 check AI 旧契约，不计入新覆盖。
-- S6D `test/goodnight.test.js`：5 个用例，真实 SQLite/Store/Identity/
-  Source/List/Governance/ReadGate/Action/Stage3Hub/Activity/Relationship/
-  Rhythm/persona loader、真实 `deliverPreparedPlan` 与可推进假时钟，假
-  adapter 不触网。覆盖：①同一内部身份跨两个平台同一周期最多一条，第二
-  tick 不补发，unknown/restart 保 claim 不补投；②重复 `ensureDay`、新建
-  `RhythmService` 与跨午夜周期稳定，新一天正常恢复；③avoid、无真实交流、
-  真实 sleep 均 0 候选 0 发送；④`preparing_sleep` 尾部窗口内本地模板真实
-  发送、assistant-only + 恰好一次 `noteBot`、0 模型调用，且普通 passive 在
-  睡眠期仍被 `STAGE3_SLEEP` 拒绝（无夜间豁免）；⑤私聊 `/晚安偏好` 真实
-  写入/读取 welcome/avoid、重复事件幂等、未知历史归一 neutral、群聊不生效。
+- S6D `test/goodnight.test.js`：7 个用例（FINAL-FIXES 增 ⑥⑦），真实
+  SQLite/Store/Identity/Source/List/Governance/ReadGate/Action/Stage3Hub/
+  Activity/Relationship/Rhythm/persona loader、真实 `deliverPreparedPlan`
+  与可推进假时钟，假 adapter 不触网。覆盖：①同一内部身份跨两个平台同一
+  周期最多一条，第二 tick 不补发，unknown/restart 保 claim 不补投；②重复
+  `ensureDay`、新建 `RhythmService` 与跨午夜周期稳定，新一天正常恢复；
+  ③avoid、无真实交流、真实 sleep 均 0 候选 0 发送；④`preparing_sleep`
+  尾部窗口内本地模板真实发送、assistant-only + 恰好一次 `noteBot`、
+  0 模型调用，且普通 passive 在睡眠期仍被 `STAGE3_SLEEP` 拒绝（无夜间
+  豁免）；⑤私聊 `/晚安偏好` 真实写入/读取 welcome/avoid、重复事件幂等、
+  未知历史归一 neutral、群聊不生效；⑥`sent`/`unknown` 后显式 Identity
+  merge 仍按真实 link 同周期去重、不重置全局名额；⑦排队延迟期取消只落
+  `cancelled`，已开始传输等真实 settle 并保留 `sent`/`unit_id`。
   运行：`node --test /home/kerze/bot/qqbot_kerzeftu/test/goodnight.test.js`
-  → 5 pass / 0 fail。
+  → 7 pass / 0 fail。
 - S6D 受影响既有小集：`goodnight` + `first-contact` + `group-participation`
   + `follow-up-window` + `rhythm-relationships` + `sqlite-storage` +
   `stage3-assembly` + `stage3-boundary-fixes` + `integration-wiring` +
@@ -353,9 +379,17 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   `goodnightTemplates` 的快照断言。
 - 改动文件 `node --check` 通过（index、goodnight、goodnight-preference、
   binding-commands、stage3、config、persona loader、relationships、rhythm、
-  sqlite 与 011 迁移）；`npm test`/`npm run check` 全量由父任务在阶段末
-  执行，本任务未跑；`follow-up.test.js` 的 16 个旧 AI 契约用例仍显式 skip，
-  不计入新覆盖。
+  sqlite 与 011 迁移）；全阶段一次现有 `npm test`（726/700/10/16）和
+  `npm run check`（退出0）已在 FINAL-FIXES 前由父任务执行；D 与
+  FINAL-FIXES 都未重跑全量；`follow-up.test.js` 的 16 个旧 AI 契约用例仍
+  显式 skip，不计入新覆盖。
+- FINAL-FIXES 受影响子集：`node --test` 运行 `access-lists`、`budget`、
+  `backup-restore`、`core`、`stage3-runtime-migrations`、`sqlite-storage`、
+  `stage3-proactive`、`stage3-boundary-fixes`、`first-contact`、`goodnight`、
+  `group-participation` 共 11 个文件 → 154 pass / 0 fail / 0 skip，退出0；
+  `node --check` 通过 index/sqlite/group-participation/012 迁移。未重跑
+  `npm test`/`npm run check`，所以这是相关子集而非全量回归；F1 的旧迁移
+  断言已对齐 001–012，16 个旧回访 AI 契约 skip 保持不变。
 
 ## 未验证（明确声明）
 
@@ -390,6 +424,18 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   `contact_preference` 的生产数据迁移样本（旧值按 neutral 读取）。
 - D 没有真实付费 AI 调用：模板路径 0 模型；`Stage3Hub` 的预算/资源门沿用
   真实实现但未在真实付费环境下跑一次晚安。
+- **FINAL-FIXES 的 F3 取消/首发复核只在假队列与假时钟上验证**：没有真实
+  gateway 排队、真实延迟或真实 OneBot 发送中取消样本；“已开始传输不可
+  伪造 cancelled”由受控假 adapter 验证。
+- **F4 的 merge 去重只在离线 SQLite/Identity 夹具上验证**：没有真实双平台
+  账号 merge、真实 split 后 claim 行为或真实历史数据样本；
+  `platform_links` 当前身份匹配逻辑未在真实合并事件中触发。
+- **F5 的群生命周期持久只在同进程新建 coordinator 上验证**：没有真实进程
+  崩溃/重启、没有真实 NapCat 禁言通知变体；“整群解除/自身解除”的区分依赖
+  归一化事实 `metadata.wholeGroup`/`targetId="all"`/`selfAffected`，真实
+  平台字段组合未实测。
+- FINAL-FIXES 没有重跑全量 `npm test`/`npm run check`，也没有真实 QQ/
+  付费 AI/部署；阶段末仍以父任务已有基线加本批受影响子集为证据。
 
 ## 后续批次依赖
 
@@ -409,7 +455,8 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
 - D 已接上 C 的 producer 注册：`goodnight` 与 `follow-up`/`idle-exit`/
   `group-participation` 共用 `ScenarioScheduler`；睡眠周期复用
   `rhythm_days` 原计划，偏好复用 `relationships.contact_preference`，预占
-  使用迁移 011 的 `goodnight_claims`，没有第二 timer/正文/关系/预算权威。
+  使用迁移 011 的 `goodnight_claims`，群生命周期派生状态使用迁移 012 的
+  `group_participation_state`，没有第二 timer/正文/关系/预算权威。
   C 的 `followUp.inspect/cancel*`、`chatExit.cancel*` 仍是回访取消接口，D
   只按真实输入/recall/debug/takeover 取消自己的 `pending` claim。
 - D 未做的新增范围（按冻结 Brief）：真实平台/付费 AI/部署/额外矩阵/

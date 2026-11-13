@@ -245,7 +245,7 @@ async function dueAutonomy(t, { stage3, route: trustedRoute = null, config = mak
   };
 }
 
-test("follow-up send uses scope.chat, submits a candidate, and claims care once before deliver", async (t) => {
+test("follow-up send uses one scope.chat, submits a candidate, and claims care once before deliver", async (t) => {
   const { state, store, target, sourceEventId } = await setupFollowUp(t);
   const config = configured();
   const chatCalls = [];
@@ -299,6 +299,12 @@ test("follow-up send uses scope.chat, submits a candidate, and claims care once 
     now: () => new Date("2026-10-19T13:31:00.000Z"),
     random: () => 0,
     logger: noopLogger,
+    readGate: {
+      access: async () => ({ route }),
+      captureSnapshot: async () => ({ sources: [], keys: [] }),
+      snapshotIsCurrent: async () => true,
+    },
+    activity: { noteBot: async () => {} },
     chat: async () => {
       throw new Error("legacy follow-up chat must not run with stage3");
     },
@@ -327,9 +333,8 @@ test("follow-up send uses scope.chat, submits a candidate, and claims care once 
 
   const first = await scheduler.tick();
   assert.equal(first.processed, 1);
-  assert.equal(chatCalls.length, 2);
-  assert.equal(chatCalls[0].maxTokens, 80);
-  assert.equal(chatCalls[1].maxTokens, 120);
+  assert.equal(chatCalls.length, 1);
+  assert.equal(chatCalls[0].maxTokens, 120);
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].reply.text, "考试结果出来了吗？");
   assert.ok(delivered[0].options?.plan, "FollowUp 必须交给 gateway 显式计划");
@@ -364,7 +369,7 @@ test("follow-up send uses scope.chat, submits a candidate, and claims care once 
   );
 });
 
-test("follow-up unknown delivery skips without retrying a new candidate", async (t) => {
+test("follow-up unknown delivery settles unknown without retrying or writing history", async (t) => {
   const { state, store, target } = await setupFollowUp(t);
   const config = configured();
   const stage3 = makeStage3({
@@ -388,6 +393,12 @@ test("follow-up unknown delivery skips without retrying a new candidate", async 
     now: () => new Date("2026-10-19T13:31:00.000Z"),
     random: () => 0,
     logger: noopLogger,
+    readGate: {
+      access: async () => ({ route }),
+      captureSnapshot: async () => ({ sources: [], keys: [] }),
+      snapshotIsCurrent: async () => true,
+    },
+    activity: { noteBot: async () => {} },
     chat: async () => {
       throw new Error("legacy chat must not run");
     },
@@ -399,18 +410,21 @@ test("follow-up unknown delivery skips without retrying a new candidate", async 
 
   const first = await scheduler.tick();
   assert.equal(first.processed, 1);
-  assert.equal(first.results[0].status, "skipped");
+  assert.equal(first.results[0].status, "unknown");
   assert.equal(first.results[0].reason, "send_unknown");
   assert.equal(delivered, 1);
   assert.equal(stage3.works.length, 1);
   const entry = await state.getEntry(target);
-  assert.equal(entry.followUpStatus, "skipped");
+  assert.equal(entry.followUpStatus, "unknown");
+  assert.equal(entry.nextAttemptAt, null);
+  const history = await store.history(routeKey(route));
+  assert.equal(history.filter((row) => row.role === "assistant").length, 0);
   const second = await scheduler.tick();
   assert.equal(second.processed, 0);
   assert.equal(delivered, 1);
 });
 
-test("follow-up rhythm sleep defers before submitting any candidate", async (t) => {
+test("follow-up rhythm sleep skips locally before submitting any candidate", async (t) => {
   const { state, store, target } = await setupFollowUp(t);
   const config = configured();
   const stage3 = makeStage3({
@@ -444,17 +458,20 @@ test("follow-up rhythm sleep defers before submitting any candidate", async (t) 
 
   const result = await scheduler.tick();
   assert.equal(result.processed, 1);
-  assert.equal(result.results[0].status, "deferred");
+  assert.equal(result.results[0].status, "skipped");
   assert.equal(result.results[0].reason, "rhythm_sleep");
   assert.equal(stage3.works.length, 0);
   assert.equal(delivered, 0);
   const entry = await state.getEntry(target);
-  assert.equal(entry.followUpStatus, "scheduled");
-  assert.equal(entry.nextAttemptAt, "2026-10-20T00:00:00.000Z");
+  assert.equal(entry.followUpStatus, "skipped");
+  assert.equal(entry.nextAttemptAt, null);
+  assert.equal(entry.lastError, "rhythm_sleep");
+  // 睡眠跳过不移动已固定窗口、也不产生新的重试时间。
+  assert.equal(entry.followUpAt, "2026-10-19T13:30:00.000Z");
 });
 
-test("follow-up time resolution uses one scoped call and abandons invalid minutes", async (t) => {
-  const { state, store, target, sourceEventId } = await setupFollowUp(t);
+test("follow-up legacy needs_time expires locally with zero model calls", async (t) => {
+  const { state, store, target } = await setupFollowUp(t);
   await state.markTerminated(target, {
     at: "2026-10-19T12:00:00.000Z",
     followUpStatus: "needs_time",
@@ -467,12 +484,7 @@ test("follow-up time resolution uses one scoped call and abandons invalid minute
     config,
     chat: async (request) => {
       calls.push(request);
-      return {
-        content: '{"followup_minutes":2}',
-        reasoningContent: "",
-        toolCalls: [],
-        rawMessage: {},
-      };
+      throw new Error("legacy needs_time 不应调用模型");
     },
   });
   const scheduler = new FollowUpScheduler({
@@ -490,21 +502,15 @@ test("follow-up time resolution uses one scoped call and abandons invalid minute
     },
   });
 
-  const result = await scheduler.resolvePendingTimes({
-    key,
-    config,
-  });
-  assert.equal(result.status, "skipped");
-  assert.equal(result.reason, "invalid_time_decision");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].maxTokens, 200);
-  assert.equal(stage3.works.length, 1);
-  assert.equal(stage3.works[0].type, "followup");
-  assert.match(stage3.works[0].dedupeKey, /^followup:time:/);
-  assert.deepEqual(stage3.works[0].sourceEventIds, [sourceEventId]);
+  const result = await scheduler.resolvePendingTimes();
+  assert.deepEqual(result, { expired: 1 });
+  assert.equal(calls.length, 0);
+  assert.equal(stage3.works.length, 0);
   const after = await state.getEntryByKey(key);
-  assert.equal(after.followUpStatus, "skipped");
-  assert.match(after.lastError, /invalid_time_decision/);
+  assert.equal(after.followUpStatus, "expired");
+  assert.equal(after.nextAttemptAt, null);
+  assert.equal(after.followUpAt, null);
+  assert.equal(after.lastError, "legacy_needs_time_no_local_time");
 });
 
 test("follow-up skips a resolved care source before spending AI", async (t) => {

@@ -85,7 +85,7 @@ function factSenderId(fact) {
 }
 
 /** 自身消息不参与原互动范围：出站、normalizer 自消息标记、发送者等于 bot。 */
-function isSelfFact(fact) {
+export function isSelfFact(fact) {
   if (fact.direction === "out") return true;
   if (fact.metadata?.selfMessage === true) return true;
   const senderId = factSenderId(fact);
@@ -93,7 +93,7 @@ function isSelfFact(fact) {
 }
 
 /** 原适配器的 bot 防循环：OneBot 额外 bot 账号名单。 */
-function isBotSender(config, fact, senderId) {
+export function isBotSender(config, fact, senderId) {
   if (
     fact.metadata?.senderIsBot === true ||
     fact.metadata?.isBot === true ||

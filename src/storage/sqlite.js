@@ -46,6 +46,10 @@ import {
   mainSql as goodnightMainSql,
   yearSql as goodnightYearSql,
 } from "./migrations/011-goodnight.js";
+import {
+  mainSql as groupParticipationMainSql,
+  yearSql as groupParticipationYearSql,
+} from "./migrations/012-group-participation.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -102,6 +106,11 @@ const MIGRATIONS = Object.freeze([
     version: 11,
     mainSql: goodnightMainSql,
     yearSql: goodnightYearSql,
+  }),
+  Object.freeze({
+    version: 12,
+    mainSql: groupParticipationMainSql,
+    yearSql: groupParticipationYearSql,
   }),
 ]);
 
