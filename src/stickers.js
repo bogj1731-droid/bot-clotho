@@ -1099,12 +1099,22 @@ export class StickerLibrary {
     this.usage.conversations[conversationKey] = usage;
     await Promise.allSettled([this.#saveIndex(), this.#saveUsage()]);
 
+    // resource 是阶段 5 发送/表达计划使用的可信引用；它只描述这张已被
+    // #visibleItems(access) 过滤过的表情，不是新的资源事实库。
+    const visibility = entry.visibility === "public" ? "public" : "route";
     return {
       ok: true,
       entry: {
         id: entry.id,
         summary: entry.summary,
         tags: Array.isArray(entry.tags) ? [...entry.tags] : [],
+      },
+      resource: {
+        kind: "sticker",
+        id: entry.id,
+        visibility,
+        routeId: visibility === "route" ? entry.routeId ?? null : null,
+        sourceKeys: Array.isArray(entry.sourceKeys) ? [...entry.sourceKeys] : [],
       },
       dataUrl: `data:${mimeForFile(entry.file)};base64,${bytes.toString("base64")}`,
     };

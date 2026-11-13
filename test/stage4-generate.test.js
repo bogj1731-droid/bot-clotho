@@ -201,7 +201,6 @@ test("resolveTools 按通道与配置保留现有工具，不新增能力", () =
     "web_fetch",
     "remember",
     "send_face",
-    "send_image",
     "like",
     "publish_qzone",
     "sticker_catalog",
@@ -209,6 +208,8 @@ test("resolveTools 按通道与配置保留现有工具，不新增能力", () =
   ]) {
     assert.ok(onebotNames.includes(name), `onebot 应保留 ${name}`);
   }
+  // 阶段 5 A5：裸 URL 图片没有可信资源边界，先不再广告。
+  assert.ok(!onebotNames.includes("send_image"));
 
   const qqNames = resolveTools({
     event: { ...onebot, channel: "qq" },
@@ -216,7 +217,7 @@ test("resolveTools 按通道与配置保留现有工具，不新增能力", () =
     stickers: {},
     webSearch: provider,
   }).map((tool) => tool.function.name);
-  for (const name of ["like", "publish_qzone", "send_face", "send_image"]) {
+  for (const name of ["like", "publish_qzone", "send_face"]) {
     assert.ok(!qqNames.includes(name), `qq 不应有 ${name}`);
   }
   assert.ok(qqNames.includes("recall"));

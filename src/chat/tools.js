@@ -348,9 +348,12 @@ export function resolveTools({ event, config, scope = null, stickers = null, web
   const webSearchEnabled =
     Boolean(webSearchProvider) && config?.webSearch?.enabled !== false;
   const tools = TOOL_DEFINITIONS.filter((tool) => {
-    if (["send_face", "send_image"].includes(tool.function.name)) {
+    if (tool.function.name === "send_face") {
       return event.channel === "local" || event.channel === "onebot";
     }
+    // 阶段 5 A5：send_image 只接受模型给的任意 HTTPS URL，当前没有可信的
+    // 资源解析/登记边界能证明它属于本会话；先不再广告，运行时也明确拒绝。
+    if (tool.function.name === "send_image") return false;
     if (tool.function.name === "like") return event.channel === "onebot";
     if (tool.function.name === "publish_qzone") return event.channel !== "qq";
     if (tool.function.name === "web_search") {
@@ -407,6 +410,9 @@ export function createToolRuntime({
     rememberedThisTurn: false,
     faces: [],
     images: [],
+    // media 与 images 平行：只有经过授权入口（表情库 claim）的图片才带
+    // resource 引用；旧发送器继续读 images，表达计划优先读 media。
+    media: [],
     actionResults: [],
     sourceSnapshot,
     execution,
@@ -496,12 +502,14 @@ export function createToolRuntime({
       if (event.channel !== "local" && event.channel !== "onebot") {
         throw new Error("当前通道不支持发送图片");
       }
-      if (state.images.length >= 4) {
-        throw new Error("本次回复最多加入 4 张图片");
-      }
-      state.images.push(args.url);
-      state.actionResults.push("已加入本次回复：图片。");
-      return { ok: true, appliedToReply: true, url: args.url };
+      // 不新增任意 URL 下载器，也不把裸 URL 传给发送器；无法证明资源归属
+      // 时明确拒绝，让模型改用已授权的表情库或只发文字。
+      return {
+        ok: false,
+        appliedToReply: false,
+        reason: "untrusted_media_url",
+        error: "当前只能发送已授权的本地表情资源，不能发送任意图片链接。",
+      };
     }
     if (name === "sticker_catalog") {
       if (!stickers || typeof stickers.allTags !== "function") {
@@ -557,6 +565,10 @@ export function createToolRuntime({
         };
       }
       state.images.push(claimed.dataUrl);
+      state.media.push({
+        dataUrl: claimed.dataUrl,
+        resource: claimed.resource ?? null,
+      });
       state.stickerSent = true;
       state.actionResults.push(`已加入本次回复：表情包（${claimed.entry.summary}）。`);
       return {

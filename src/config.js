@@ -111,6 +111,10 @@ export const defaultConfig = deepFreeze({
   port: 3210,
   inputDelayMs: 2000,
   maxToolCallsPerTurn: 6,
+  gateway: {
+    // 单轮回复最多拆成几个有序语义单元；1 表示只允许一个单元。
+    maxUnits: 4,
+  },
   ai: {
     baseUrl: "https://api.deepseek.com",
     apiKey: "",
@@ -555,6 +559,7 @@ function validateConfig(config) {
     "port",
     "inputDelayMs",
     "maxToolCallsPerTurn",
+    "gateway",
     "generation",
     "budget",
     "ai",
@@ -596,6 +601,14 @@ function validateConfig(config) {
     config.maxToolCallsPerTurn > 10
   ) {
     throw new TypeError("maxToolCallsPerTurn 必须是 1..10 的整数");
+  }
+  if (
+    !isPlainObject(config.gateway) ||
+    !Number.isInteger(config.gateway.maxUnits) ||
+    config.gateway.maxUnits < 1 ||
+    config.gateway.maxUnits > 8
+  ) {
+    throw new TypeError("gateway.maxUnits 必须是 1..8 的整数");
   }
   if (!isPlainObject(config.ai)) throw new TypeError("ai 必须是对象");
   assertUrl(config.ai.baseUrl, "ai.baseUrl");

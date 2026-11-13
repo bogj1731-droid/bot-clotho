@@ -37,6 +37,9 @@ const OVERRIDE_RULES = Object.freeze({
     maxConcurrent: Object.freeze({ kind: "integer", min: 1, max: 8 }),
     maxOutputTokens: Object.freeze({ kind: "integer", min: 128, max: 8192 }),
   }),
+  gateway: Object.freeze({
+    maxUnits: Object.freeze({ kind: "integer", min: 1, max: 8 }),
+  }),
   budget: Object.freeze({
     dailyLimitMicros: Object.freeze({ kind: "positive-or-null" }),
     maxRequestsPerDay: Object.freeze({ kind: "positive-or-null" }),

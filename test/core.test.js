@@ -1952,10 +1952,10 @@ test("QQ official channel does not advertise QZone publishing or likes", async (
   assert.equal(receivedTools.includes("like"), false);
 });
 
-test("OneBot can add up to four images to the reply and duplicates keep them", async (t) => {
+test("send_image is not advertised and raw URLs are rejected honestly", async (t) => {
   const { store } = await setupStore(t);
   let round = 0;
-  let advertised = false;
+  let advertised = true;
   let lastToolResult;
   const engine = new Engine({
     getConfig: async () => configured(),
@@ -1970,31 +1970,23 @@ test("OneBot can add up to four images to the reply and duplicates keep them", a
               name: "send_image",
               arguments: { url: "https://example.com/one.png" },
             },
-            {
-              name: "send_image",
-              arguments: { url: "https://example.com/two.png" },
-            },
           ]);
         }
         lastToolResult = messages.at(-1).content;
-        return aiReply("图片已加入回复");
+        return aiReply("链接图片不能直接发");
       },
     },
   });
-  const input = event({ id: "send-image", channel: "onebot" });
-  const result = await engine.handle(input);
-  assert.equal(advertised, true);
-  assert.deepEqual(result.images, [
-    "https://example.com/one.png",
-    "https://example.com/two.png",
-  ]);
-  assert.match(lastToolResult, /appliedToReply/);
-  const duplicate = await engine.handle(input);
-  assert.equal(duplicate.duplicate, true);
-  assert.deepEqual(duplicate.images, result.images);
+  const result = await engine.handle(
+    event({ id: "send-image", channel: "onebot" }),
+  );
+  assert.equal(advertised, false);
+  assert.deepEqual(result.images, []);
+  assert.match(lastToolResult, /untrusted_media_url/);
+  assert.equal(result.text, "链接图片不能直接发");
 });
 
-test("send_image is hidden on QQ official and capped at four per reply", async (t) => {
+test("send_image is unavailable on every channel and never yields reply images", async (t) => {
   const { store } = await setupStore(t);
   let qqRound = 0;
   let qqTools;
@@ -2012,7 +2004,7 @@ test("send_image is hidden on QQ official and capped at four per reply", async (
                 arguments: { url: "https://example.com/qq.png" },
               },
             ])
-          : aiReply("当前官方通道不能发送图片");
+          : aiReply("当前通道不能发送图片");
       },
     },
   });
@@ -2023,28 +2015,32 @@ test("send_image is hidden on QQ official and capped at four per reply", async (
   assert.deepEqual(qqResult.images, []);
 
   let oneBotRound = 0;
+  let lastToolResult;
   const oneBotEngine = new Engine({
     getConfig: async () => configured(),
     store,
     services: {
-      chat: async () => {
+      chat: async ({ messages }) => {
         oneBotRound += 1;
-        return oneBotRound === 1
-          ? aiReply(
-              "",
-              Array.from({ length: 5 }, (_, index) => ({
-                name: "send_image",
-                arguments: { url: `https://example.com/${index + 1}.png` },
-              })),
-            )
-          : aiReply("图片已处理");
+        if (oneBotRound === 1) {
+          return aiReply(
+            "",
+            Array.from({ length: 5 }, (_, index) => ({
+              name: "send_image",
+              arguments: { url: `https://example.com/${index + 1}.png` },
+            })),
+          );
+        }
+        lastToolResult = messages.at(-1).content;
+        return aiReply("图片已处理");
       },
     },
   });
   const capped = await oneBotEngine.handle(
     event({ id: "image-cap", channel: "onebot" }),
   );
-  assert.equal(capped.images.length, 4);
+  assert.deepEqual(capped.images, []);
+  assert.match(lastToolResult, /untrusted_media_url/);
 });
 
 test("send_sticker uses the local library and nudges sticker replies", async (t) => {
@@ -2304,21 +2300,36 @@ test("proactive send_sticker returns the catalog before sending", async (t) => {
   assert.equal(result.images.length, 1);
 });
 
-test("images already added to a reply survive a later AI failure", async (t) => {
+test("sticker images already added to a reply survive a later AI failure", async (t) => {
   const { store } = await setupStore(t);
+  const dataUrl = "data:image/png;base64,AAAA";
   let round = 0;
   const engine = new Engine({
-    getConfig: async () => configured(),
+    getConfig: async () => configured({ stickers: { enabled: true } }),
     store,
     services: {
+      stickers: {
+        noteIncoming() {},
+        isStickerEvent: () => false,
+        catalog: async () => ({ count: 1, tags: ["可爱"], samples: [] }),
+        claim: async () => ({
+          ok: true,
+          entry: { id: "st_1", summary: "可爱猫猫", tags: ["可爱"] },
+          resource: {
+            kind: "sticker",
+            id: "st_1",
+            visibility: "public",
+            routeId: null,
+            sourceKeys: [],
+          },
+          dataUrl,
+        }),
+      },
       chat: async () => {
         round += 1;
         if (round === 1) {
           return aiReply("", [
-            {
-              name: "send_image",
-              arguments: { url: "https://example.com/kept.png" },
-            },
+            { name: "send_sticker", arguments: { mood: "可爱" } },
           ]);
         }
         throw new Error("later model round failed");
@@ -2326,9 +2337,9 @@ test("images already added to a reply survive a later AI failure", async (t) => 
     },
   });
   const result = await engine.handle(
-    event({ id: "image-error", channel: "onebot" }),
+    event({ id: "image-error", channel: "onebot", text: "发个表情包" }),
   );
-  assert.deepEqual(result.images, ["https://example.com/kept.png"]);
+  assert.deepEqual(result.images, [dataUrl]);
   assert.match(result.text, /出现错误/);
 });
 
@@ -3469,7 +3480,7 @@ test("web search runs after the model decides and never sends progress text", as
   assert.equal(seenSearch.query, "DeepSeek 搜索");
   assert.equal(seenSearch.count, 3);
   assert.equal(toolResult.found, true);
-  assert.equal(result.text, "DeepSeek 有联网搜索接口。");
+  assert.equal(result.text, "DeepSeek有联网搜索接口。");
   assert.doesNotMatch(result.text, /搜索一下|现在来搜索/);
 });
 
