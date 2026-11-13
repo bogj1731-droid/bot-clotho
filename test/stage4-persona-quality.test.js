@@ -297,6 +297,7 @@ test("persona package replaces legacy defaults and validated overrides layer on 
   }, TypeError);
   assert.deepEqual(Object.keys(snapshot).sort(), [
     "fallback",
+    "firstContactTemplates",
     "id",
     "name",
     "opinions",
@@ -306,6 +307,7 @@ test("persona package replaces legacy defaults and validated overrides layer on 
     "systemPrompt",
     "warning",
   ]);
+  assert.equal(snapshot.firstContactTemplates, null);
 });
 
 test("no package keeps legacy system prompt and persona fields", async () => {

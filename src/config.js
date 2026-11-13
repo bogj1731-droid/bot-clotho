@@ -78,6 +78,17 @@ export const followUpDefaults = Object.freeze({
   retryDelayMinutes: 5,
 });
 
+/**
+ * 新好友/自身入群初见：默认关闭。等待窗口内真实用户先说话即取消独立欢迎；
+ * 有效期到期或来源失效后不再补发，重启不续命。
+ */
+export const firstContactDefaults = Object.freeze({
+  enabled: false,
+  waitMs: 5000,
+  ttlMinutes: 30,
+  groupGreeting: false,
+});
+
 export const conversationStateDefaults = Object.freeze({
   enabled: true,
   reviewEnabled: true,
@@ -207,6 +218,7 @@ export const defaultConfig = deepFreeze({
     ...followUpDefaults,
     quietHours: { ...followUpDefaults.quietHours },
   },
+  firstContact: { ...firstContactDefaults },
   conversationState: { ...conversationStateDefaults },
   userUnderstanding: { ...userUnderstandingDefaults },
   chat: { qualityMode: "cost" },
@@ -579,6 +591,7 @@ function validateConfig(config) {
     "chatExit",
     "webSearch",
     "followUp",
+    "firstContact",
     "conversationState",
     "userUnderstanding",
     "chat",
@@ -944,6 +957,29 @@ function validateConfig(config) {
     followUp.retryDelayMinutes > 60
   ) {
     throw new TypeError("followUp.retryDelayMinutes 必须是 1..60 的整数");
+  }
+  if (!isPlainObject(config.firstContact)) {
+    throw new TypeError("firstContact 必须是对象");
+  }
+  const firstContact = config.firstContact;
+  for (const key of ["enabled", "groupGreeting"]) {
+    if (typeof firstContact[key] !== "boolean") {
+      throw new TypeError(`firstContact.${key} 必须是布尔值`);
+    }
+  }
+  if (
+    !Number.isInteger(firstContact.waitMs) ||
+    firstContact.waitMs < 0 ||
+    firstContact.waitMs > 60000
+  ) {
+    throw new TypeError("firstContact.waitMs 必须是 0..60000 的整数");
+  }
+  if (
+    !Number.isInteger(firstContact.ttlMinutes) ||
+    firstContact.ttlMinutes < 1 ||
+    firstContact.ttlMinutes > 120
+  ) {
+    throw new TypeError("firstContact.ttlMinutes 必须是 1..120 的整数");
   }
   if (!isPlainObject(config.conversationState)) {
     throw new TypeError("conversationState 必须是对象");

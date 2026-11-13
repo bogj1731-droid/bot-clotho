@@ -172,6 +172,16 @@ function normalizeMessageEvent(payload, context) {
 function normalizeNoticeEvent(payload, context) {
   const noticeType = payload.notice_type;
   if (noticeType === "poke") return normalizePokeNotice(payload, context);
+  if (noticeType === "friend_add") {
+    return normalizeFriendAddNotice(payload, context);
+  }
+  if (
+    noticeType === "group_increase" ||
+    noticeType === "group_ban" ||
+    noticeType === "group_decrease"
+  ) {
+    return normalizeGroupLifecycleNotice(payload, noticeType, context);
+  }
   if (noticeType !== "friend_recall" && noticeType !== "group_recall") return null;
 
   const botAccountId = toPlatformId(payload.self_id);
@@ -327,6 +337,131 @@ function normalizePokeNotice(payload, context) {
       operatorId: senderId,
       targetId,
       groupId,
+    },
+  };
+}
+
+/**
+ * friend_add：平台确认的真实好友建立成功，不是申请、批准回执或普通消息。
+ *
+ * 固定映射为与该用户的私聊 route，正文恒为空；申请 flag/token、好友备注
+ * 等字段一概不进入事实，避免把敏感材料带进账本或日志。
+ *
+ * @param {Record<string, any>} payload
+ * @param {{receivedAt:number, namespace:string, epoch:string, sequence:number}} context
+ * @returns {OneBotEvent|null}
+ */
+function normalizeFriendAddNotice(payload, context) {
+  const botAccountId = toPlatformId(payload.self_id);
+  const userId = toPlatformId(payload.user_id);
+  if (!botAccountId || !userId || userId === botAccountId) return null;
+
+  const { occurredAt, originalTimestamp } = normalizeOccurredAt(
+    payload.time,
+    context.receivedAt,
+  );
+
+  return {
+    route: {
+      platform: "onebot",
+      namespace: context.namespace,
+      botAccountId,
+      conversationType: "private",
+      conversationId: userId,
+    },
+    platformEventId: firstPlatformId(payload.notice_id, payload.message_id),
+    kind: "friend_add",
+    direction: "in",
+    senderId: userId,
+    text: "",
+    segments: [],
+    occurredAt,
+    receivedAt: context.receivedAt,
+    originalTimestamp,
+    replyToKey: null,
+    epoch: context.epoch,
+    sequence: context.sequence,
+    metadata: {
+      noticeType: "friend_add",
+    },
+  };
+}
+
+/**
+ * 群生命周期通知：自身入群、禁言与离群。
+ *
+ * - group_increase 只在 user_id 确为 bot 自己时产生事实（普通成员入群
+ *   不进入初见契约）；
+ * - group_ban/group_decrease 保留目标与操作者，selfAffected 仅在目标就是
+ *   bot 自己时为 true，供初见取消与后续 B 共享；不复制群成员列表。
+ *
+ * 缺 self_id/group_id/user_id 时返回 null；没有强 ID 时 platformEventId 为
+ * null，由持久生命周期与弱键账本共同去重，绝不用 now/random 伪造。
+ *
+ * @param {Record<string, any>} payload
+ * @param {string} noticeType
+ * @param {{receivedAt:number, namespace:string, epoch:string, sequence:number}} context
+ * @returns {OneBotEvent|null}
+ */
+function normalizeGroupLifecycleNotice(payload, noticeType, context) {
+  const botAccountId = toPlatformId(payload.self_id);
+  const groupId = toPlatformId(payload.group_id);
+  const userId = toPlatformId(payload.user_id);
+  if (!botAccountId || !groupId || !userId) return null;
+
+  const { occurredAt, originalTimestamp } = normalizeOccurredAt(
+    payload.time,
+    context.receivedAt,
+  );
+  const base = {
+    route: {
+      platform: "onebot",
+      namespace: context.namespace,
+      botAccountId,
+      conversationType: "group",
+      conversationId: groupId,
+    },
+    platformEventId: firstPlatformId(payload.notice_id, payload.message_id),
+    direction: "in",
+    text: "",
+    segments: [],
+    occurredAt,
+    receivedAt: context.receivedAt,
+    originalTimestamp,
+    replyToKey: null,
+    epoch: context.epoch,
+    sequence: context.sequence,
+  };
+  const operatorId = firstPlatformId(payload.operator_id);
+  const subType = normalizeLabel(payload.sub_type, "");
+
+  if (noticeType === "group_increase") {
+    if (userId !== botAccountId) return null;
+    return {
+      ...base,
+      kind: "group_increase",
+      senderId: botAccountId,
+      metadata: {
+        noticeType,
+        subType,
+        operatorId,
+        groupId,
+        selfJoined: true,
+      },
+    };
+  }
+
+  return {
+    ...base,
+    kind: noticeType,
+    senderId: userId,
+    metadata: {
+      noticeType,
+      subType,
+      operatorId,
+      targetId: userId,
+      groupId,
+      selfAffected: userId === botAccountId,
     },
   };
 }

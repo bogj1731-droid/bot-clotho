@@ -84,7 +84,7 @@ test("001–009 已注册且 005 迁移 SQL 可重复执行", async (t) => {
     .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
     .all()
     .map((row) => row.version);
-  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
   const tables = storage.main
     .prepare(

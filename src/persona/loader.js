@@ -12,6 +12,8 @@ export const MAX_PERSONA_PROMPT_CHARS = 20_000;
 export const MAX_PERSONA_NAME_CHARS = 80;
 export const MAX_PERSONA_LIST_ITEMS = 8;
 export const MAX_PERSONA_LIST_ITEM_CHARS = 120;
+export const MAX_FIRST_CONTACT_TEMPLATES = 6;
+export const MAX_FIRST_CONTACT_TEMPLATE_CHARS = 80;
 export const MAX_PERSONA_PACKAGE_PATH_CHARS = 240;
 
 const PACKAGE_FIELDS = Object.freeze([
@@ -19,6 +21,7 @@ const PACKAGE_FIELDS = Object.freeze([
   "systemPrompt",
   "preferences",
   "opinions",
+  "firstContactTemplates",
 ]);
 const PACKAGE_FIELD_SET = new Set(PACKAGE_FIELDS);
 const BUILTIN_ID = "alice-builtin";
@@ -57,6 +60,11 @@ function reportWarning(warn, message) {
 function freezeSnapshot(snapshot) {
   Object.freeze(snapshot.preferences);
   Object.freeze(snapshot.opinions);
+  if (snapshot.firstContactTemplates) {
+    Object.freeze(snapshot.firstContactTemplates.friend);
+    Object.freeze(snapshot.firstContactTemplates.group);
+    Object.freeze(snapshot.firstContactTemplates);
+  }
   return Object.freeze(snapshot);
 }
 
@@ -94,6 +102,61 @@ function validateList(label, key, value) {
     );
   }
   return { ok: true };
+}
+
+/**
+ * 初见纯文本模板池：只允许 friend/group 两组有限短句，拒绝换行与占位符，
+ * 避免把模板当表达式执行，也避免模型/脚本体进入人格包。
+ */
+function validateFirstContactTemplates(label, value) {
+  if (!isPlainObject(value)) {
+    return invalid(label, ".firstContactTemplates 必须是 JSON 对象");
+  }
+  const unknown = Object.keys(value).filter(
+    (key) => key !== "friend" && key !== "group",
+  );
+  if (unknown.length) {
+    return invalid(
+      label,
+      `.firstContactTemplates 包含不允许的字段：${unknown.join(", ")}`,
+    );
+  }
+  const result = {};
+  for (const key of ["friend", "group"]) {
+    if (value[key] === undefined) continue;
+    const list = value[key];
+    if (!Array.isArray(list) || list.length > MAX_FIRST_CONTACT_TEMPLATES) {
+      return invalid(
+        label,
+        `.firstContactTemplates.${key} 必须是最多 ${MAX_FIRST_CONTACT_TEMPLATES} 条的字符串数组`,
+      );
+    }
+    const templates = [];
+    for (const item of list) {
+      if (typeof item !== "string") {
+        return invalid(
+          label,
+          `.firstContactTemplates.${key} 每条必须是字符串`,
+        );
+      }
+      const text = item.trim();
+      if (
+        !text ||
+        text.length > MAX_FIRST_CONTACT_TEMPLATE_CHARS ||
+        text.includes("{") ||
+        text.includes("}") ||
+        /[\r\n]/.test(text)
+      ) {
+        return invalid(
+          label,
+          `.firstContactTemplates.${key} 每条必须是 1..${MAX_FIRST_CONTACT_TEMPLATE_CHARS} 字符、无换行/占位符的纯文本`,
+        );
+      }
+      templates.push(text);
+    }
+    result[key] = templates;
+  }
+  return { ok: true, value: result };
 }
 
 /**
@@ -146,6 +209,14 @@ export function validatePersonaFields(
     if (!checked.ok) return checked;
     result[key] = stringList(value[key]);
   }
+  if (value.firstContactTemplates !== undefined) {
+    const checked = validateFirstContactTemplates(
+      label,
+      value.firstContactTemplates,
+    );
+    if (!checked.ok) return checked;
+    result.firstContactTemplates = checked.value;
+  }
   return { ok: true, value: result };
 }
 
@@ -160,6 +231,7 @@ function builtinSnapshot(config) {
     systemPrompt,
     preferences: stringList(persona.preferences),
     opinions: stringList(persona.opinions),
+    firstContactTemplates: null,
     source: "builtin",
     packagePath: null,
     warning: null,
@@ -179,6 +251,7 @@ function applyOverrides(base, overrides, overrideError, warn) {
     ...base,
     preferences: [...base.preferences],
     opinions: [...base.opinions],
+    firstContactTemplates: base.firstContactTemplates ?? null,
   };
   if (overrides.name !== undefined) merged.name = overrides.name;
   if (overrides.systemPrompt !== undefined) {
@@ -188,6 +261,9 @@ function applyOverrides(base, overrides, overrideError, warn) {
     merged.preferences = overrides.preferences;
   }
   if (overrides.opinions !== undefined) merged.opinions = overrides.opinions;
+  if (overrides.firstContactTemplates !== undefined) {
+    merged.firstContactTemplates = overrides.firstContactTemplates;
+  }
   return freezeSnapshot(merged);
 }
 
@@ -261,6 +337,7 @@ async function readPackage({
       systemPrompt: checked.value.systemPrompt,
       preferences: checked.value.preferences ?? [],
       opinions: checked.value.opinions ?? [],
+      firstContactTemplates: checked.value.firstContactTemplates ?? null,
     },
   };
 }
@@ -317,6 +394,7 @@ export async function loadPersonaSnapshot({
     systemPrompt: loaded.value.systemPrompt,
     preferences: loaded.value.preferences,
     opinions: loaded.value.opinions,
+    firstContactTemplates: loaded.value.firstContactTemplates ?? null,
     source: "package",
     packagePath: selected,
     warning: null,

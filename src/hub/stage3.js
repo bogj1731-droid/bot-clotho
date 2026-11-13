@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
 import { routeKey } from "../core/keys.js";
-import { canInteractEvent } from "./runtime-policy.js";
+import { canFirstContactEvent, canInteractEvent } from "./runtime-policy.js";
 import {
   classifySupport,
   decideSupport,
@@ -35,6 +35,7 @@ const WORK_TYPES = Object.freeze([
   "qzone_comment",
   "sticker",
   "interaction",
+  "first_contact",
 ]);
 
 const REPLY_TYPES = new Set([
@@ -772,14 +773,24 @@ export class Stage3Hub {
       // 校验本机访问，这里保持同一口径，避免把本机对话误判为受限来源。
       if (origin.event && origin.route?.platform !== "local") {
         try {
-          interactionAllowed = canInteractEvent(config, origin.event) === true;
+          // 初见只由可信好友建立/自身入群通知触发，不能用普通消息互动门
+          // 放宽或收紧；窄信任门同时核对默认关闭、名单与自身入群开关。
+          interactionAllowed =
+            type === "first_contact"
+              ? canFirstContactEvent(config, origin.event) === true
+              : canInteractEvent(config, origin.event) === true;
         } catch {
           interactionAllowed = false;
         }
       }
+      // 初见只用本地纯文本模板，不调用模型；不因 demo/API key 缺失或
+      // 模型预算耗尽而阻断，也不占用一次生成预算。
       const providerAvailable =
-        config.demo !== true && Boolean(config.ai?.apiKey);
-      const budgetAvailable = await this.#budgetAvailable();
+        type === "first_contact"
+          ? true
+          : config.demo !== true && Boolean(config.ai?.apiKey);
+      const budgetAvailable =
+        type === "first_contact" ? true : await this.#budgetAvailable();
       const assessmentLevel = assessment.level;
       const decision = decideSupport({
         assessment,
@@ -810,7 +821,11 @@ export class Stage3Hub {
       // 作息只作为普通聊天回复的单一门；followup/autonomy/qzone 自己已有
       // rhythm/quiet 处理，这里不重复判夜。轻互动按“正常动作”同样受作息门，
       // 但不生成任何 AI 文本。
-      if (["passive", "continuation", "exit", "interaction"].includes(type)) {
+      if (
+        ["passive", "continuation", "exit", "interaction", "first_contact"].includes(
+          type,
+        )
+      ) {
         const night = await this.#sleepState(origin, config);
         if (night.sleeping) {
           throw new Stage3Error("STAGE3_SLEEP", "休眠时段，普通工作不发送");
@@ -942,6 +957,7 @@ export class Stage3Hub {
       return "continuation";
     }
     if (type === "followup") return "followup";
+    if (type === "first_contact") return "proactive";
     if (
       type === "autonomy" ||
       type === "qzone_publish" ||

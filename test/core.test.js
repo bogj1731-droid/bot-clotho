@@ -331,6 +331,12 @@ test("config deep merge, validation, secret preservation, and public scrubbing",
     timezone: "Asia/Shanghai",
     retryDelayMinutes: 5,
   });
+  assert.deepEqual(defaultConfig.firstContact, {
+    enabled: false,
+    waitMs: 5000,
+    ttlMinutes: 30,
+    groupGreeting: false,
+  });
   assert.deepEqual(defaultConfig.conversationState, {
     enabled: true,
     reviewEnabled: true,
@@ -699,6 +705,22 @@ test("config deep merge, validation, secret preservation, and public scrubbing",
   await assert.rejects(
     saveConfig(root, { followUp: { retryDelayMinutes: 0 } }),
     /retryDelayMinutes/,
+  );
+  await assert.rejects(
+    saveConfig(root, { firstContact: { enabled: "yes" } }),
+    /firstContact\.enabled/,
+  );
+  await assert.rejects(
+    saveConfig(root, { firstContact: { waitMs: 60_001 } }),
+    /firstContact\.waitMs/,
+  );
+  await assert.rejects(
+    saveConfig(root, { firstContact: { ttlMinutes: 0 } }),
+    /firstContact\.ttlMinutes/,
+  );
+  await assert.rejects(
+    saveConfig(root, { firstContact: { groupGreeting: 1 } }),
+    /firstContact\.groupGreeting/,
   );
   await assert.rejects(
     saveConfig(root, { conversationState: { judgeTimeoutMs: 500 } }),

@@ -323,6 +323,121 @@ test("recalls without target or route ids are dropped", () => {
   );
 });
 
+test("friend_add and self group lifecycle notices normalize without sensitive payload", () => {
+  const receivedAt = 1_700_000_500_000;
+  const options = {
+    namespace: "default",
+    epoch: "e1",
+    sequence: 1,
+    receivedAt,
+  };
+  const friend = normalizeOneBotEvent(
+    {
+      post_type: "notice",
+      notice_type: "friend_add",
+      self_id: 10001,
+      user_id: 20002,
+      time: 1_700_000_100,
+      flag: "secret-flag",
+      request_id: "req-1",
+      remark: "private-note",
+      notice_id: "n-friend",
+    },
+    options,
+  );
+  assert.ok(friend);
+  assert.equal(friend.kind, "friend_add");
+  assert.equal(friend.direction, "in");
+  assert.equal(friend.platformEventId, "n-friend");
+  assert.equal(friend.route.conversationType, "private");
+  assert.equal(friend.route.conversationId, "20002");
+  assert.equal(friend.senderId, "20002");
+  assert.deepEqual(friend.metadata, { noticeType: "friend_add" });
+  assert.ok(!JSON.stringify(friend).includes("secret-flag"));
+  assert.ok(!JSON.stringify(friend).includes("private-note"));
+
+  const selfJoin = normalizeOneBotEvent(
+    {
+      post_type: "notice",
+      notice_type: "group_increase",
+      sub_type: "invite",
+      self_id: 10001,
+      group_id: 777,
+      user_id: 10001,
+      operator_id: 30003,
+      notice_id: "n-join",
+      time: 1_700_000_101,
+    },
+    options,
+  );
+  assert.ok(selfJoin);
+  assert.equal(selfJoin.kind, "group_increase");
+  assert.equal(selfJoin.route.conversationType, "group");
+  assert.equal(selfJoin.route.conversationId, "777");
+  assert.equal(selfJoin.senderId, "10001");
+  assert.equal(selfJoin.platformEventId, "n-join");
+  assert.deepEqual(selfJoin.metadata, {
+    noticeType: "group_increase",
+    subType: "invite",
+    operatorId: "30003",
+    groupId: "777",
+    selfJoined: true,
+  });
+
+  const ordinaryMember = normalizeOneBotEvent(
+    {
+      post_type: "notice",
+      notice_type: "group_increase",
+      self_id: 10001,
+      group_id: 777,
+      user_id: 20002,
+    },
+    options,
+  );
+  assert.equal(ordinaryMember, null, "普通成员入群不进入初见契约");
+
+  const selfBan = normalizeOneBotEvent(
+    {
+      post_type: "notice",
+      notice_type: "group_ban",
+      sub_type: "ban",
+      self_id: 10001,
+      group_id: 777,
+      user_id: 10001,
+      operator_id: 20002,
+    },
+    options,
+  );
+  assert.ok(selfBan);
+  assert.equal(selfBan.kind, "group_ban");
+  assert.equal(selfBan.metadata.selfAffected, true);
+  assert.equal(selfBan.metadata.targetId, "10001");
+
+  const otherLeave = normalizeOneBotEvent(
+    {
+      post_type: "notice",
+      notice_type: "group_decrease",
+      sub_type: "leave",
+      self_id: 10001,
+      group_id: 777,
+      user_id: 20002,
+      operator_id: 10001,
+    },
+    options,
+  );
+  assert.ok(otherLeave);
+  assert.equal(otherLeave.kind, "group_decrease");
+  assert.equal(otherLeave.metadata.selfAffected, false);
+
+  assert.equal(
+    normalizeOneBotEvent(
+      { post_type: "notice", notice_type: "group_increase", group_id: 777 },
+      options,
+    ),
+    null,
+  );
+});
+
 test("protocol traffic and non-object payloads never become chat events", () => {
   const samples = [
     { status: "ok", retcode: 0, echo: "action-1", data: { message_id: 1 } },

@@ -16,6 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { fail, ok } from "../core/contracts.js";
 import { identityKey, routeKey } from "../core/keys.js";
+import { TRUSTED_NOTICE_KINDS } from "../core/notices.js";
 import { makeAccessContext, canRead as canReadRecord } from "../security/access.js";
 import { normalizeMetadata } from "../sources/journal.js";
 import {
@@ -426,6 +427,45 @@ export class GovernanceHub {
       audience,
     });
     return observed;
+  }
+
+  /**
+   * 登记一条可信通知来源：好友建立、bot 自身入群或自涉禁言/离群。
+   *
+   * notice 不是正文来源；这里只登记“平台确实发来过这条自涉通知”的最小
+   * 来源事实，供初见生命周期的 source/access 快照使用。普通 notice、撤回
+   * 与成员变动不走这里，调用方必须先过窄信任门。
+   *
+   * @param {{fact:object, eventId:string}} input
+   */
+  async observeTrustedNotice({ fact, eventId } = {}) {
+    if (!isRecord(fact) || !validRoute(fact.route)) {
+      return fail("INVALID_FACT", "登记通知来源需要完整 route 事实");
+    }
+    if (!TRUSTED_NOTICE_KINDS.includes(fact.kind)) {
+      return ok({ skipped: true, reason: "not_trusted_notice" });
+    }
+    if (!nonEmptyString(eventId)) {
+      return fail("INVALID_SOURCE", "通知来源需要 ledger eventId");
+    }
+    const routeId = routeKey(fact.route);
+    let key;
+    try {
+      key = nonEmptyString(fact.platformEventId)
+        ? sourceKey({ routeId, platformMessageId: fact.platformEventId })
+        : sourceKey({ routeId, eventId });
+    } catch (error) {
+      return fail("INVALID_SOURCE", error.message);
+    }
+    const audience = audienceForRoute(fact.route);
+    const observed = await this.sources.observe({
+      key,
+      routeId,
+      eventId,
+      audience,
+    });
+    if (!observed.ok) return observed;
+    return ok({ key, routeId, eventId });
   }
 
   async getSource(key) {

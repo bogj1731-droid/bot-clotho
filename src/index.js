@@ -48,6 +48,7 @@ import {
 import { QzoneCommentsManager } from "./qzone-comments.js";
 import { QzonePublisher } from "./qzone.js";
 import { createWebServer, listenLocal } from "./server.js";
+import { loadPersonaSnapshot } from "./persona/loader.js";
 import { StickerLibrary } from "./stickers.js";
 import { Store } from "./store.js";
 import {
@@ -56,6 +57,10 @@ import {
   routeFromConversationKey,
   routeIdForEvent,
 } from "./core/conversation.js";
+import {
+  FIRST_CONTACT_KINDS,
+  isTrustedNoticeFact,
+} from "./core/notices.js";
 import { ActionService } from "./hub/actions.js";
 import { ActivityService } from "./hub/activity.js";
 import { BudgetService } from "./hub/budget.js";
@@ -74,8 +79,10 @@ import {
 } from "./hub/runtime-context.js";
 import { IngressService } from "./hub/ingress.js";
 import { LocalChatService } from "./hub/local-chat.js";
+import { FirstContactCoordinator } from "./hub/scenarios/first-contact.js";
 import {
   canCollectEvent,
+  canCollectTrustedNotice,
   canInteractEvent,
   listRestrictedSupportSource,
   loadRuntimeGate,
@@ -1265,6 +1272,7 @@ async function main() {
       ) {
         return true;
       }
+      if (canCollectTrustedNotice(getConfig(), event)) return true;
       return canCollectEvent(getConfig(), event);
     },
   });
@@ -1735,6 +1743,43 @@ async function main() {
             work,
           ),
   });
+  // 初见：只由真实好友建立成功 / bot 自身入群通知触发；默认关闭，等待
+  // 真实首轮（0..60s）后至多一次本地模板欢迎。通知不是用户消息，模板
+  // 不调用模型、不伪造 user 回合；真实发送仍走原 gateway/unit/attempt，
+  // 发送成功后才写 assistant-only 引用并显式更新 bot 活动。
+  const firstContact = new FirstContactCoordinator({
+    storage,
+    logger,
+    getConfig,
+    getPersona: () =>
+      loadPersonaSnapshot({
+        config: getConfig(),
+        warn: (message) => safeLog(logger, "warn", message),
+      }),
+    stage3: stage3State.instance,
+    governance: hub,
+    relationships,
+    activity: stage3Activity,
+    store,
+    readGate,
+    deliver: (args) =>
+      replyFlow.deliverPreparedPlan(onebot, args.event, args.reply, {
+        plan: args.plan,
+        access: args.access,
+        sourceEventIds: args.sourceEventIds,
+        inputVersion: args.inputVersion,
+        accessVersion: args.accessVersion,
+        signal: args.signal,
+        beforeSend: args.beforeSend,
+        onStatus: args.onStatus,
+      }),
+  });
+  const firstContactInit = await firstContact.init();
+  if (!firstContactInit?.ok) {
+    throw new Error(
+      `初见生命周期恢复失败：${firstContactInit?.message ?? firstContactInit?.code}`,
+    );
+  }
   // 进程内真实回执登记：覆盖 route 尚未登记、没有持久 attempt 的控制面
   // 发送（G1），并处理“回声先于 RPC 回执”的短暂窗口。
   const sentRegistry = createSentMessageRegistry();
@@ -1923,6 +1968,51 @@ async function main() {
       if (acceptedEventId) await markProcessed(acceptedEventId, "handled");
       return outcome;
     }
+    if (event?.fact && isTrustedNoticeFact(event.fact)) {
+      // 可信通知不是用户聊天文本：只按窄信任门登记来源，交初见场景或
+      // 自涉取消；绝不进入 batcher/Engine、不 noteUser、不重置关系。
+      let accepted;
+      try {
+        accepted = await ingress.accept(event.fact);
+      } catch (error) {
+        safeLog(logger, "warn", "trusted notice ingress failed", error);
+        return { status: "failed" };
+      }
+      if (!accepted?.ok) {
+        safeLog(logger, "warn", "trusted notice rejected", accepted?.message);
+        return { status: "failed" };
+      }
+      if (accepted.value.status === "not_collected") {
+        return { status: "suppressed" };
+      }
+      if (accepted.value.status === "duplicate") {
+        return { status: "duplicate" };
+      }
+      const noticeEvent = {
+        ...event,
+        ledgerEventId: accepted.value.eventId,
+        sourceEventIds: [accepted.value.eventId],
+      };
+      let outcome;
+      try {
+        outcome = FIRST_CONTACT_KINDS.includes(noticeEvent.fact.kind)
+          ? await firstContact.ingest(noticeEvent)
+          : await firstContact.cancelForSelfNotice(noticeEvent.fact);
+      } catch (error) {
+        safeLog(logger, "warn", "first contact handling failed", error);
+        return { status: "failed" };
+      }
+      await markProcessed(
+        noticeEvent.ledgerEventId,
+        outcome?.ok && outcome.value?.status !== "failed"
+          ? "handled"
+          : "suppressed",
+      );
+      return {
+        status: "handled",
+        firstContact: outcome?.ok ? outcome.value : { error: outcome?.code },
+      };
+    }
     if (event?.fact?.kind === "poke") {
       // poke 不是聊天消息：先按采集门登记真实事实，只有真正采集到
       // ledger/source 的 poke 才能进入轻互动；未采集不洗白、不拍回。
@@ -1965,6 +2055,12 @@ async function main() {
       return { status: "handled", interaction };
     }
     if (event?.fact?.kind === "message" && event.fact.direction === "in") {
+      // 等待期真实用户先说话：独立欢迎立即取消，只走既有正常首轮一次。
+      try {
+        await firstContact.cancelForInput(event);
+      } catch (error) {
+        safeLog(logger, "warn", "first contact cancel failed", error);
+      }
       const bindingMatch = bindingRouter.match(event);
       if (bindingMatch) {
         return bindingRouter.handle(adapter, event);
@@ -2251,7 +2347,10 @@ async function main() {
       qzone.stop(),
     ]);
     await Promise.allSettled([...inflightEvents.values()]);
+    // 先停初见等待 timer；已 started 的真实发送仍由 stage3 等待 settle。
+    firstContact.close();
     await stage3.close();
+    await firstContact.drain();
     await debugSessions.close();
     if (actions) await actions.close();
     await Promise.allSettled([

@@ -6,6 +6,8 @@ import test from "node:test";
 import { defaultConfig, loadConfig, saveConfig } from "../src/config.js";
 import {
   canCollectEvent,
+  canCollectTrustedNotice,
+  canFirstContactEvent,
   canInteractEvent,
   loadRuntimeGate,
 } from "../src/hub/runtime-policy.js";
@@ -604,3 +606,91 @@ test("setReady 只接受布尔值", async (t) => {
   assert.throws(() => gate.setReady(1), /ready 必须是布尔值/);
   assert.equal(gate.status().ready, false);
 });
+
+test("可信初见通知：采集只认建立形状，主动默认关闭", () => {
+  const friend = makeFact({
+    kind: "friend_add",
+    route: { conversationType: "private", conversationId: "user-1" },
+    senderId: "user-1",
+    text: "",
+    metadata: { noticeType: "friend_add" },
+  });
+  const paused = makeConfig({ policy: { paused: true } });
+  assert.equal(canCollectEvent(paused, friend), false);
+  assert.equal(
+    canCollectTrustedNotice(paused, friend),
+    true,
+    "采集是形状信任，不因暂停改变，避免重放洗白",
+  );
+
+  assert.equal(canFirstContactEvent(makeConfig(), friend), false, "默认关闭");
+  const on = makeConfig();
+  on.firstContact = { enabled: true, groupGreeting: false };
+  assert.equal(canFirstContactEvent(on, friend), true);
+
+  const pausedOn = makeConfig({ policy: { paused: true } });
+  pausedOn.firstContact = { enabled: true };
+  assert.equal(canFirstContactEvent(pausedOn, friend), false);
+
+  const denied = makeConfig({ policy: { allowedUsers: ["someone-else"] } });
+  denied.firstContact = { enabled: true };
+  assert.equal(canFirstContactEvent(denied, friend), false);
+
+  const botSender = makeConfig({ onebot: { botUserIds: ["user-1"] } });
+  botSender.firstContact = { enabled: true };
+  assert.equal(canFirstContactEvent(botSender, friend), false);
+
+  const mismatched = {
+    ...friend,
+    route: { ...friend.route, conversationId: "user-2" },
+  };
+  assert.equal(canCollectTrustedNotice(makeConfig(), mismatched), false);
+  assert.equal(canFirstContactEvent(on, mismatched), false);
+});
+
+test("自身入群与自涉群事件：采集窄信任，群欢迎需显式开启", () => {
+  const join = makeFact({
+    kind: "group_increase",
+    senderId: "bot-1",
+    text: "",
+    metadata: {
+      noticeType: "group_increase",
+      selfJoined: true,
+      groupId: "group-1",
+    },
+  });
+  assert.equal(canCollectEvent(makeConfig(), join), false);
+  assert.equal(canCollectTrustedNotice(makeConfig(), join), true);
+
+  const on = makeConfig();
+  on.firstContact = { enabled: true, groupGreeting: false };
+  assert.equal(canFirstContactEvent(on, join), false);
+  on.firstContact.groupGreeting = true;
+  assert.equal(canFirstContactEvent(on, join), true);
+
+  const deniedGroups = makeConfig({ policy: { allowedGroups: ["group-2"] } });
+  deniedGroups.firstContact = { enabled: true, groupGreeting: true };
+  assert.equal(canFirstContactEvent(deniedGroups, join), false);
+
+  const ordinary = {
+    ...join,
+    senderId: "user-2",
+    metadata: { ...join.metadata, selfJoined: false },
+  };
+  assert.equal(canCollectTrustedNotice(makeConfig(), ordinary), false);
+  assert.equal(canFirstContactEvent(on, ordinary), false);
+
+  const selfBan = makeFact({
+    kind: "group_ban",
+    senderId: "bot-1",
+    text: "",
+    metadata: {
+      noticeType: "group_ban",
+      selfAffected: true,
+      groupId: "group-1",
+    },
+  });
+  assert.equal(canCollectTrustedNotice(makeConfig(), selfBan), true);
+  assert.equal(canFirstContactEvent(on, selfBan), false);
+});
+

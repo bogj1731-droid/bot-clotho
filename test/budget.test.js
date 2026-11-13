@@ -45,7 +45,7 @@ test("006 迁移可重复执行且不回退已注册迁移表", async (t) => {
     .prepare("SELECT version FROM schema_migrations ORDER BY version")
     .all()
     .map((row) => row.version);
-  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
   storage.transaction((db) => db.exec(mainSql));
   const columns = storage.main

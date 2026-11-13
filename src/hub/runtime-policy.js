@@ -7,6 +7,7 @@
  * 只消费调用方传入的 stateRoot，不读取项目根的真实 data/config.json。
  */
 import { routeKey } from "../core/keys.js";
+import { firstContactSubject, selfNoticeSubject } from "../core/notices.js";
 import { readRestoreMarker, restoreGateFacts } from "./restore-state.js";
 
 const CONVERSATION_TYPES = new Set(["private", "group", "qzone_thread"]);
@@ -195,6 +196,67 @@ export function canCollectEvent(config, event) {
     ) {
       return false;
     }
+  }
+  return true;
+}
+
+/**
+ * 可信通知采集门：只放行真实好友建立、bot 自身入群与自涉禁言/离群。
+ *
+ * 该门独立于 canCollectEvent，避免把普通 notice 或成员变动扩大成群采集；
+ * 也不受 policy.paused/名单影响：暂停或未放行时仍要登记最小生命周期，
+ * 否则重启后的重放可能被当成全新建立而补发欢迎。
+ *
+ * @param {object} config 已校验配置（或合成配置）
+ * @param {object} event fact，或携带 .fact 的旧回调 event
+ * @returns {boolean}
+ */
+export function canCollectTrustedNotice(config, event) {
+  if (!isPlainObject(config)) return false;
+  const fact = resolveFact(event);
+  if (!fact) return false;
+  if (firstContactSubject(fact) !== null) return true;
+  return selfNoticeSubject(fact) !== null;
+}
+
+/**
+ * 初见互动门：只回答“这条真实通知现在能否形成独立欢迎”。
+ *
+ * 除形状可信外还要求功能显式开启、未暂停、私聊好友在 allowedUsers 内
+ * （空名单不额外限制）、群在 allowedGroups 内且显式开启群欢迎。它不授予
+ * 普通消息互动、历史、工具或关系回合资格；模板/通知本身不加关系分。
+ *
+ * @param {object} config 已校验配置（或合成配置）
+ * @param {object} event fact，或携带 .fact 的旧回调 event
+ * @returns {boolean}
+ */
+export function canFirstContactEvent(config, event) {
+  if (!isPlainObject(config)) return false;
+  const fact = resolveFact(event);
+  if (!fact) return false;
+  const subject = firstContactSubject(fact);
+  if (subject === null) return false;
+
+  const policy = policyOf(config);
+  if (policy.paused === true) return false;
+  const settings = isPlainObject(config.firstContact) ? config.firstContact : {};
+  if (settings.enabled !== true) return false;
+
+  const allowedUsers = stringList(policy.allowedUsers);
+  if (allowedUsers.length > 0 && !allowedUsers.includes(fact.senderId)) {
+    return false;
+  }
+  if (fact.kind === "friend_add") {
+    return !isBotSender(config, fact, fact.senderId);
+  }
+
+  if (settings.groupGreeting !== true) return false;
+  const allowedGroups = stringList(policy.allowedGroups);
+  if (
+    allowedGroups.length > 0 &&
+    !allowedGroups.includes(fact.route.conversationId)
+  ) {
+    return false;
   }
   return true;
 }
