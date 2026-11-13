@@ -9,6 +9,12 @@ import { ChatExitState } from "../src/chat-exit.js";
 import { defaultConfig } from "../src/config.js";
 import { FollowUpScheduler } from "../src/follow-up.js";
 import { QzonePublisher } from "../src/qzone.js";
+import {
+  ConversationDeliveryQueue,
+  conversationDeliveryKey,
+  deliverExpressionPlan,
+  deliveryCapabilities,
+} from "../src/gateway/delivery.js";
 import { DeliveryRepository } from "../src/storage/delivery.js";
 import { Store } from "../src/store.js";
 import { routeKey } from "../src/core/keys.js";
@@ -143,26 +149,6 @@ async function setupFollowUp(t) {
     target,
     sourceEventId: registered.value.eventId,
   };
-}
-
-async function sentUnit(store, text) {
-  const delivery = new DeliveryRepository(store.storage);
-  const created = await delivery.createPlan({
-    routeId: routeKey(route),
-    units: [{ kind: "text", payload: { text } }],
-  });
-  assert.equal(created.ok, true, created.message);
-  const unitId = created.value.unitIds[0];
-  assert.equal((await delivery.begin(unitId)).ok, true);
-  assert.equal(
-    (
-      await delivery.recordSent(unitId, {
-        platformMessageId: `stage3-out-${Date.now()}-${Math.random()}`,
-      })
-    ).ok,
-    true,
-  );
-  return unitId;
 }
 
 function configured() {
@@ -304,6 +290,7 @@ test("follow-up send uses scope.chat, submits a candidate, and claims care once 
     },
   });
   const delivered = [];
+  const sentTexts = [];
   const scheduler = new FollowUpScheduler({
     getConfig: async () => config,
     state,
@@ -315,10 +302,26 @@ test("follow-up send uses scope.chat, submits a candidate, and claims care once 
     chat: async () => {
       throw new Error("legacy follow-up chat must not run with stage3");
     },
-    deliver: async (deliveryEvent, reply) => {
+    deliver: async (deliveryEvent, reply, options) => {
       order.push("deliver");
-      delivered.push({ deliveryEvent, reply });
-      return { status: "sent", unitId: await sentUnit(store, reply.text) };
+      delivered.push({ deliveryEvent, reply, options });
+      return deliverExpressionPlan({
+        queue: new ConversationDeliveryQueue(),
+        key: conversationDeliveryKey(deliveryEvent),
+        event: deliveryEvent,
+        reply,
+        plan: options.plan,
+        capabilities: deliveryCapabilities(deliveryEvent.channel),
+        send: async (target, unitReply) => {
+          sentTexts.push(unitReply.text);
+          return { message_id: "followup-platform-1" };
+        },
+        journal: new DeliveryRepository(store.storage),
+        routeId: routeKey(route),
+        sourceEventIds: [sourceEventId],
+        inputVersion: options.inputVersion,
+        accessVersion: options.accessVersion,
+      });
     },
   });
 
@@ -329,6 +332,11 @@ test("follow-up send uses scope.chat, submits a candidate, and claims care once 
   assert.equal(chatCalls[1].maxTokens, 120);
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].reply.text, "考试结果出来了吗？");
+  assert.ok(delivered[0].options?.plan, "FollowUp 必须交给 gateway 显式计划");
+  assert.equal(delivered[0].options.plan.units.length, 1);
+  assert.equal(delivered[0].options.plan.units[0].kind, "text");
+  assert.equal(delivered[0].options.plan.routeId, routeKey(route));
+  assert.deepEqual(delivered[0].options.sourceEventIds, [sourceEventId]);
   assert.equal(stage3.works.length, 1);
   assert.equal(stage3.works[0].type, "followup");
   assert.deepEqual(stage3.works[0].route, route);
@@ -343,6 +351,17 @@ test("follow-up send uses scope.chat, submits a candidate, and claims care once 
   const history = await store.history(routeKey(route));
   assert.equal(history.at(-1).role, "assistant");
   assert.equal(history.at(-1).content, "考试结果出来了吗？");
+  assert.deepEqual(sentTexts, ["考试结果出来了吗？"]);
+  const sentRow = store.storage.main
+    .prepare("SELECT unit_id FROM store_history ORDER BY id DESC LIMIT 1")
+    .get();
+  assert.equal(typeof sentRow.unit_id, "string");
+  assert.equal(
+    store.storage.main
+      .prepare("SELECT status FROM delivery_units WHERE id = ?")
+      .get(sentRow.unit_id).status,
+    "sent",
+  );
 });
 
 test("follow-up unknown delivery skips without retrying a new candidate", async (t) => {

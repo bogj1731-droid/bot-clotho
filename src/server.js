@@ -1128,6 +1128,71 @@ export function createWebServer({
             attachments,
           });
           if (res.destroyed || res.writableEnded) return;
+          if (typeof prepared.deliver === "function") {
+            // 本机响应的物理写出发送与 gateway 记录同一条事实：
+            // sendJson 真正 finish 后才 recordSent；写出前断开记为未执行，
+            // 写出后断开记为 unknown，均不提交 assistant 历史。
+            let written = false;
+            let outcome;
+            try {
+              outcome = await prepared.deliver(async (payload) => {
+                if (res.destroyed || res.writableEnded) {
+                  const error = new Error("本机响应在写出前已断开");
+                  error.code = "LOCAL_RESPONSE_CLOSED";
+                  error.confirmedNotExecuted = true;
+                  throw error;
+                }
+                let settleResponse;
+                const responseSettled = new Promise((resolve) => {
+                  settleResponse = resolve;
+                });
+                const onFinish = () => settleResponse(true);
+                const onUnfinished = () => settleResponse(false);
+                res.once("finish", onFinish);
+                res.once("close", onUnfinished);
+                res.once("error", onUnfinished);
+                try {
+                  sendJson(res, 200, redactSecrets(payload));
+                } catch (error) {
+                  res.off("finish", onFinish);
+                  res.off("close", onUnfinished);
+                  res.off("error", onUnfinished);
+                  if (!res.headersSent) error.confirmedNotExecuted = true;
+                  else error.dispatched = true;
+                  throw error;
+                }
+                written = true;
+                const delivered = await responseSettled;
+                res.off("finish", onFinish);
+                res.off("close", onUnfinished);
+                res.off("error", onUnfinished);
+                if (!delivered) {
+                  const error = new Error("本机响应未完成写出");
+                  error.code = "LOCAL_RESPONSE_CLOSED";
+                  error.dispatched = true;
+                  throw error;
+                }
+                return { message_id: null };
+              });
+            } catch (error) {
+              if (written || res.headersSent || res.destroyed || res.writableEnded) {
+                return;
+              }
+              throw error;
+            }
+            if (outcome?.status === "sent" || written) return;
+            if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+              // gateway 在写出前抑制（例如暂停/计划过期）：仍给客户端一个
+              // 明确的空回复，不把未发送内容伪装成已发送。
+              sendJson(res, 200, redactSecrets({
+                ...prepared.payload,
+                text: "",
+                suppressed: true,
+                ...(outcome?.reason ? { reason: outcome.reason } : {}),
+              }));
+            }
+            return;
+          }
           // 只有响应真正写出（finish）后才提交 recordSent/历史；
           // 客户端在生成期间断开时 close/error 先于 finish，不记录为已发送。
           let settleResponse;
@@ -1151,7 +1216,9 @@ export function createWebServer({
           res.off("finish", onFinish);
           res.off("close", onUnfinished);
           res.off("error", onUnfinished);
-          if (delivered) await prepared.finalize();
+          if (delivered && typeof prepared.finalize === "function") {
+            await prepared.finalize();
+          }
           return;
         }
         const result = await engine.handle({

@@ -273,6 +273,7 @@ test("本机入口登记来源、记录已 sent 单元并拒绝重复生成", as
     journal,
     ingress,
     ledger: store.ledger,
+    queue: new ConversationDeliveryQueue(),
     logger: noopLogger,
   });
   const prepared = await service.prepare({
@@ -289,7 +290,21 @@ test("本机入口登记来源、记录已 sent 单元并拒绝重复生成", as
     conversationType: "private",
     conversationId: "local-owner",
   } }))), []);
-  await prepared.finalize();
+  assert.equal(
+    store.storage.main.prepare("SELECT COUNT(*) AS n FROM delivery_plans").get().n,
+    0,
+  );
+  const written = [];
+  const outcome = await prepared.deliver(async (payload) => {
+    written.push(payload.text);
+  });
+  assert.equal(outcome.status, "sent");
+  assert.deepEqual(written, ["本机回复"]);
+  const unit = store.storage.main
+    .prepare("SELECT status, payload_json FROM delivery_units")
+    .get();
+  assert.equal(unit.status, "sent");
+  assert.deepEqual(JSON.parse(unit.payload_json), { text: "本机回复" });
   const history = await store.history(
     conversationKeyFor({
       fact: {
@@ -320,6 +335,126 @@ test("本机入口登记来源、记录已 sent 单元并拒绝重复生成", as
   await store.close();
 });
 
+test("本机响应未确认写出时不落 sent 也不提交历史", async (t) => {
+  const root = await temporaryDirectory(t);
+  const store = await new Store(root).init();
+  const journal = new DeliveryRepository(store.storage);
+  const config = configured();
+  const engine = new Engine({
+    getConfig: async () => config,
+    store,
+    services: {
+      chat: async () => aiReply("本机回复"),
+    },
+  });
+  const ingress = new IngressService({
+    ledger: store.ledger,
+    canCollect: () => true,
+  });
+  const service = new LocalChatService({
+    engine,
+    journal,
+    ingress,
+    ledger: store.ledger,
+    queue: new ConversationDeliveryQueue(),
+    logger: noopLogger,
+  });
+  const prepared = await service.prepare({ id: "local-closed", text: "你好" });
+  const outcome = await prepared.deliver(async () => {
+    const error = new Error("response closed before write");
+    error.code = "LOCAL_RESPONSE_CLOSED";
+    error.confirmedNotExecuted = true;
+    throw error;
+  });
+  assert.notEqual(outcome.status, "sent");
+  assert.equal(
+    store.storage.main.prepare("SELECT COUNT(*) AS n FROM delivery_plans").get().n,
+    1,
+  );
+  assert.equal(
+    store.storage.main.prepare("SELECT status FROM delivery_units").get().status,
+    "failed",
+  );
+  assert.deepEqual(
+    await store.history(
+      conversationKeyFor({
+        fact: {
+          route: {
+            platform: "local",
+            namespace: "local",
+            botAccountId: "local",
+            conversationType: "private",
+            conversationId: "local-owner",
+          },
+        },
+      }),
+    ),
+    [],
+  );
+  await store.close();
+});
+
+test("本机写出开始后断开按 unknown 处理且不提交历史", async (t) => {
+  const root = await temporaryDirectory(t);
+  const store = await new Store(root).init();
+  const journal = new DeliveryRepository(store.storage);
+  const config = configured();
+  const engine = new Engine({
+    getConfig: async () => config,
+    store,
+    services: {
+      chat: async () => aiReply("已经开始写出"),
+    },
+  });
+  const ingress = new IngressService({
+    ledger: store.ledger,
+    canCollect: () => true,
+  });
+  const service = new LocalChatService({
+    engine,
+    journal,
+    ingress,
+    ledger: store.ledger,
+    queue: new ConversationDeliveryQueue(),
+    logger: noopLogger,
+  });
+  const prepared = await service.prepare({ id: "local-write-closed", text: "你好" });
+  const outcome = await prepared.deliver(async () => {
+    const error = new Error("response closed after write started");
+    error.code = "LOCAL_RESPONSE_CLOSED";
+    error.dispatched = true;
+    throw error;
+  });
+  assert.equal(outcome.status, "unknown");
+  assert.equal(
+    store.storage.main.prepare("SELECT status FROM delivery_units").get().status,
+    "unknown",
+  );
+  assert.equal(
+    store.storage.main
+      .prepare("SELECT status, error_code FROM delivery_attempts")
+      .get().error_code,
+    "LOCAL_RESPONSE_CLOSED",
+  );
+  assert.deepEqual(
+    await store.history(
+      conversationKeyFor({
+        fact: {
+          route: {
+            platform: "local",
+            namespace: "local",
+            botAccountId: "local",
+            conversationType: "private",
+            conversationId: "local-owner",
+          },
+        },
+      }),
+    ),
+    [],
+  );
+  await store.close();
+});
+
 test("暂停时本机入口不生成也不交付", async (t) => {
   const root = await temporaryDirectory(t);
   const store = await new Store(root).init();
@@ -345,11 +480,13 @@ test("暂停时本机入口不生成也不交付", async (t) => {
     journal,
     ingress,
     ledger: store.ledger,
+    queue: new ConversationDeliveryQueue(),
     getConfig: () => paused,
     logger: noopLogger,
   });
   const prepared = await service.prepare({ id: "local-paused", text: "你好" });
   assert.equal(prepared.payload.paused, true);
+  assert.equal(prepared.deliver, undefined);
   await prepared.finalize();
   assert.equal(calls, 0);
   const history = await store.history(

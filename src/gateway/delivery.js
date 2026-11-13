@@ -587,7 +587,9 @@ async function deliverUnitPlan({
           units: units.map((unit) => unitDescriptor(unit)),
         });
         if (!created || created.ok !== true) {
-          throw new Error("投递计划创建失败");
+          const error = new Error("投递计划创建失败");
+          if (created?.code) error.code = created.code;
+          throw error;
         }
         plan = created.value;
       };
@@ -891,6 +893,7 @@ export async function deliverExpressionPlan({
   inputVersion = 0,
   accessVersion = 0,
   now = () => Date.now(),
+  unitDescriptor = null,
 }) {
   const validated = validateExpressionPlan(plan, { event, capabilities });
   if (!validated.ok) {
@@ -933,10 +936,13 @@ export async function deliverExpressionPlan({
     inputVersion,
     accessVersion,
     planId: plan.planId,
-    unitDescriptor: (unit) => ({
-      kind: unit.kind,
-      payload: unit.payload,
-    }),
+    unitDescriptor:
+      typeof unitDescriptor === "function"
+        ? unitDescriptor
+        : (unit) => ({
+            kind: unit.kind,
+            payload: unit.payload,
+          }),
     preflight: (unit) => {
       if (now() > plan.expiresAt) {
         return { reason: "plan_expired", confirmedNotExecuted: true };

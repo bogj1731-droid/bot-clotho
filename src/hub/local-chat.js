@@ -1,4 +1,11 @@
 import { routeKey } from "../core/keys.js";
+import { conversationKeyFor } from "../core/conversation.js";
+import {
+  conversationDeliveryKey,
+  deliverExpressionPlan,
+  deliveryCapabilities,
+} from "../gateway/delivery.js";
+import { buildExpressionPlan } from "../gateway/expression-plan.js";
 
 const LOCAL_ROUTE = Object.freeze({
   platform: "local",
@@ -19,9 +26,10 @@ function publicReply(reply) {
 /**
  * 本机 Web 聊天入口：与 OneBot 共用账本、生成与持久投递语义。
  *
- * prepare 中完成 createPlan/begin；服务端响应真正写出（finish）后才
- * recordSent 并提交历史。客户端在响应写出前断开时不记录已发送，单元
- * 保持 sending/unknown，重启不会自动重发。
+ * prepare 只生成草稿与内存表达计划，不创建/begin 投递单元，也不提交历史；
+ * 服务端真正写出响应（HTTP finish）时才经 gateway 记录 sent 并提交历史。
+ * 客户端在写出前断开时标记为未执行、不记录已发送；写出开始后断开记为
+ * unknown，同样不提交历史、不自动重发；一次响应只允许一次幂等提交。
  */
 export class LocalChatService {
   constructor({
@@ -29,6 +37,7 @@ export class LocalChatService {
     journal,
     ingress,
     ledger,
+    queue,
     getConfig = null,
     logger = console,
   } = {}) {
@@ -44,10 +53,14 @@ export class LocalChatService {
     if (typeof ledger?.markProcessed !== "function") {
       throw new TypeError("ledger 必须提供 markProcessed");
     }
+    if (!queue || typeof queue.enqueue !== "function") {
+      throw new TypeError("queue 必须提供 enqueue");
+    }
     this.engine = engine;
     this.journal = journal;
     this.ingress = ingress;
     this.ledger = ledger;
+    this.queue = queue;
     this.getConfig = getConfig;
     this.logger = logger;
   }
@@ -114,80 +127,126 @@ export class LocalChatService {
       await this.#mark(eventId, "handled");
       throw error;
     }
-    const prepared = { event, eventId, reply, planId: null, unitId: null, assistantText: null };
     const payload = publicReply(reply);
     if (reply?.duplicate || reply?.suppressed) {
       await this.#mark(eventId, "suppressed");
-      return { payload, finalize: async () => {} };
+      return { payload };
     }
     if (!reply?.turn) {
       await this.#mark(eventId, "handled");
-      return { payload, finalize: async () => {} };
+      return { payload };
     }
     const assistantText =
       typeof reply.turn.assistantText === "string" && reply.turn.assistantText.trim()
         ? reply.turn.assistantText
         : null;
-    if (assistantText) {
-      const created = await this.journal.createPlan({
-        routeId: routeKey(LOCAL_ROUTE),
-        sourceEventIds: [eventId],
-        inputVersion: 1,
-        accessVersion: reply?.turn?.access?.permissionVersion ?? 1,
-        units: [{ kind: "text", payload: { text: assistantText } }],
-      });
-      if (!created.ok) {
-        await this.#mark(eventId, "handled");
-        const error = new Error(created.message ?? "本机投递计划创建失败");
-        error.code = created.code ?? "LOCAL_PLAN_FAILED";
-        throw error;
-      }
-      prepared.planId = created.value.planId;
-      prepared.unitId = created.value.unitIds[0];
-      prepared.assistantText = assistantText;
-      const begun = await this.journal.begin(prepared.unitId);
-      if (!begun.ok) {
-        await this.#mark(eventId, "handled");
-        const error = new Error(begun.message ?? "本机投递单元创建失败");
-        error.code = begun.code ?? "LOCAL_BEGIN_FAILED";
-        throw error;
-      }
-    }
-    return {
-      payload,
-      finalize: async () => {
-        try {
-          if (prepared.unitId) {
-            const recorded = await this.journal.recordSent(prepared.unitId, {
-              platformMessageId: null,
-            });
-            if (!recorded.ok) {
-              throw new Error(recorded.message ?? "本机投递回执保存失败");
-            }
-            await this.engine.commitDeliveredTurn(prepared.reply, {
-              assistantText: prepared.assistantText,
-              assistantUnitId: prepared.unitId,
-              userTexts: [],
-              final: true,
-            });
-          } else if (prepared.reply?.turn) {
-            await this.engine.commitDeliveredTurn(prepared.reply, {
+    if (!assistantText) {
+      let finalized = false;
+      return {
+        payload,
+        finalize: async () => {
+          if (finalized) return;
+          finalized = true;
+          try {
+            await this.engine.commitDeliveredTurn(reply, {
               assistantText: null,
               userTexts: [],
               final: true,
             });
+            await this.#mark(eventId, "handled");
+          } catch (error) {
+            this.logger?.warn?.(
+              "本机聊天历史提交失败",
+              String(error?.code ?? error?.message ?? error),
+            );
+            await this.#mark(eventId, "handled");
+            throw error;
           }
-          await this.#mark(eventId, "handled");
-        } catch (error) {
-          this.logger?.warn?.(
-            "本机聊天历史提交失败",
-            String(error?.message ?? error),
-          );
-          await this.#mark(eventId, "handled");
-          throw error;
-        }
-      },
+        },
+      };
+    }
+    const accessVersion = reply.turn.access?.permissionVersion ?? 1;
+    const plan = buildExpressionPlan({
+      text: assistantText,
+      route: LOCAL_ROUTE,
+      conversationKey: conversationKeyFor(event),
+      sourceEventIds: [eventId],
+      access: reply.turn.access ?? null,
+      inputVersion: 1,
+    });
+    let delivery = null;
+    const deliver = (write) => {
+      if (typeof write !== "function") {
+        throw new TypeError("deliver 需要 write 回调");
+      }
+      if (!delivery) {
+        delivery = this.#deliver({
+          event,
+          eventId,
+          reply,
+          plan,
+          accessVersion,
+          write,
+        });
+      }
+      return delivery;
     };
+    return { payload, deliver };
+  }
+
+  async #deliver({ event, eventId, reply, plan, accessVersion, write }) {
+    try {
+      const outcome = await deliverExpressionPlan({
+        queue: this.queue,
+        key: conversationDeliveryKey(event),
+        event,
+        reply,
+        plan,
+        capabilities: deliveryCapabilities("local"),
+        delayMs: 0,
+        send: async (target, unitReply) => {
+          const wire = { text: unitReply.text };
+          if (Array.isArray(unitReply.faces) && unitReply.faces.length) {
+            wire.faces = unitReply.faces;
+          }
+          if (Array.isArray(unitReply.images) && unitReply.images.length) {
+            wire.images = unitReply.images;
+          }
+          if (unitReply.stickerOnly === true) wire.stickerOnly = true;
+          return write(wire);
+        },
+        isAllowed: () => this.getConfig?.().policy?.paused !== true,
+        verifyAllowed: async () => this.getConfig?.().policy?.paused !== true,
+        journal: this.journal,
+        routeId: routeKey(LOCAL_ROUTE),
+        sourceEventIds: [eventId],
+        inputVersion: 1,
+        accessVersion,
+      });
+      if (outcome.status === "sent") {
+        const sentUnit = outcome.sentUnits?.find(
+          (unit) =>
+            unit?.kind === "text" &&
+            typeof unit.unitId === "string" &&
+            unit.unitId,
+        );
+        await this.engine.commitDeliveredTurn(reply, {
+          assistantText: sentUnit ? sentUnit.text : null,
+          assistantUnitId: sentUnit?.unitId ?? null,
+          userTexts: [],
+          final: true,
+        });
+      }
+      await this.#mark(eventId, "handled");
+      return outcome;
+    } catch (error) {
+      this.logger?.warn?.(
+        "本机投递或历史提交失败",
+        String(error?.code ?? error?.message ?? error),
+      );
+      await this.#mark(eventId, "handled");
+      throw error;
+    }
   }
 
   async #mark(eventId, state) {

@@ -252,6 +252,21 @@ export class DeliveryRepository {
   }
 
   /**
+   * route 是否已经由 ledger 登记。控制面命令可能先于普通消息到达，
+   * 只有 route 已登记时才允许落持久 attempt；否则保持内存发送可用性。
+   *
+   * @param {string} routeId
+   * @returns {boolean}
+   */
+  hasRoute(routeId) {
+    if (!isNonEmptyString(routeId)) return false;
+    const row = this.#main()
+      .prepare("SELECT 1 AS ok FROM routes WHERE id = ?")
+      .get(routeId);
+    return Boolean(row);
+  }
+
+  /**
    * 创建送达计划与有序单元；重复 planId 只有在内容一致时返回同一 IDs。
    *
    * @param {{routeId: string, turnId?: string|null, sourceEventIds?: string[],

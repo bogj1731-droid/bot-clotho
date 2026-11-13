@@ -3,8 +3,9 @@ import { followUpDefaults } from "./config.js";
 import { conversationStateKey } from "./conversation-state.js";
 import { extractJson } from "./memory.js";
 import { STYLE_CONTRACT } from "./style.js";
-import { routeFromConversationKey } from "./core/conversation.js";
+import { conversationKeyFor, routeFromConversationKey } from "./core/conversation.js";
 import { routeKey } from "./core/keys.js";
+import { buildExpressionPlan } from "./gateway/expression-plan.js";
 
 const TICK_MS = 60_000;
 const QUIET_JITTER_MINUTES = 15;
@@ -1417,9 +1418,35 @@ export class FollowUpScheduler {
       timestamp: now.toISOString(),
       ...(route ? { fact: { route } } : {}),
     };
+    const origin = scope?.origin ?? null;
+    const planAccess = origin?.access ?? null;
+    // 主动回访也是一次真实的逐单元外发：正文、来源与 access 版本进入同一
+    // 可信计划；unknown 由 gateway 保持为未知事实，绝不补发。
+    const plan = buildExpressionPlan({
+      text,
+      conversationKey: conversationKeyFor(event),
+      route,
+      access: planAccess,
+      sourceSnapshot: origin?.sourceSnapshot ?? null,
+      sourceEventIds: sourceIds,
+      inputVersion: Number.isSafeInteger(origin?.inputVersion)
+        ? origin.inputVersion
+        : 1,
+      maxUnits: 1,
+    });
     let outcome;
     try {
-      outcome = await this.deliver(event, { text, faces: [], images: [] });
+      outcome = await this.deliver(
+        event,
+        { text, faces: [], images: [] },
+        {
+          plan,
+          access: planAccess,
+          sourceEventIds: sourceIds,
+          inputVersion: plan.source.inputVersion,
+          accessVersion: plan.versions?.access ?? 0,
+        },
+      );
     } catch (error) {
       if (scope && this._isStage3Error(error)) {
         return this._stage3Skip(entry.key, claimed.terminatedAt, error);
@@ -1443,10 +1470,20 @@ export class FollowUpScheduler {
       );
     }
 
-    if (typeof outcome.unitId === "string" && outcome.unitId) {
+    const sentUnit = Array.isArray(outcome.sentUnits)
+      ? outcome.sentUnits.find(
+          (unit) =>
+            unit?.kind === "text" &&
+            typeof unit.unitId === "string" &&
+            unit.unitId,
+        )
+      : null;
+    const assistantText = sentUnit?.text ?? text;
+    const assistantUnitId = sentUnit?.unitId ?? outcome.unitId;
+    if (typeof assistantUnitId === "string" && assistantUnitId) {
       try {
         await this.store.append(entry.conversationKey, [
-          { role: "assistant", content: text, unitId: outcome.unitId },
+          { role: "assistant", content: assistantText, unitId: assistantUnitId },
         ]);
       } catch (error) {
         this._warn("保存主动回访消息失败", error);

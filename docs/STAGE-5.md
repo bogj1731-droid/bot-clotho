@@ -4,11 +4,13 @@
 
 S5A 已完成 A1（有序表达单元与保护性本地格式化）及 A5 随批的“真实消费者消费 + 最小资源归一/拒绝”部分。真实 `Engine` 的主回复成功分支已经消费新模块：模型输出若是普通文本，就按单 text 计划本地格式化；若带可选 `[[alice-units]]` 信封，则按同一次生成给出的有序 text/face/image 单元生成可信计划。旧 `reply.text/faces/images` 保持兼容，`reply.expressionPlan` 是新接口。表情 claim 现在返回可信 `resource` 引用；裸 `send_image` URL 因没有既有可信解析边界而明确拒绝，不再进入旧发送器。
 
-S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯一 gateway 逐单元实际发送、逐单元核验、取消未开始单元，并按真实 sent/failed/unknown 结果写入既有 SQL 投递账本；Engine 原来的 assistant 投递提交实现已迁到唯一提交服务，`Engine.commitTurn/commitDeliveredTurn` 只做兼容转发。FollowUp、绑定控制与本机 HTTP 仍走本批兼容入口，完整消费者迁移留给 S5B-CONSUMERS；错字/撤回（S5C）与能力/轻互动（S5D）未开始。真实 QQ/NapCat、付费 AI、服务启动与部署仍未验证。
+S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯一 gateway 逐单元实际发送、逐单元核验、取消未开始单元，并按真实 sent/failed/unknown 结果写入既有 SQL 投递账本；Engine 原来的 assistant 投递提交实现已迁到唯一提交服务，`Engine.commitTurn/commitDeliveredTurn` 只做兼容转发。FollowUp、绑定控制与本机 HTTP 已在 S5B-CONSUMERS 中接入同一 gateway（见下节）；错字/撤回（S5C）与能力/轻互动（S5D）未开始。真实 QQ/NapCat、付费 AI、服务启动与部署仍未验证。
 
-本批真实执行的是定向小测试，不是阶段末全量：`npm test` / `npm run check` 未运行；这些数字不能替代 §7 的阶段末验收，也不能跨批相加。S5B最终受影响子集179/179通过（含6项新增，既有173项），8个改动源码语法检查通过；其他重跑数字与此重叠，不累加。
+本批真实执行的是定向小测试，不是阶段末全量：`npm test` / `npm run check` 未运行；这些数字不能替代 §7 的阶段末验收，也不能跨批相加。S5B 上游批次受影响子集 179/179 通过（含 6 项新增，既有 173 项）；S5B-CONSUMERS 另跑 7 个受影响文件 76/76（见下节），两者不累加。8 个改动源码语法检查通过。
 
-过程偏差：S5B代理两次用Python heredoc修改新增测试，违反已约定的read/edit编辑方式，已在自测记录及父状态保留并告知用户；未发生权限拒绝，也不声称全程编辑方式合规。未额外重写可用实现或重跑全量；后续实例禁止以shell/Python/inline JS写项目文件。
+过程偏差：S5B代理两次用Python heredoc修改新增测试，违反已约定的read/edit编辑方式，已在自测记录及父状态保留并告知用户；未发生权限拒绝，也不声称全程编辑方式合规。S5B-CONSUMERS另披露多次以只读sed查看片段，违反使用read工具的约定，未用于写项目。未额外重写可用实现或重跑全量；后续实例禁止以shell/Python/inline JS写项目文件。
+
+待处理的已知缺口：S5B-CONSUMERS首次绑定若route尚未登记，仍发送但不记持久attempt。实现者报告succeeded，父会话按原gateway事实要求登记为partial；76项通过不证明这一分支满足完整验收。该缺口保留到阶段末唯一新增边界核对与预留修复，不因维持控制面可用性就视为已完成。其他消费者已接线，不阻塞不依赖此分支的撤回/轻互动实现。
 
 ## S5B 完成范围（2026-11-13）
 
@@ -46,6 +48,35 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 - `node --test test/gateway-delivery.test.js`：6/6（三单元顺序与逐条账本、第二段 unknown、在途取消、第一段后权限失效、legacy 纯文本、ChatExit 表情）。
 - 受影响子集 13 个文件 179/179：`delivery`、`typing`、`reply-flow`、`persistent-delivery`、`chat-exit`、`core`、`stage3-boundary-fixes`、`stage3-conversation`、`stage4-context`、`stage4-persona-quality`、`integration-wiring`、`follow-up` 与本批新文件。
 - 8 个改动源码文件 `node --check` 均退出 0；`npm test`/`npm run check` 未运行（阶段末由父任务统一执行）。
+
+## S5B-CONSUMERS 完成范围（2026-11-13）
+
+本批把 FollowUp、绑定控制与本机 HTTP 接入 S5B 的唯一 gateway/队列/投递账本/提交服务，不新增第二发送器或第二套历史提交。
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/follow-up.js` | 用调度时保留的 route/access/source/inputVersion 构建单 text 计划，经 `deliverPreparedPlan` 发送；assistant 历史只引用实际 `sentUnits` 的 text 与 SQL `unitId`，unknown 不重发、不写历史 |
+| `src/hub/binding-commands.js` | 绑定响应改走 `ConversationDeliveryQueue` + `deliverExpressionPlan`；明文令牌只在内存 `send` 参数中交给适配器，持久 `delivery_units.payload_json` 只写 `{text:"[redacted]",redacted:true}`；控制文本用 `verbatimText` 保持可执行空格 |
+| `src/hub/local-chat.js` | `prepare` 只构建内存计划并返回 `{payload, deliver}`，不再提前 `recordSent`/写历史；`deliver(write)` 由 HTTP 写出回调驱动，finish 成功后 gateway `recordSent` 才 `commitDeliveredTurn` |
+| `src/server.js` | `/api/chat` 新增 `prepared.deliver` 分支：写出前断开标 `confirmedNotExecuted`，写出后 close/error 标 `dispatched`（unknown）；旧 `payload + finalize` 分支保留兼容 |
+| `src/index.js` | `createReplyFlow` 新增 `deliverPreparedPlan(adapter,event,reply,options)`，复用同一 `ConversationDeliveryQueue`、readGate 版本/来源复核与 `adapter.send`；生产接线把共享 `journal`/`delivery` 注入绑定与本机服务 |
+| `src/gateway/delivery.js` | `deliverExpressionPlan` 新增可选 `unitDescriptor`（持久 payload 与内存 payload 分离，默认行为不变）；计划创建失败附带稳定 `code` |
+| `src/gateway/expression-plan.js` | `buildExpressionPlan` 新增 `verbatimText`（默认 false）；仅可信控制命令跳过保护格式化 |
+| `src/storage/delivery.js` | 新增只读 `hasRoute(routeId)`，供绑定在 route 尚未登记时保持可发送且不落 attempt |
+| `test/consumer-gateway.test.js`（新） | 3 项真实 SQLite + 绑定 router + gateway 队列测试：令牌明文实际送达而持久/失败回显/日志脱敏；route 未登记时仍发送且不落计划 |
+| `test/integration-wiring.test.js` | 本机 `prepare` 不建计划、`deliver` 后 sent + 历史；写出前断开不落 sent/历史，写出后断开为 unknown 且不提交 |
+| `test/server.test.js` | `deliver` 分支在响应 finish 后只确认一次 |
+| `test/stage3-proactive.test.js` | 扩展 FollowUp 断言：交付收到显式单 text 计划，历史使用 `sentUnits` 的真实文本与 `unitId`，不是草稿 |
+
+行为边界：绑定失败时平台错误正文只在内存中可见，持久 attempts 只写稳定 `error_code`，日志只记错误码；绑定保持原有控制面权限（`canDeliver`/gate/paused），不套普通人格睡眠或亲近度门，也没有新增绕门。FollowUp 的 plan.source 仍以路由与调度来源为准，来源正文/权限由 gateway 的 `sourceEventIds` 与 `deliverPreparedPlan` 的 readGate 复核；HTTP 的一个响应只对应 gateway 的单 text 单元，不伪造多次请求/客户端 ACK/平台消息 ID。
+
+### 测试
+
+均在 `.harness/stage5-implementation/S5B-CONSUMERS` 下、`TMPDIR=<own tmp>` 执行：
+
+- 7 个受影响文件 76/76 通过：`gateway-delivery`、`follow-up`、`governance-runtime`、`integration-wiring`、`server`、`stage3-proactive` 与新 `consumer-gateway`。其中新增 6 项（consumer-gateway 3、本机未写出 1、本机写后 unknown 1、HTTP deliver 1），并扩展 stage3-proactive 的 FollowUp 断言。
+- 8 个改动源码（`gateway/delivery.js`、`gateway/expression-plan.js`、`storage/delivery.js`、`hub/binding-commands.js`、`hub/local-chat.js`、`server.js`、`follow-up.js`、`index.js`）`node --check` 均退出 0。
+- 未运行 `npm test`/`npm run check`/全量矩阵；这些数字不与其他批次相加。
 
 ## S5A 本批落点
 
@@ -109,7 +140,7 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 
 ## 未验证与已知边界
 
-1. 5B 已完成主回复/ChatExit 的逐单元 sent/failed/unknown、取消剩余单元、SQL 账本与 partial history 提交；但 FollowUp、绑定控制、本机 HTTP 的完整消费者迁移仍属 S5B-CONSUMERS，HTTP finish 两阶段与 SQLite 幂等恢复只做了未回归的兼容验证，真实平台未验证。
+1. 5B 已完成主回复/ChatExit 的逐单元 sent/failed/unknown、取消剩余单元、SQL 账本与 partial history 提交；S5B-CONSUMERS 已把 FollowUp、绑定控制与本机 HTTP 接入同一 gateway，但真实 QQ/NapCat、真实 HTTP 客户端阅读、崩溃恢复与全量验收仍未验证。
 2. `storage/delivery.js` 的 `createPlan` 已支持 text/face/image 三种 payload；旧文本类 kind 仍要求 `payload.text`，避免既有调用面断裂。真实 face/image 平台送达未验证。
 3. `review` 质量档若替换草稿，替换文本仍会作为该轮最终 `text` 进入计划；多单元信封在审校替换时可能丢失，仅在 cost/默认链验证。
 4. 信封前缀是保留哨兵；普通文本若恰好以 `[[alice-units]]` 开头会被当作信封解析，非法则明确抑制。

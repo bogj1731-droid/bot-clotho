@@ -375,8 +375,8 @@ function enforceMaxUnits(units, maxUnits, warnings) {
   }
 }
 
-function formatUnitText(unit) {
-  if (unit.kind !== "text") return unit;
+function formatUnitText(unit, { verbatim = false } = {}) {
+  if (unit.kind !== "text" || verbatim) return unit;
   return { ...unit, payload: { text: formatText(unit.payload.text).text } };
 }
 
@@ -412,6 +412,7 @@ export function buildExpressionPlan({
   now = Date.now(),
   ttlMs = DEFAULT_PLAN_TTL_MS,
   inputVersion = null,
+  verbatimText = false,
 } = {}) {
   if (typeof text !== "string") {
     throw new ExpressionPlanError("INVALID_TEXT", "表达计划需要字符串正文");
@@ -463,7 +464,7 @@ export function buildExpressionPlan({
   }
   units.push(...collectImages({ media, images }, access, warnings));
   enforceMaxUnits(units, maxUnits, warnings);
-  units = units.map(formatUnitText);
+  units = units.map((unit) => formatUnitText(unit, { verbatim: verbatimText }));
 
   const routeInfo = routeSnapshot(route) ?? routeSnapshot(access?.route) ?? null;
   const routeId = resolveRouteId(routeInfo, access);

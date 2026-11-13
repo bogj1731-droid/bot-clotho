@@ -456,6 +456,158 @@ export function createReplyFlow({
     return outcome;
   }
 
+  /**
+   * 发送由 trusted host 预先构建的表达式计划（FollowUp 等非主回复消费者）。
+   * 依赖来源/权限/接管门与主回复一致，但不重新生成正文、不伪造 user 轮次。
+   */
+  async function deliverPreparedPlan(adapter, event, reply, options = {}) {
+    const {
+      plan,
+      onStatus,
+      beforeSend,
+      signal = null,
+      access = null,
+      sourceEventIds: sourceIds = null,
+      inputVersion = 0,
+      accessVersion = 0,
+      delayMs: delayOverride,
+    } = options;
+    if (!plan || typeof plan !== "object") {
+      throw new TypeError("deliverPreparedPlan 需要可信表达式计划");
+    }
+    const notify = (status, extra = {}) => {
+      try {
+        onStatus?.(status, extra);
+      } catch {
+        // Status callbacks must not break sending.
+      }
+    };
+    const suppressed = (reason) => {
+      notify("suppressed", { reason });
+      return { status: "suppressed", sentSegments: [], sentUnits: [] };
+    };
+    const latest = getConfig();
+    if (
+      latest?.policy?.paused === true ||
+      !conversationAllowed(event, latest?.policy ?? {})
+    ) {
+      return suppressed("suppressed");
+    }
+    if (governance?.hub) {
+      let allowed = null;
+      try {
+        allowed = await governance.hub.canDeliver(event, {
+          config: latest,
+          gate: governance.gate ?? null,
+        });
+      } catch {
+        allowed = null;
+      }
+      if (!allowed?.allowed) {
+        return suppressed(allowed?.reason ?? "policy");
+      }
+    }
+    if (reply?.turn?.stale === true) {
+      return suppressed("stale_input");
+    }
+    const routeId = routeIdForEvent(event);
+    const resolvedSources = Array.isArray(sourceIds)
+      ? sourceIds
+      : eventSourceIds(event);
+    const capabilities = deliveryCapabilities(event.channel);
+    const checkAllowed = () => {
+      const config = getConfig();
+      if (config?.policy?.paused === true) return false;
+      if (!conversationAllowed(event, config?.policy ?? {})) return false;
+      if (routeId && governance?.hub?.isRouteBlocked?.(routeId) === true) {
+        return false;
+      }
+      return true;
+    };
+    const verifyAllowed = async (index, unit) => {
+      if (!checkAllowed()) return false;
+      if (unit && capabilities?.[unit.kind] === false) return false;
+      if (typeof isTakeover === "function") {
+        try {
+          if ((await isTakeover(event)) === true) return false;
+        } catch {
+          return false;
+        }
+      }
+      if (readGate) {
+        let current = null;
+        try {
+          current = await readGate.access({ event, purpose: "chat" });
+        } catch {
+          return false;
+        }
+        if (!current) return false;
+        if (access) {
+          if (
+            Number(current.identityVersion ?? 0) !==
+              Number(access.identityVersion ?? 0) ||
+            Number(current.permissionVersion ?? 0) !==
+              Number(access.permissionVersion ?? 0)
+          ) {
+            return false;
+          }
+        }
+        if (typeof readGate.isCurrentForEventIds === "function") {
+          try {
+            if (!(await readGate.isCurrentForEventIds(resolvedSources))) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    const delayForUnit = (unit) => {
+      if (unit?.kind !== "text") return 0;
+      return calculateReplyDelay(
+        { ...reply, text: String(unit.payload?.text ?? "") },
+        latest.replyDelay,
+        { random },
+      );
+    };
+    const delayMs =
+      Number.isFinite(delayOverride) && delayOverride >= 0
+        ? delayOverride
+        : delayForUnit(plan.units?.[0]);
+    notify("delayed", { delayMs });
+    return deliverExpressionPlan({
+      queue: delivery,
+      key: conversationDeliveryKey(event),
+      event,
+      reply: reply ?? {},
+      plan,
+      capabilities,
+      delayMs,
+      signal,
+      send: (target, unitReply) => adapter.send(target, unitReply),
+      isAllowed: checkAllowed,
+      verifyAllowed,
+      pauseBetween: async (index, unit) => {
+        const wait = delayForUnit(unit);
+        if (wait > 0) await sleep(wait, signal);
+      },
+      beforeFirstSend: async () => {
+        if (beforeSend) await beforeSend();
+        if (typeof engine.beforeDelivery === "function") {
+          await engine.beforeDelivery(reply);
+        }
+      },
+      onStatus: notify,
+      journal,
+      routeId,
+      sourceEventIds: resolvedSources,
+      inputVersion,
+      accessVersion,
+    });
+  }
+
   async function processEventInner(
     adapter,
     event,
@@ -664,7 +816,7 @@ export function createReplyFlow({
     }
   }
 
-  return { conversationAllowed, deliverReply, processEvent };
+  return { conversationAllowed, deliverReply, deliverPreparedPlan, processEvent };
 }
 
 // 部分消费者在 ActionService/OneBot 就绪前就要构造。给它们一个晚绑定的
@@ -1354,8 +1506,10 @@ async function main() {
     store,
     conversationState,
     stage3,
-    deliver: (event, reply) =>
-      replyFlow.deliverReply(onebot, event, reply, { segmentation: false }),
+    deliver: (event, reply, options) =>
+      options?.plan
+        ? replyFlow.deliverPreparedPlan(onebot, event, reply, options)
+        : replyFlow.deliverReply(onebot, event, reply, { segmentation: false }),
     isReady: () => onebot.status().ready === true,
     requireRoute: true,
     onTick: async () => {
@@ -1503,12 +1657,15 @@ async function main() {
     gate,
     canDeliver: (event, options) => hub.canDeliver(event, options),
     logger,
+    queue: delivery,
+    journal,
   });
   const chatService = new LocalChatService({
     engine: runtimeEngine,
     journal,
     ingress,
     ledger: store.ledger,
+    queue: delivery,
     getConfig,
     logger,
   });

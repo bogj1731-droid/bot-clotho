@@ -1,11 +1,20 @@
 /**
  * 私聊绑定命令的最小控制面。
  *
- * 识别发生在普通 ledger/history/engine 之前；命令正文（含一次性 token）不写入
- * ledger、历史、投递单元、模型上下文或错误日志。发送只调用适配器的直接发送，
- * 不经过 delivery plan。群聊不识别、不回复、不展示码。
+ * 识别发生在普通 ledger/history/engine 之前；命令正文（含一次性 token）只在
+ * 内存中构造发送计划并交给平台，不写入 ledger、历史、持久投递 payload、模型
+ * 上下文或错误日志。持久 attempt 只保存脱敏占位；route 尚未由 ledger 登记时
+ * 跳过 attempt，保留控制面可用性。群聊不识别、不回复、不展示码。
  */
 import { routeKey } from "../core/keys.js";
+import { conversationKeyFor } from "../core/conversation.js";
+import {
+  ConversationDeliveryQueue,
+  conversationDeliveryKey,
+  deliverExpressionPlan,
+  deliveryCapabilities,
+} from "../gateway/delivery.js";
+import { buildExpressionPlan } from "../gateway/expression-plan.js";
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -46,8 +55,19 @@ export class BindingCommandRouter {
    * @param {Function} options.canDeliver Hub.canDeliver
    * @param {object} [options.logger]
    * @param {Function} [options.now]
+   * @param {object} [options.queue] 共享 ConversationDeliveryQueue
+   * @param {object|null} [options.journal] DeliveryRepository
    */
-  constructor({ binding, getConfig, gate, canDeliver, logger = console, now = Date.now } = {}) {
+  constructor({
+    binding,
+    getConfig,
+    gate,
+    canDeliver,
+    logger = console,
+    now = Date.now,
+    queue = new ConversationDeliveryQueue(),
+    journal = null,
+  } = {}) {
     if (!binding || typeof binding.start !== "function") {
       throw new TypeError("BindingCommandRouter 需要 BindingService");
     }
@@ -57,12 +77,17 @@ export class BindingCommandRouter {
     }
     if (typeof canDeliver !== "function") throw new TypeError("canDeliver 必须是函数");
     if (typeof now !== "function") throw new TypeError("now 必须是函数");
+    if (!queue || typeof queue.enqueue !== "function") {
+      throw new TypeError("BindingCommandRouter 需要送达队列");
+    }
     this.binding = binding;
     this.getConfig = getConfig;
     this.gate = gate;
     this.canDeliver = canDeliver;
     this.logger = logger;
     this.now = now;
+    this.queue = queue;
+    this.journal = journal;
   }
 
   /** 只匹配私聊 /绑定 命令；群聊永远返回 null。 */
@@ -204,8 +229,62 @@ export class BindingCommandRouter {
 
   async #send(adapter, event, text) {
     try {
-      await adapter.send(event, { text });
-      return { handled: true, status: "sent" };
+      const route = event.fact.route;
+      const routeId = routeKey(route);
+      const plan = buildExpressionPlan({
+        text,
+        conversationKey: conversationKeyFor(event),
+        route,
+        access: { purpose: "control", routeId, route },
+        maxUnits: 1,
+        now: this.now(),
+        // 控制命令是可执行协议文本，必须逐字保留空格与口令，不能被
+        // 普通正文的保护格式化改写。
+        verbatimText: true,
+      });
+      // 控制面早于 ingress 时 route 可能尚未登记；此时不落 attempt，
+      // 仍复用同一队列/真实回执，绝不把命令正文写进持久 payload。
+      const useJournal =
+        Boolean(this.journal) &&
+        (typeof this.journal.hasRoute !== "function" ||
+          this.journal.hasRoute(routeId) === true);
+      const outcome = await deliverExpressionPlan({
+        queue: this.queue,
+        key: conversationDeliveryKey(event),
+        event,
+        reply: { text, faces: [], images: [] },
+        plan,
+        capabilities: deliveryCapabilities(event.channel),
+        delayMs: 0,
+        now: this.now,
+        send: (target, unitReply) => adapter.send(target, unitReply),
+        isAllowed: () => {
+          const config = this.getConfig();
+          return !(
+            config?.policy?.paused === true ||
+            !this.gate.isOutboundEnabled(config) ||
+            !this.gate.isBusinessReadEnabled()
+          );
+        },
+        verifyAllowed: async () => {
+          const config = this.getConfig();
+          const allowed = await this.canDeliver(event, {
+            config,
+            gate: this.gate,
+          });
+          return allowed?.allowed === true;
+        },
+        journal: useJournal ? this.journal : null,
+        routeId,
+        sourceEventIds: [],
+        inputVersion: 0,
+        accessVersion: 0,
+        unitDescriptor: (unit) => ({
+          kind: unit.kind,
+          payload: { text: "[redacted]", redacted: true },
+        }),
+      });
+      return this.#outcome(outcome);
     } catch (error) {
       // 只记录错误码，绝不记录命令正文或 token。
       try {
@@ -215,5 +294,30 @@ export class BindingCommandRouter {
       }
       return { handled: true, status: "failed", errorCode: error?.code ?? "SEND_FAILED" };
     }
+  }
+
+  #outcome(outcome) {
+    if (outcome?.status === "sent") {
+      return { handled: true, status: "sent" };
+    }
+    if (outcome?.status === "suppressed") {
+      return {
+        handled: true,
+        status: "suppressed",
+        reason: outcome.reason ?? "suppressed",
+      };
+    }
+    if (outcome?.status === "unknown") {
+      return {
+        handled: true,
+        status: "unknown",
+        errorCode: outcome.error?.code ?? "SEND_UNKNOWN",
+      };
+    }
+    return {
+      handled: true,
+      status: "failed",
+      errorCode: outcome?.error?.code ?? "SEND_FAILED",
+    };
   }
 }

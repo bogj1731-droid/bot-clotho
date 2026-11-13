@@ -426,6 +426,37 @@ test("local chat finalizes delivery only after the response is written", async (
   assert.deepEqual(finalizeCalls, ["你好"]);
 });
 
+test("local chat deliver branch writes once and confirms after finish", async (t) => {
+  const writes = [];
+  let delivered = 0;
+  const chatService = {
+    async prepare({ text }) {
+      return {
+        payload: { text: `收到：${text}` },
+        async deliver(write) {
+          const receipt = await write({ text: `收到：${text}` });
+          writes.push(receipt);
+          delivered += 1;
+          return { status: "sent" };
+        },
+      };
+    },
+  };
+  const app = await fixture(t, { chatService });
+  const response = await fetch(`${app.base}/api/chat`, {
+    method: "POST",
+    headers: {
+      ...auth(app.token),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ text: "你好" }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { text: "收到：你好" });
+  await waitFor(() => delivered === 1);
+  assert.deepEqual(writes, [{ message_id: null }]);
+});
+
 test("an aborted local chat request is not recorded as sent", async (t) => {
   let releasePrepare;
   let prepareEntered;
