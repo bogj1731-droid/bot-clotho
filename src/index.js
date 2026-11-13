@@ -53,6 +53,8 @@ import { createQzoneEdge } from "./edges/qzone.js";
 import { createWebServer, listenLocal } from "./server.js";
 import { loadPersonaSnapshot } from "./persona/loader.js";
 import { StickerLibrary } from "./stickers.js";
+import { ResourceRepository } from "./resources/repository.js";
+import { createResourceAuthority } from "./resources/authority.js";
 import { Store } from "./store.js";
 import {
   eventSourceIds,
@@ -194,6 +196,7 @@ export function createReplyFlow({
   runPassive = null,
   isTakeover = null,
   verifyResource = null,
+  hydrateResource = null,
 }) {
   if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
   if (!engine || typeof engine.handle !== "function") {
@@ -209,6 +212,9 @@ export function createReplyFlow({
   if (typeof random !== "function") throw new TypeError("random 必须是函数");
   if (verifyResource !== null && typeof verifyResource !== "function") {
     throw new TypeError("verifyResource 必须是函数或 null");
+  }
+  if (hydrateResource !== null && typeof hydrateResource !== "function") {
+    throw new TypeError("hydrateResource 必须是函数或 null");
   }
 
   function conversationAllowed(event, policy) {
@@ -478,6 +484,9 @@ export function createReplyFlow({
         verifyResource: verifyResource
           ? (unit) => verifyResource(unit, planAccess)
           : null,
+        hydrateResource: hydrateResource
+          ? (unit) => hydrateResource(unit, planAccess)
+          : null,
       });
     }
     if ((outcome?.sentSegments?.length ?? 0) > 0) {
@@ -643,6 +652,9 @@ export function createReplyFlow({
       onStatus: notify,
       verifyResource: verifyResource
         ? (unit) => verifyResource(unit, access ?? null)
+        : null,
+      hydrateResource: hydrateResource
+        ? (unit) => hydrateResource(unit, access ?? null)
         : null,
       journal,
       routeId,
@@ -1013,6 +1025,27 @@ async function main() {
   if (!sourcesInit.ok) {
     throw new Error(`治理日志不可用：${sourcesInit.message ?? sourcesInit.code}`);
   }
+  // 资源唯一权威：SQLite 元数据 + 受控文件；来源复核复用 SourceService
+  // 的真实当前版本，不另建第二套 access/source 事实。
+  const resources = new ResourceRepository({
+    storage,
+    root: stateRoot,
+    sourceRecords: (keys) => sources.sourceRecords(keys),
+    logger,
+  });
+  await resources.init();
+  try {
+    const cleaned = await resources.cleanup();
+    if (cleaned?.temporary?.removed || cleaned?.expired?.cleaned) {
+      safeLog(
+        logger,
+        "info",
+        `资源清理：临时 ${cleaned.temporary.removed}，过期 ${cleaned.expired.cleaned}`,
+      );
+    }
+  } catch (error) {
+    safeLog(logger, "warn", `资源启动清理失败：${error?.message ?? error}`);
+  }
   const lists = new ListService(storage);
   const hub = new GovernanceHub({
     storage,
@@ -1115,6 +1148,9 @@ async function main() {
           const deleteKeys = (Array.isArray(affectedSourceKeys) ? affectedSourceKeys : [])
             .map((key) => String(key ?? "").trim())
             .filter(Boolean);
+          // 两个对象域各清各的：新资源库只删自己受控目录里的媒体，
+          // 旧 StickerLibrary 仍按原 index.json/旧文件路径清理表情原文件。
+          await resources.deleteBySourceKeys(deleteKeys);
           if (stickerLibrary) {
             await stickerLibrary.removeBySourceKeys(deleteKeys);
           } else {
@@ -1781,6 +1817,11 @@ async function main() {
     return !state?.ok || state.value?.mode === "takeover";
   }
 
+  // 发送前按计划里固化的可信 resource.kind 选择既有权威：旧表情查
+  // StickerLibrary，新资源查 ResourceRepository；两者都只读复核当前
+  // access/source，hydrate 结果只交给本次 adapter，不回写账本。
+  const resourceAuthority = createResourceAuthority({ stickers, resources });
+
   replyFlow = createReplyFlow({
     getConfig,
     engine: runtimeEngine,
@@ -1792,21 +1833,8 @@ async function main() {
     readGate,
     logger,
     isTakeover: routeInTakeover,
-    verifyResource: async (unit, access) => {
-      if (unit?.kind !== "image") return true;
-      const resourceId =
-        typeof unit.resource?.id === "string" ? unit.resource.id.trim() : "";
-      if (!resourceId) return false;
-      try {
-        const verified = await stickers.verifyResource({
-          id: resourceId,
-          access: access ?? null,
-        });
-        return verified?.ok === true;
-      } catch {
-        return false;
-      }
-    },
+    verifyResource: resourceAuthority.verifyResource,
+    hydrateResource: resourceAuthority.hydrateResource,
     runPassive: (event, work) =>
       // 本机网页聊天不经过平台被动入口，Engine 自身也跳过 stage3；不要为
       // 它虚构 passive 候选或占用真实 route 槽。
@@ -2597,6 +2625,10 @@ async function main() {
       userUnderstanding.flush(),
     ]);
     await store.close();
+    await Promise.allSettled([
+      stickers?.stop?.(),
+      resources.cleanupTemporaryFiles(),
+    ]);
     await storage.close();
   }
 

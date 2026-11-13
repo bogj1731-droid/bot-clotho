@@ -540,7 +540,10 @@ export class StickerLibrary {
 
   async listPublic() {
     await this.init();
-    return this.index.items
+    const items = this.index.items;
+    // 兼容旧接口：listPublic 是管理/展示用全量列表，历史实现包含 route/unknown；
+    // 模型可见性与真正发送仍由 claim/verifyResource 的 access 过滤决定。
+    return items
       .map((item) => ({
         id: item.id,
         summary: item.summary,
@@ -571,13 +574,14 @@ export class StickerLibrary {
     );
     if (!attachment) return null;
     const sourceKey = sourceKeyFor(attachment);
-    const known = sourceKey
-      ? this.index.items.find((item) => item.sourceKey === sourceKey)
-      : null;
+    let known = null;
+    if (sourceKey) {
+      known = this.index.items.find((item) => item.sourceKey === sourceKey);
+    }
     let visible = Boolean(known);
     if (known && access) {
       const usable = await this.#visibleItems(access);
-      visible = usable.includes(known);
+      visible = usable.some((item) => item.id === known.id);
     }
     const summary =
       (visible && known ? known.summary : String(attachment.summary ?? "").trim()) || "";
@@ -630,6 +634,31 @@ export class StickerLibrary {
         visibility: item.visibility === "public" ? "public" : "route",
         routeId: item.visibility === "route" ? item.routeId ?? null : null,
       },
+    };
+  }
+
+  /**
+   * 只读桥接：为即将发送的旧表情提供“当前可见”的短时字节。
+   * 先按 verifyResource 重查 access/source，再读原文件；不写索引、
+   * 不更新使用次数，dataUrl 只交给本次 adapter，不回写计划或账本。
+   */
+  async hydrateResource({ id, access = null } = {}) {
+    const verified = await this.verifyResource({ id, access });
+    if (!verified?.ok) return verified;
+    const resolved = await this.fileFor(verified.item.id);
+    if (!resolved) return { ok: false, reason: "missing_file" };
+    let bytes;
+    try {
+      bytes = await readFile(resolved.filePath);
+    } catch {
+      return { ok: false, reason: "missing_file" };
+    }
+    const mime = resolved.contentType ?? mimeForFile(resolved.entry.file);
+    return {
+      ok: true,
+      dataUrl: `data:${mime};base64,${bytes.toString("base64")}`,
+      mime,
+      size: bytes.length,
     };
   }
 
@@ -842,13 +871,15 @@ export class StickerLibrary {
   }
 
   async #observeNow(event, attachment, config, settings, provenance = {}, scope = null) {
-    if (this.index.items.length >= settings.maxItems) {
+    const libraryCount = this.index.items.length;
+    if (libraryCount >= settings.maxItems) {
       return { saved: false, reason: "library_full" };
     }
 
     const sourceKey = sourceKeyFor(attachment);
-    if (sourceKey && this.#isKnown(sourceKey, null)) {
-      return { saved: false, reason: "duplicate" };
+    if (sourceKey) {
+      const known = this.#isKnown(sourceKey, null);
+      if (known) return { saved: false, reason: "duplicate" };
     }
     const url = String(attachment?.url ?? "");
     if (!url) return { saved: false, reason: "missing_url" };
@@ -870,7 +901,8 @@ export class StickerLibrary {
     if (!image) return { saved: false, reason: "unsupported_type" };
 
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    if (this.#isKnown(sourceKey, sha256)) {
+    const knownBySha = this.#isKnown(sourceKey, sha256);
+    if (knownBySha) {
       return { saved: false, reason: "duplicate" };
     }
 
@@ -1110,16 +1142,18 @@ export class StickerLibrary {
       });
     }
 
+    let bytes;
+    let mime;
     const fullPath = path.resolve(this.filesDir, entry.file);
     if (!fullPath.startsWith(`${this.filesDir}${path.sep}`)) {
       return this.#deny("invalid_file", "表情文件路径无效");
     }
-    let bytes;
     try {
       bytes = await readFile(fullPath);
     } catch {
       return this.#deny("missing_file", "表情文件不存在");
     }
+    mime = mimeForFile(entry.file);
 
     entry.useCount = Number(entry.useCount ?? 0) + 1;
     entry.lastUsedAt = this.#nowIso();
@@ -1145,7 +1179,7 @@ export class StickerLibrary {
         routeId: visibility === "route" ? entry.routeId ?? null : null,
         sourceKeys: Array.isArray(entry.sourceKeys) ? [...entry.sourceKeys] : [],
       },
-      dataUrl: `data:${mimeForFile(entry.file)};base64,${bytes.toString("base64")}`,
+      dataUrl: `data:${mime};base64,${bytes.toString("base64")}`,
     };
   }
 

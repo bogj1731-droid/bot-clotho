@@ -54,6 +54,10 @@ import {
   mainSql as qzoneScenarioMainSql,
   yearSql as qzoneScenarioYearSql,
 } from "./migrations/013-qzone-scenario.js";
+import {
+  mainSql as resourcesMainSql,
+  yearSql as resourcesYearSql,
+} from "./migrations/014-resources.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -120,6 +124,11 @@ const MIGRATIONS = Object.freeze([
     version: 13,
     mainSql: qzoneScenarioMainSql,
     yearSql: qzoneScenarioYearSql,
+  }),
+  Object.freeze({
+    version: 14,
+    mainSql: resourcesMainSql,
+    yearSql: resourcesYearSql,
   }),
 ]);
 

@@ -242,9 +242,18 @@ function sourceSnapshot(snapshot, inputVersion) {
   };
 }
 
-function normalizeStickerResource(resource, access) {
+const TRUSTED_MEDIA_KINDS = new Set(["sticker", "image"]);
+
+function normalizeMediaResource(resource, access) {
   const id = typeof resource.id === "string" ? resource.id.trim() : "";
-  if (!id) throw new ExpressionPlanError("UNTRUSTED_MEDIA", "表情资源缺少可信 ID");
+  if (!id) throw new ExpressionPlanError("UNTRUSTED_MEDIA", "媒体资源缺少可信 ID");
+  // 对象域由可信 resource.kind 决定：旧表情走 StickerLibrary，新生成/下载
+  // 媒体走 ResourceRepository；其余/缺失类型一律拒绝，避免模型自选字段提权。
+  if (!TRUSTED_MEDIA_KINDS.has(resource.kind)) {
+    throw new ExpressionPlanError("UNTRUSTED_MEDIA", "媒体资源类型不受信", {
+      resourceId: id,
+    });
+  }
   const visibility =
     resource.visibility === "public"
       ? "public"
@@ -254,19 +263,33 @@ function normalizeStickerResource(resource, access) {
   const routeId = typeof resource.routeId === "string" ? resource.routeId : null;
   const sourceKeys = stringArray(resource.sourceKeys);
   if (visibility === "public") {
-    return { kind: "sticker", id, visibility, routeId: null, sourceKeys, verified: true };
+    return {
+      kind: resource.kind,
+      id,
+      visibility,
+      routeId: null,
+      sourceKeys,
+      verified: true,
+    };
   }
   if (visibility === "route") {
     if (!access?.routeId || routeId !== access.routeId) {
       throw new ExpressionPlanError(
         "UNTRUSTED_MEDIA",
-        "表情资源的来源会话与当前 access 不一致",
+        "媒体资源的来源会话与当前 access 不一致",
         { resourceId: id },
       );
     }
-    return { kind: "sticker", id, visibility, routeId, sourceKeys, verified: true };
+    return {
+      kind: resource.kind,
+      id,
+      visibility,
+      routeId,
+      sourceKeys,
+      verified: true,
+    };
   }
-  throw new ExpressionPlanError("UNTRUSTED_MEDIA", "表情资源缺少可见性", {
+  throw new ExpressionPlanError("UNTRUSTED_MEDIA", "媒体资源缺少可见性", {
     resourceId: id,
   });
 }
@@ -279,7 +302,7 @@ function normalizeMediaUnit({ dataUrl, resource }, access, warnings) {
     return {
       kind: "image",
       payload: { dataUrl },
-      resource: normalizeStickerResource(resource, access),
+      resource: normalizeMediaResource(resource, access),
       provenance: "tool",
     };
   }

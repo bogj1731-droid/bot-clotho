@@ -153,13 +153,16 @@ function normalizeCreatePlanInput(input) {
         );
       }
     } else if (unit.kind === "image") {
-      if (
-        typeof unit.payload.dataUrl !== "string" ||
-        !unit.payload.dataUrl.startsWith("data:image/")
-      ) {
+      const hasInline =
+        typeof unit.payload.dataUrl === "string" &&
+        unit.payload.dataUrl.startsWith("data:image/");
+      const hasResourceRef =
+        isNonEmptyString(unit.payload.resourceId) &&
+        /^[A-Za-z0-9_-]{1,80}$/u.test(unit.payload.resourceId);
+      if (!hasInline && !hasResourceRef) {
         return fail(
           "INVALID_UNIT_PAYLOAD",
-          `units[${ordinal}].payload.dataUrl 必须是 data:image/ 数据地址`,
+          `units[${ordinal}].payload 需要 data:image/ 或可信 resourceId`,
         );
       }
     } else if (unit.kind === "poke") {

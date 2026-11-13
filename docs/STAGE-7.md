@@ -1,6 +1,6 @@
-# 阶段 7：QQ 空间统一 Edge 与场景生产（S7A-EDGE / S7A-SCENARIO）
+# 阶段 7：QQ 空间统一 Edge 与场景生产（S7A-EDGE / S7A-SCENARIO / S7B-RESOURCES）
 
-本文件记录阶段 7 两批（S7A-EDGE 锚点 A1/A5，S7A-SCENARIO 锚点 A2/A5）的实现边界。A1已交付；A2的协调器/SQL轮询交接已接线，但显式@仍写旧JSON去重，旧状态单权威验收尚未完整达成，暂保留partial并传给后续/阶段末定向收敛，不把105/105当全阶段通过。资源、输入、生成仍未实现。
+本文件记录阶段 7 三批（S7A-EDGE 锚点 A1/A5，S7A-SCENARIO 锚点 A2/A5，S7B-RESOURCES-RESTORE 锚点 A3/A5）的实现边界。A1已交付；A2的协调器/SQL轮询交接已接线，但显式@仍写旧JSON去重，旧状态单权威验收尚未完整达成，暂保留partial并传给后续/阶段末定向收敛，不把105/105当全阶段通过。S7B 原实现按父任务要求把旧表情一次性迁入新资源库并改为新库唯一新写，与 PRD A3“保留旧 StickerLibrary 独立权威、只读桥接、不批量迁移”冲突；用户已选择恢复原 PRD，本批（RESTORE）已回退该迁移并接线只读桥。新资源库仅治理新媒体的 SQLite 元数据/受控文件/逐单元复核与短时 hydrate；输入媒体（A3）/生成（A4）仍未实现。本次RESTORE只运行恢复后的资源4、旧表情23、表达11合计38项相关样本及7文件语法检查，未重跑原资源48项或阶段末全量，不把两次重叠结果相加。过程偏差有一次只打印固定字符串的node-e、一次tail读取自有语法日志和ls/wc元数据盘点；无命令源码写入、访问拒绝或真实数据操作，不作为后续例外。
 
 A2相关子集105/105（17新增+88既有），8源文件语法通过；无阶段末全量/真实账号或provider调用。过程偏差为只读shell tail/grep与一次node-e方法名诊断，违反工具读取约束但无项目命令写入、权限拒绝或绕权；不把它作为后续例外。状态分三层：
 
@@ -84,9 +84,24 @@ createQzoneEdge({ onebot, fetchImpl, logger, timeoutMs, now, webClient })
 - 直接受影响子集 105/105：qzone-scenario 17、autonomy 8、stage3-proactive 13、qzone-comments 29、stage3-runtime-migrations 2、sqlite-storage 8、integration-wiring 9、server 19；全部 exit 0、0 fail、0 skip。`node --check` 8 个改动源码文件 exit 0。
 - 本批未跑阶段末全量 `npm test` / `npm run check`，未连真实 QQ、NapCat、空间或 provider；真实窗口、Cookie、安装版回执、受众可见性仍未验证。命令、cwd、tmp、日志、失败修正见同批 `self-test.md`；接口、表、旧 owner、行号见 `handoff.md`。
 
+## S7B-RESOURCES-RESTORE：新资源独立治理 + 旧表情库只读桥接（A3/A5）
+
+- **权威恢复（用户决定）**：本批不是新功能批，而是纠正父任务定义偏差。PRD A3 第 55 行要求“保留旧StickerLibrary独立权威，通过统一只读验证桥接，不把全部旧表情批量迁移”。父上批 Task 误把交付定义为“旧库一次性迁入新库 + 迁移后新库唯一新写”，其未提交代码因此与已确认 PRD 冲突；用户选择“恢复原 PRD（推荐）”。本任务只改代码与文档，不改 PRD 字句、不追责子代理、不推翻新资源库中足够的能力。
+- **旧库仍是原 owner**：`src/stickers.js` 恢复旧 `index.json`/旧文件写路径与 claim/list/verify/admin API；构造不再接收 `resources`，`init()` 不再 `importLegacySticker`，不再有 `resourceMode`/`#saveIndex` 提前返回；新增只读 `hydrateResource({id,access})`（先 verifyResource，再 fileFor+readFile，返回短期 dataUrl，不写 index/usage）。旧文件 `data/stickers/files` 不复制、不删除、不由新库清理。
+- **新库只治理新媒体**：`src/storage/migrations/014-resources.js`（`src/storage/sqlite.js`:60/:129 注册 version 14）只保留 `resources` 新表（`id/kind/owner/visibility/route_id/mime/size/sha256/file_rel/status/created_at/expires_at/updated_at/metadata_json`）与 `resource_sources`；已移除 `file_authority/legacy` 列与 `importLegacySticker`/旧目录引用。`ResourceRepository`（`src/resources/repository.js`）的 register/registerDownload/verifyResource/readBytes/hydrate/getMetadata/listInternal/findBy*/deleteBySourceKeys/cleanup* 保持 source+精确 version+route/TTL/撤源门；正文只在 `data/resources/files`（0600、临时名 rename、拒绝 symlink），`cleanupTemporaryFiles` 只扫本目录。
+- **统一只读桥**：新增 `src/resources/authority.js` 的 `createResourceAuthority({stickers,resources})`，按单元 `resource.kind` 的受信枚举（sticker|image）分派：sticker 走 `StickerLibrary.verifyResource/hydrateResource`，image 走 `ResourceRepository.verifyResource/hydrate`；未知 kind、缺 id 或 hydrate 结果非 `data:image` 一律拒绝。`src/gateway/expression-plan.js` 的 `normalizeMediaResource` 保留 host kind 并只接受该白名单；模型不能自选类型升级。
+- **Gateway 只存引用**：`deliverExpressionPlan` 在注入 hydrateResource 时把 image 单元描述符收窄为 `{kind:"image",payload:{resourceId}}`；`deliverUnitPlan` 每单元先 verifyResource、再对 image hydrate，失败即 `untrusted_media` 并取消剩余单元；`replyForUnit` 只用本次 hydrated，永不写回计划/账本/历史。旧 inline `data:image` 与旧合法 public/route 表情仍可走兼容路径；无 id 的 `inline_compat` 仍拒绝。
+- **真实接线**：`src/index.js` 构造 `ResourceRepository` 后单独构造 `StickerLibrary`（不再注入 resources）；在 `createReplyFlow` 前构造 `resourceAuthority` 并注入 verifyResource/hydrateResource；删除投影两类对象各自清理（`resources.deleteBySourceKeys` 与 `stickerLibrary.removeBySourceKeys`），新库清理只扫 `data/resources/files`。
+- **兼容/限制**：旧管理/展示列表 `listPublic()` 仍含 route/unknown，这只是管理视图，不是发送授权；发送仍由 claim/verifyResource 的当前 access 与来源决定。未实现 ASR/OCR/视觉纠正/图像/TTS provider/生成任务，未接真实 QQ/NapCat/空间/网络；`data/resources` 只是运行期状态根，本批未触碰真实 `data`。A4 仍未实现。
+
+### 测试与证据
+
+- `test/resources.test.js`（4 个样本，已按恢复后边界改写）：① 旧 StickerLibrary 独立：不注入新库、初始化不建 `data/resources`、不改旧 `index.json`/旧文件，重复 init 不迁移不双写，public/route 由 verifyResource/claim 的 access 隔离，addUploaded 仍写旧 JSON；② 新库撤源/TTL 清理/下载后版本提交不复活；③ 真实 buildExpressionPlan→DeliveryRepository→deliverExpressionPlan：旧 route 表情经桥接 claim/verify/hydrate，发送文本后撤源使图片单元 `untrusted_media`（partial，账本仍只存 resourceId，无 base64）；合法新 public image 经 bridge 发送且 adapter 收到短时 `data:image`；④ fake fetch 拒绝 http/file/localhost/私网 DNS/超大/非图片，导出元数据无路径/正文。
+- 本次实际运行（cwd 为任务目录，TMPDIR/TMP/TEMP 为任务 tmp，日志为绝对路径）：`node --test test/resources.test.js` 4/4 通过；`node --test test/stickers.test.js` exit 0；`node --test test/stage5-expression.test.js` exit 0；`node --check` 7 个改动 JS exit 0。未重跑 gateway-delivery/stage5-final 全套，未跑阶段末全量 `npm test`/`npm run check`，未连真实 QQ/NapCat/空间/provider 或真实 `data`；测试均为本批 tmp 与合成样本。真实安装版回执、真实旧库规模、真实网络下载与平台可见性未验证。命令、失败修正与过程偏差见同批 `self-test.md`；签名、字段、目录、版本、旧 owner 与 INPUT/GENERATION 接线见 `handoff.md`。
+
 ## 交接与剩余未做
 
 - Publisher 的 outbox 仍是正文/发布状态的唯一权威；SQL intent 只保存 locator 与 attempt 元数据。协调器通过同一个 `qzone.publish` 写入，不复制第二套正文或发布状态。
 - Comments 的显式 @ 路径仍使用旧 JSON 去重，未迁入 SQL；自帖轮询已停用旧 timer。旧 `qzone-comments.json` 仍可能由 @ 路径与 activity 更新，但不再作为自帖评论的生产去重来源。
-- 未实现：真实安装版 NapCat/QQ 空间验证、native feed/帖子 like/空间视频、A3/A4 资源/ASR/媒体、`qzone.scenario` 的 Web 表单（与 `qzoneComments` 一样直接改配置后重启）。
+- 未实现：真实安装版 NapCat/QQ 空间验证、native feed/帖子 like/空间视频、A4 输入/生成（ASR/OCR/视觉纠正/图像/TTS provider）与 `qzone.scenario` 的 Web 表单（与 `qzoneComments` 一样直接改配置后重启）。A3 的“旧表情独立权威 + 只读桥”、新资源库与发送前 hydrate 已在本批代码就绪，但真实媒体链路仍未验证。
 - 本批未联网核实新协议，也未修改 PRD、根地图、state 或测试脚本。

@@ -437,8 +437,12 @@ export function validateExpressionPlan(plan, { event = null, capabilities = null
     }
     if (
       unit.kind === "image" &&
-      (typeof unit.payload?.dataUrl !== "string" ||
-        !unit.payload.dataUrl.startsWith("data:image/"))
+      !(
+        (typeof unit.payload?.dataUrl === "string" &&
+          unit.payload.dataUrl.startsWith("data:image/")) ||
+        (typeof unit.payload?.resourceId === "string" &&
+          unit.payload.resourceId.trim() !== "")
+      )
     ) {
       return { ok: false, reason: "invalid_image_unit" };
     }
@@ -455,7 +459,7 @@ export function validateExpressionPlan(plan, { event = null, capabilities = null
 }
 
 /** 把计划单元渲染成真正交给 adapter.send 的回复；绝不夹带其他单元的媒体。 */
-export function replyForUnit(reply, unit) {
+export function replyForUnit(reply, unit, hydrated = null) {
   const base = {
     ...(reply ?? {}),
     faces: [],
@@ -475,7 +479,13 @@ export function replyForUnit(reply, unit) {
   if (unit.kind === "face") {
     return { ...base, text: "", faces: [unit.payload.faceId] };
   }
-  return { ...base, text: "", images: [unit.payload.dataUrl], stickerOnly: true };
+  // 资源单元只持久化 resourceId；这次发送的短期 hydrate 结果来自发送前
+  // 宿主复核，绝不回写计划/账本。旧内联单元仍只在本次调用内使用 dataUrl。
+  const dataUrl =
+    typeof hydrated?.dataUrl === "string" && hydrated.dataUrl.startsWith("data:image/")
+      ? hydrated.dataUrl
+      : unit.payload.dataUrl;
+  return { ...base, text: "", images: [dataUrl], stickerOnly: true };
 }
 
 function normalizeSegmentUnits(segments) {
@@ -534,6 +544,7 @@ async function deliverUnitPlan({
   unitDescriptor = DEFAULT_UNIT_DESCRIPTOR,
   preflight = null,
   verifyResource = null,
+  hydrateResource = null,
   extraResult = () => ({}),
 }) {
   if (!queue || typeof queue.enqueue !== "function") {
@@ -690,6 +701,36 @@ async function deliverUnitPlan({
               return partialOutcome("stale_access", index);
             }
           }
+          let hydrated = null;
+          if (unit.kind === "image" && hydrateResource) {
+            try {
+              hydrated = await hydrateResource(unit, index);
+            } catch {
+              hydrated = null;
+            }
+            if (
+              !hydrated ||
+              typeof hydrated.dataUrl !== "string" ||
+              !hydrated.dataUrl.startsWith("data:image/")
+            ) {
+              notify("failed", {
+                failedAtSegment: index,
+                sentSegments,
+                reason: "untrusted_media",
+              });
+              await cancelPendingUnits();
+              return {
+                status: sentSegments.length ? "partial" : "failed",
+                failedAtSegment: index,
+                sentSegments,
+                sentUnits,
+                reason: "untrusted_media",
+                failureKind: "failed",
+                ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
+                ...extraResult(),
+              };
+            }
+          }
           if (!firstSendStarted) {
             await beforeFirstSend?.();
             firstSendStarted = true;
@@ -721,7 +762,8 @@ async function deliverUnitPlan({
           let receipt = null;
           try {
             // 这里必须 await 平台真实 settle；期间 abort 不改变在途事实。
-            receipt = await sendUnit(unit, index);
+            // hydrated 只借用本次 adapter 调用，不进入 journal/plan。
+            receipt = await sendUnit(unit, index, { hydrated });
           } catch (error) {
             const confirmedNotExecuted = classifySendFailure(error);
             if (journal && unitId) {
@@ -930,6 +972,7 @@ export async function deliverExpressionPlan({
   now = () => Date.now(),
   unitDescriptor = null,
   verifyResource = null,
+  hydrateResource = null,
 }) {
   const validated = validateExpressionPlan(plan, { event, capabilities });
   if (!validated.ok) {
@@ -959,7 +1002,8 @@ export async function deliverExpressionPlan({
     units,
     delayMs,
     signal,
-    sendUnit: (unit) => send(event, replyForUnit(reply, unit.planUnit)),
+    sendUnit: (unit, _index, extra) =>
+      send(event, replyForUnit(reply, unit.planUnit, extra?.hydrated)),
     isAllowed,
     verifyAllowed,
     pauseBetween,
@@ -977,7 +1021,10 @@ export async function deliverExpressionPlan({
         ? unitDescriptor
         : (unit) => ({
             kind: unit.kind,
-            payload: unit.payload,
+            payload:
+              unit.kind === "image" && unit.resource?.id && hydrateResource
+                ? { resourceId: String(unit.resource.id) }
+                : unit.payload,
           }),
     preflight: (unit) => {
       if (now() > plan.expiresAt) {
@@ -991,10 +1038,16 @@ export async function deliverExpressionPlan({
           // 必须由宿主按可信 resource ID 复查当前可见性。
           return { reason: "untrusted_media", confirmedNotExecuted: true };
         }
+        if (unit.payload?.resourceId && !hydrateResource) {
+          // 持久化计划只存 resourceId 时，没有发送前 hydrate 就绝不能把
+          // 不存在的内联正文当成可发送媒体。
+          return { reason: "untrusted_media", confirmedNotExecuted: true };
+        }
       }
       return null;
     },
     verifyResource,
+    hydrateResource,
     extraResult: () => ({
       expressionPlanId: plan.planId,
       skippedUnits: validated.skipped ?? [],
