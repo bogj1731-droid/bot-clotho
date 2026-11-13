@@ -162,6 +162,8 @@ export class Engine {
     this.readGate = services.readGate ?? null;
     this.perception = services.perception ?? null;
     this.sources = services.sources ?? null;
+    // 输入媒体（按需 ASR/视觉提取/typed 确认纠正）默认不注入；未注入时旧直传路径不变。
+    this.inputMedia = services.inputMedia ?? null;
     // 阶段3执行面（运行时/预算/支持/debug）。未注入时下面所有旁路都不启用。
     this.stage3 = services.stage3 ?? null;
     this._stage3Turns = new Map();
@@ -657,6 +659,8 @@ export class Engine {
     if (remoteProfileCommand) {
       return this._handleLocalCommand(event, config);
     }
+    const inputMediaCommand = await this._handleInputMediaCommand(event, config);
+    if (inputMediaCommand) return inputMediaCommand;
     const exitEligible =
       event.scope === "private" && ["onebot", "qq"].includes(event.channel);
     if (exitEligible && this.chatExit) {
@@ -884,6 +888,78 @@ export class Engine {
     } catch (error) {
       this._logWarning("记忆纠正版本写入失败", error);
     }
+  }
+
+  async _handleInputMediaCommand(event, config) {
+    if (!this.inputMedia || event.channel !== "onebot") return null;
+    if (typeof this.inputMedia.handleCommand !== "function") return null;
+    if (typeof this.inputMedia.parseCommand === "function") {
+      // 解析器不在 Engine 里重复实现；这里只快速排除普通聊天。
+      if (!this.inputMedia.parseCommand(event.text)) return null;
+    }
+    const access = this.readGate
+      ? await this.readGate.access({ event, purpose: "media_prompt" })
+      : null;
+    if (this.readGate && !access) return null;
+    let sourceKeys = [];
+    if (this.readGate) {
+      try {
+        sourceKeys =
+          this.readGate.sourceKeysForEventIds(eventSourceIds(event)) ?? [];
+      } catch {
+        sourceKeys = [];
+      }
+    }
+    let result;
+    try {
+      result = await this.inputMedia.handleCommand({
+        event,
+        access,
+        sourceKeys,
+        config,
+        text: event.text,
+      });
+    } catch {
+      this._logWarning("处理输入媒体确认/纠正失败");
+      return null;
+    }
+    if (!result) return null;
+    let snapshot = null;
+    if (this.readGate && access) {
+      try {
+        snapshot = await this.readGate.captureSnapshot({
+          eventIds: eventSourceIds(event),
+        });
+      } catch {
+        snapshot = null;
+      }
+    }
+    const text = String(result.text ?? "").trim();
+    return {
+      text,
+      faces: [],
+      images: [],
+      turn: this._turnFor({
+        conversationKey: this._conversationKey(event),
+        stateKey: conversationStateKey(event),
+        userText: event.text,
+        assistantText: text,
+        memoryKey: this._memoryKey(event, config),
+        history: [],
+        config,
+        event,
+        explicitRemembered: false,
+        stateReview: null,
+        styleFlags: null,
+        pacing: null,
+        actionExecuted: false,
+        access,
+        sourceSnapshot: snapshot,
+        evidenceSnapshot: snapshot,
+        evidenceKeys: snapshot?.keys ?? [],
+        localCommand: true,
+      }),
+    };
   }
 
   async _handleLocalCommand(event, config) {
@@ -1207,6 +1283,28 @@ export class Engine {
         reason: "read_denied",
       };
     }
+    let inputMediaContext = null;
+    if (this.inputMedia && access) {
+      try {
+        let mediaSourceKeys = [];
+        if (this.readGate) {
+          mediaSourceKeys =
+            this.readGate.sourceKeysForEventIds(eventSourceIds(event)) ?? [];
+        }
+        inputMediaContext = await this.inputMedia.prepare({
+          event,
+          access,
+          sourceKeys: mediaSourceKeys,
+          config,
+          signal,
+        });
+      } catch {
+        // 媒体解析失败只降级为本地占位，纯文字/旧图片路径必须继续。
+        this._logWarning("输入媒体解析失败，按纯文字继续");
+        inputMediaContext = null;
+      }
+    }
+    const weakMedia = inputMediaContext?.weak === true;
     // 每轮只构建一次；本轮生成/工具环/审校共用这份不可变人格快照。
     const persona = await this.personaLoader({
       config,
@@ -1425,6 +1523,14 @@ export class Engine {
         ? [`本会话短期交流状态（仅限当前会话）：\n${stateLines.join("\n")}`]
         : []),
       memoryEnabled ? `${memoryHeading}：\n${memoryText}` : "长期记忆：未启用。",
+      ...(inputMediaContext?.sections?.length
+        ? [
+            [
+              "本轮输入媒体（宿主派生，带出处与确认状态）：",
+              ...inputMediaContext.sections.map((item) => item.text),
+            ].join("\n"),
+          ]
+        : []),
       stickerCatalog
         ? `表情库：${stickerCatalog.count} 张；上次发表情：${
             minutesSinceSticker === null ? "还没发过" : `${minutesSinceSticker} 分钟前`
@@ -1526,6 +1632,7 @@ export class Engine {
       historyCount: built.stats.historyCount,
       toolRounds: 0,
       tooLong: built.tooLong,
+      mediaArtifactIds: inputMediaContext?.artifactIds ?? [],
     };
     if (built.tooLong) {
       // 必需输入已超限：不调用模型、不写历史，也不改原来源账本。
@@ -1546,6 +1653,9 @@ export class Engine {
           : []),
         ...(typeof this.understanding?.artifactIdsFor === "function"
           ? this.understanding.artifactIdsFor(event, config)
+          : []),
+        ...(Array.isArray(inputMediaContext?.artifactIds)
+          ? inputMediaContext.artifactIds
           : []),
       ];
       const readSnapshot = await this.readGate.captureSnapshot({
@@ -1579,7 +1689,24 @@ export class Engine {
         this._logWarning("记录已读上下文失败");
       }
     }
-    const inputImages = this._images(event);
+    // 每轮最多 2 张图：旧直传与新的受控资源 hydrate 都受同一上限约束。
+    let inputImages = this._images(event).slice(0, 2);
+    if (
+      this.inputMedia &&
+      access &&
+      Array.isArray(inputMediaContext?.imageResourceIds) &&
+      inputMediaContext.imageResourceIds.length
+    ) {
+      try {
+        inputImages = await this.inputMedia.resolveImages({
+          resourceIds: inputMediaContext.imageResourceIds,
+          access,
+        });
+      } catch {
+        this._logWarning("输入图片临时读取失败，本轮不带图");
+        inputImages = [];
+      }
+    }
     const maxToolCalls = boundedInteger(
       config.maxToolCallsPerTurn,
       DEFAULT_MAX_TOOL_CALLS_PER_TURN,
@@ -1628,25 +1755,39 @@ export class Engine {
           ? (base, extra) => this.readGate.mergeSnapshots(base, extra)
           : undefined,
         remember: ({ args, readAllowed: memoryWritable }) =>
-          this._rememberFromTool({
-            event,
-            config,
-            memoryKey,
-            args,
-            access,
-            readAllowed: memoryWritable,
-            scope,
-          }),
+          weakMedia
+            ? {
+                remembered: false,
+                content: {
+                  ok: false,
+                  error: "本轮含未确认的媒体派生，不能写入稳定记忆。",
+                },
+              }
+            : this._rememberFromTool({
+                event,
+                config,
+                memoryKey,
+                args,
+                access,
+                readAllowed: memoryWritable,
+                scope,
+              }),
         planAction: ({ action, params, sourceSnapshot: snapshot }) =>
-          this._runExternalAction({
-            event,
-            action,
-            params,
-            execution,
-            scope,
-            access,
-            sourceSnapshot: snapshot,
-          }),
+          weakMedia
+            ? {
+                ok: false,
+                appliedToReply: false,
+                error: "本轮含未确认的媒体派生，不能执行外发动作。",
+              }
+            : this._runExternalAction({
+                event,
+                action,
+                params,
+                execution,
+                scope,
+                access,
+                sourceSnapshot: snapshot,
+              }),
       },
     });
     const { faces, images: replyImages, media: replyMedia, actionResults } = runtime.state;
@@ -1730,6 +1871,7 @@ export class Engine {
             evidenceSnapshot,
             evidenceKeys,
             contextRefs,
+            weakMedia,
           }),
         };
       }
@@ -1900,6 +2042,7 @@ export class Engine {
           evidenceSnapshot,
           evidenceKeys,
           contextRefs,
+          weakMedia,
         }),
       };
     }
@@ -1990,6 +2133,7 @@ export class Engine {
         evidenceSnapshot,
         evidenceKeys,
         contextRefs,
+        weakMedia,
       }),
     };
   }
@@ -2164,6 +2308,8 @@ export class Engine {
     evidenceSnapshot = null,
     evidenceKeys = [],
     contextRefs = null,
+    weakMedia = false,
+    localCommand = false,
   }) {
     return {
       conversationKey,
@@ -2183,6 +2329,8 @@ export class Engine {
       evidenceKeys: Array.isArray(evidenceKeys) ? [...evidenceKeys] : [],
       sourceEventIds: eventSourceIds(event),
       contextRefs,
+      ...(weakMedia ? { weakMedia: true } : {}),
+      ...(localCommand ? { localCommand: true } : {}),
       ...(pacing ?? {}),
       ...(actionExecuted ? { actionExecuted: true } : {}),
     };

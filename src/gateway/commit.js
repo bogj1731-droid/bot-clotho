@@ -114,7 +114,10 @@ export async function commitTurn(engine, reply, { assistantUnitId = null } = {})
   const accessOk = await currentAccess(engine, turn);
   turn.stale = !accessOk;
   const stage3Entry = engine._stage3TurnEntry(turn);
-  const learningAllowed = await engine._stage3CanLearn(stage3Entry);
+  const learningAllowed =
+    (await engine._stage3CanLearn(stage3Entry)) &&
+    !turn.weakMedia &&
+    !turn.localCommand;
   const messages = [];
   const sourceIds = eventSourceIds(turn.event);
   if (sourceIds.length) {
@@ -188,7 +191,10 @@ export async function commitDeliveredTurn(
     const accessOk = await currentAccess(engine, turn);
     turn.stale = !accessOk;
     const stage3Entry = engine._stage3TurnEntry(turn);
-    const learningAllowed = await engine._stage3CanLearn(stage3Entry);
+    const learningAllowed =
+      (await engine._stage3CanLearn(stage3Entry)) &&
+      !turn.weakMedia &&
+      !turn.localCommand;
     const messages = [];
     const firstCommit = !turn.committed;
     if (firstCommit) {

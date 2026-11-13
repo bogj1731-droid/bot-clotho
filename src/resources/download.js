@@ -135,7 +135,7 @@ function abortError(error, timeout) {
  *
  * @param {string} urlValue
  * @param {{ fetchImpl?: Function, lookupImpl?: Function, maxBytes?: number,
- *   timeoutMs?: number, signal?: AbortSignal }} [options]
+ *   timeoutMs?: number, signal?: AbortSignal, accept?: string }} [options]
  * @returns {Promise<{ok:true,bytes:Buffer,url:string} | {ok:false,reason:string}>}
  */
 export async function downloadBytes(
@@ -146,11 +146,22 @@ export async function downloadBytes(
     maxBytes = 8 * 1024 * 1024,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     signal = null,
+    accept = "image/*",
   } = {},
 ) {
   if (typeof fetchImpl !== "function") return { ok: false, reason: "fetch_unavailable" };
   if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
     return { ok: false, reason: "invalid_limit" };
+  }
+  const acceptHeader =
+    typeof accept === "string" && accept.trim() ? accept.trim() : "image/*";
+  if (
+    acceptHeader.length > 200 ||
+    !/^[A-Za-z0-9!#$&^_.+*/-]+(?:\s*,\s*[A-Za-z0-9!#$&^_.+*/-]+)*$/u.test(
+      acceptHeader,
+    )
+  ) {
+    return { ok: false, reason: "invalid_accept" };
   }
   let current = String(urlValue ?? "");
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
@@ -170,7 +181,7 @@ export async function downloadBytes(
       response = await fetchImpl(current, {
         redirect: "manual",
         signal: combined,
-        headers: { accept: "image/*" },
+        headers: { accept: acceptHeader },
       });
     } catch (error) {
       clearTimeout(timer);

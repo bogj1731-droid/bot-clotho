@@ -261,6 +261,31 @@ export const defaultConfig = deepFreeze({
   replyDelay: { ...replyDelayDefaults },
   chatExit: { ...chatExitDefaults },
   webSearch: { ...webSearchDefaults },
+  inputMedia: {
+    enabled: false,
+    maxAudioSeconds: 60,
+    maxImageCount: 2,
+    maxAudioBytes: 2 * 1024 * 1024,
+    confirmWindowMs: 30 * 60 * 1000,
+    asr: {
+      enabled: false,
+      baseUrl: "https://api.openai.com/v1",
+      model: "whisper-1",
+      apiKey: "",
+      language: "zh",
+      priceMicrosPerRequest: null,
+    },
+    vision: {
+      enabled: false,
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      apiKey: "",
+      prompt:
+        "只提取图片中清晰可见的文字或与用户消息直接相关的事实，不要猜测、不要补充画面未显示的信息。",
+      maxOutputChars: 1200,
+      priceMicrosPerRequest: null,
+    },
+  },
   followUp: {
     ...followUpDefaults,
     quietHours: { ...followUpDefaults.quietHours },
@@ -739,6 +764,158 @@ function validatePersonaOverrides(overrides) {
   }
 }
 
+function validateInputMediaProvider(provider, label, config, extraFields) {
+  if (!isPlainObject(provider)) throw new TypeError(`${label} 必须是对象`);
+  const allowed = new Set([
+    "enabled",
+    "baseUrl",
+    "model",
+    "apiKey",
+    "priceMicrosPerRequest",
+    ...extraFields,
+  ]);
+  for (const key of Object.keys(provider)) {
+    if (!allowed.has(key)) throw new TypeError(`${label} 不支持字段 ${key}`);
+  }
+  if (typeof provider.enabled !== "boolean") {
+    throw new TypeError(`${label}.enabled 必须是布尔值`);
+  }
+  if (
+    typeof provider.baseUrl !== "string" ||
+    !provider.baseUrl.trim() ||
+    provider.baseUrl.length > 500
+  ) {
+    throw new TypeError(`${label}.baseUrl 必须是非空且不超过 500 字符的 URL`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(provider.baseUrl);
+  } catch {
+    throw new TypeError(`${label}.baseUrl 不是合法 URL`);
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    throw new TypeError(`${label}.baseUrl 只支持 http/https`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new TypeError(`${label}.baseUrl 不能包含 URL 凭据`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new TypeError(`${label}.baseUrl 不能包含查询串或片段`);
+  }
+  if (
+    typeof provider.model !== "string" ||
+    !provider.model.trim() ||
+    provider.model.length > 200
+  ) {
+    throw new TypeError(`${label}.model 必须是非空且不超过 200 字符的字符串`);
+  }
+  if (typeof provider.apiKey !== "string" || provider.apiKey.length > 500) {
+    throw new TypeError(`${label}.apiKey 必须是字符串`);
+  }
+  if (provider.enabled && !provider.apiKey.trim()) {
+    throw new TypeError(`${label}.apiKey 在启用时必须显式配置，不能复用聊天 key`);
+  }
+  if (provider.priceMicrosPerRequest !== null) {
+    assertOptionalNonNegativeInteger(
+      provider.priceMicrosPerRequest,
+      `${label}.priceMicrosPerRequest`,
+    );
+  }
+  if (provider.enabled && provider.priceMicrosPerRequest === null) {
+    throw new TypeError(`${label}.priceMicrosPerRequest 在启用时必须显式配置`);
+  }
+  if (
+    provider.priceMicrosPerRequest !== null &&
+    config.budget.currency === null
+  ) {
+    throw new TypeError(`${label} 配置价格时必须同时配置 budget.currency`);
+  }
+  return provider;
+}
+
+function validateInputMedia(config) {
+  const media = config.inputMedia;
+  if (!isPlainObject(media)) throw new TypeError("inputMedia 必须是对象");
+  const allowed = new Set([
+    "enabled",
+    "maxAudioSeconds",
+    "maxImageCount",
+    "maxAudioBytes",
+    "confirmWindowMs",
+    "asr",
+    "vision",
+  ]);
+  for (const key of Object.keys(media)) {
+    if (!allowed.has(key)) throw new TypeError(`inputMedia 不支持字段 ${key}`);
+  }
+  if (typeof media.enabled !== "boolean") {
+    throw new TypeError("inputMedia.enabled 必须是布尔值");
+  }
+  if (
+    !Number.isInteger(media.maxAudioSeconds) ||
+    media.maxAudioSeconds < 1 ||
+    media.maxAudioSeconds > 60
+  ) {
+    throw new TypeError("inputMedia.maxAudioSeconds 必须是 1..60 的整数");
+  }
+  if (
+    !Number.isInteger(media.maxImageCount) ||
+    media.maxImageCount < 1 ||
+    media.maxImageCount > 2
+  ) {
+    throw new TypeError("inputMedia.maxImageCount 必须是 1..2 的整数");
+  }
+  if (
+    !Number.isInteger(media.maxAudioBytes) ||
+    media.maxAudioBytes < 1024 ||
+    media.maxAudioBytes > 8 * 1024 * 1024
+  ) {
+    throw new TypeError("inputMedia.maxAudioBytes 必须是 1024..8MiB 的整数");
+  }
+  if (
+    !Number.isInteger(media.confirmWindowMs) ||
+    media.confirmWindowMs < 60_000 ||
+    media.confirmWindowMs > 24 * 60 * 60 * 1000
+  ) {
+    throw new TypeError("inputMedia.confirmWindowMs 必须是 1 分钟..24 小时的整数");
+  }
+  validateInputMediaProvider(media.asr, "inputMedia.asr", config, ["language"]);
+  validateInputMediaProvider(media.vision, "inputMedia.vision", config, [
+    "prompt",
+    "maxOutputChars",
+  ]);
+  if (typeof media.asr.language !== "string" || media.asr.language.length > 16) {
+    throw new TypeError("inputMedia.asr.language 必须是不超过 16 字符的字符串");
+  }
+  if (
+    typeof media.vision.prompt !== "string" ||
+    !media.vision.prompt.trim() ||
+    media.vision.prompt.length > 2000
+  ) {
+    throw new TypeError("inputMedia.vision.prompt 必须是 1..2000 字符的字符串");
+  }
+  if (
+    !Number.isInteger(media.vision.maxOutputChars) ||
+    media.vision.maxOutputChars < 1 ||
+    media.vision.maxOutputChars > 4000
+  ) {
+    throw new TypeError("inputMedia.vision.maxOutputChars 必须是 1..4000 的整数");
+  }
+  if (media.enabled && !media.asr.enabled && !media.vision.enabled) {
+    throw new TypeError(
+      "inputMedia.enabled 为 true 时至少启用 asr 或 vision，不能空开",
+    );
+  }
+  if (
+    media.enabled &&
+    config.budget.currency === null &&
+    (media.asr.enabled || media.vision.enabled)
+  ) {
+    throw new TypeError("启用 inputMedia 付费提取时必须配置 budget.currency");
+  }
+  return media;
+}
+
 function validateConfig(config) {
   for (const key of [
     "port",
@@ -759,6 +936,7 @@ function validateConfig(config) {
     "replyDelay",
     "chatExit",
     "webSearch",
+    "inputMedia",
     "followUp",
     "firstContact",
     "goodnight",
@@ -1334,6 +1512,7 @@ function validateConfig(config) {
     throw new TypeError("friendRequests.denyAction 必须是 ignore 或 reject");
   }
   validateGenerationAndBudget(config);
+  validateInputMedia(config);
   if (typeof config.demo !== "boolean") {
     throw new TypeError("demo 必须是布尔值");
   }
@@ -1346,6 +1525,12 @@ function preserveBlankSecrets(next, previous) {
   if (!next.onebot.token.trim()) next.onebot.token = previous.onebot.token;
   if (!next.webSearch.apiKey.trim()) {
     next.webSearch.apiKey = previous.webSearch?.apiKey ?? "";
+  }
+  if (!next.inputMedia.asr.apiKey.trim()) {
+    next.inputMedia.asr.apiKey = previous.inputMedia?.asr?.apiKey ?? "";
+  }
+  if (!next.inputMedia.vision.apiKey.trim()) {
+    next.inputMedia.vision.apiKey = previous.inputMedia?.vision?.apiKey ?? "";
   }
   return next;
 }

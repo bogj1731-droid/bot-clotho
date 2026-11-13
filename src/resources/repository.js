@@ -3,10 +3,11 @@ import { chmod, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "n
 import path from "node:path";
 
 import { detectImageMime, downloadBytes } from "./download.js";
+import { inspectWav } from "./audio.js";
 
 const RESOURCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/u;
 const VISIBILITIES = new Set(["public", "route", "unknown"]);
-const KINDS = new Set(["image"]);
+const KINDS = new Set(["image", "audio"]);
 const FORBIDDEN_METADATA_KEY =
   /^(bytes|buffer|dataurl|data_url|base64|localpath|local_path|path|filepath|file_path|apikey|api_key|apikeyrequired|secret|cookie|cookies|token|authorization)$/iu;
 
@@ -545,9 +546,9 @@ export class ResourceRepository {
     if (bytes.length > this.maxBytes) return { ok: false, reason: "too_large" };
     const kind = input.kind ?? "image";
     if (!KINDS.has(kind)) return { ok: false, reason: "unsupported_kind" };
-    const image = detectImageMime(bytes);
-    if (!image) return { ok: false, reason: "unsupported_type" };
-    if (input.mime && input.mime !== image.mime) {
+    const detected = kind === "audio" ? inspectWav(bytes) : detectImageMime(bytes);
+    if (!detected) return { ok: false, reason: "unsupported_type" };
+    if (input.mime && input.mime !== detected.mime) {
       return { ok: false, reason: "mime_mismatch" };
     }
     const id = input.id ?? `res_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
@@ -575,7 +576,7 @@ export class ResourceRepository {
     }
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const existingSha = await this.findBySha256(sha256);
-    if (existingSha) return { ok: false, reason: "duplicate" };
+    if (existingSha) return { ok: false, reason: "duplicate", sha256 };
     const now = nowMs(this.now);
     const ttlMs = input.ttlMs === undefined ? this.defaultTtlMs : input.ttlMs;
     const expiresAt =
@@ -589,7 +590,7 @@ export class ResourceRepository {
     }
     let written;
     try {
-      written = await this.#writeManagedFile(id, bytes, image.ext);
+      written = await this.#writeManagedFile(id, bytes, detected.extension ?? detected.ext);
     } catch {
       return { ok: false, reason: "save_failed" };
     }
@@ -599,7 +600,7 @@ export class ResourceRepository {
       owner: String(input.owner ?? "host").slice(0, 80) || "host",
       visibility: scope.visibility,
       routeId: scope.routeId,
-      mime: image.mime,
+      mime: detected.mime,
       size: bytes.length,
       sha256,
       fileRel: written.rel,
@@ -609,7 +610,15 @@ export class ResourceRepository {
       metadata: sanitizeMetadata({
         ...(input.metadata ?? {}),
         size: bytes.length,
-        mime: image.mime,
+        mime: detected.mime,
+        ...(kind === "audio"
+          ? {
+              durationMs: detected.durationMs,
+              sampleRate: detected.sampleRate,
+              channels: detected.channels,
+              bitsPerSample: detected.bitsPerSample,
+            }
+          : {}),
       }),
       sourceVersions,
     };
@@ -648,6 +657,8 @@ export class ResourceRepository {
       maxBytes: Math.min(Number(input.maxBytes ?? this.maxBytes), this.maxBytes),
       timeoutMs: input.timeoutMs,
       signal: input.signal ?? null,
+      accept:
+        input.accept ?? (input.kind === "audio" ? "audio/*" : "image/*"),
     });
     if (!downloaded.ok) return downloaded;
     return this.register({

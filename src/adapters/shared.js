@@ -110,6 +110,7 @@ export function normalizeReply(reply = {}) {
 export function parseOneBotStringMessage(message) {
   let text = String(message ?? "");
   const attachments = [];
+  const media = [];
   const links = new Set(collectLinkStrings(text));
   let mentionId;
 
@@ -125,8 +126,13 @@ export function parseOneBotStringMessage(message) {
       mentionId = String(data.qq ?? "");
     } else if (type === "image") {
       attachments.push(imageAttachment(data));
+      pushMediaFact(media, "image", data);
+    } else if (type === "record" || type === "video" || type === "file") {
+      pushMediaFact(media, type, data);
     } else if (type === "json" || type === "xml") {
       for (const link of collectLinkStrings(data)) links.add(link);
+    } else if (type === "forward") {
+      pushMediaFact(media, "forward", data);
     } else if (type === "mface") {
       return `[表情包:${data.summary || "商城表情"}]`;
     } else if (type === "face") {
@@ -138,6 +144,7 @@ export function parseOneBotStringMessage(message) {
   return {
     text: unescapeCq(text).trim(),
     attachments,
+    ...(media.length ? { media } : {}),
     links: [...links],
     mentionedSelf: false,
     mentionId,
@@ -149,6 +156,7 @@ export function parseOneBotMessage(message) {
 
   const textParts = [];
   const attachments = [];
+  const media = [];
   const links = new Set();
   let mentionId;
   for (const segment of message) {
@@ -163,6 +171,16 @@ export function parseOneBotMessage(message) {
       mentionId = String(data.qq ?? "");
     } else if (type === "image") {
       attachments.push(imageAttachment(data));
+      pushMediaFact(media, "image", data);
+    } else if (type === "record" || type === "video" || type === "file") {
+      pushMediaFact(media, type, data);
+    } else if (
+      type === "json" ||
+      type === "xml" ||
+      type === "forward" ||
+      type === "node"
+    ) {
+      pushMediaFact(media, "forward", data);
     } else if (type === "mface") {
       textParts.push(`[表情包:${data.summary || "商城表情"}]`);
       attachments.push({
@@ -178,6 +196,7 @@ export function parseOneBotMessage(message) {
   return {
     text: textParts.join("").trim(),
     attachments,
+    ...(media.length ? { media } : {}),
     links: [...links],
     mentionedSelf: false,
     mentionId,
@@ -232,6 +251,42 @@ export function normalizeOneBotId(value) {
 
 export function oneBotEchoMatches(value, expected) {
   return value === expected || String(value) === String(expected);
+}
+
+function safeMediaFileName(value) {
+  const text = String(value ?? "").trim();
+  if (!text || text.length > 120) return "";
+  if (/[\\/?#\u0000-\u001f]/u.test(text)) return "";
+  if (/^[a-z][a-z0-9+.-]*:/iu.test(text) || text.startsWith("//")) return "";
+  return text;
+}
+
+function safeMediaUrl(value) {
+  const text = String(value ?? "").trim();
+  if (!text || text.length > 2048) return null;
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function pushMediaFact(list, type, data) {
+  if (list.length >= 8) return;
+  const url = safeMediaUrl(data?.url) ?? safeMediaUrl(data?.file);
+  const fileName = safeMediaFileName(
+    data?.name ?? data?.file_name ?? data?.file ?? "",
+  );
+  const summary = String(data?.summary ?? "").replace(/\s+/gu, " ").slice(0, 120);
+  list.push({
+    type,
+    ...(url ? { url } : {}),
+    ...(fileName ? { fileName } : {}),
+    ...(summary ? { summary } : {}),
+  });
 }
 
 function imageAttachment(data) {

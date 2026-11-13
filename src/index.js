@@ -55,6 +55,8 @@ import { loadPersonaSnapshot } from "./persona/loader.js";
 import { StickerLibrary } from "./stickers.js";
 import { ResourceRepository } from "./resources/repository.js";
 import { createResourceAuthority } from "./resources/authority.js";
+import { InputMediaStore } from "./input-media/store.js";
+import { createInputMediaService } from "./input-media/service.js";
 import { Store } from "./store.js";
 import {
   eventSourceIds,
@@ -1046,6 +1048,15 @@ async function main() {
   } catch (error) {
     safeLog(logger, "warn", `资源启动清理失败：${error?.message ?? error}`);
   }
+  // 输入媒体只保存有界派生文本与任务状态；二进制仍只在资源仓库。
+  const inputMediaStore = new InputMediaStore(storage);
+  const inputMedia = createInputMediaService({
+    resources,
+    sources,
+    store: inputMediaStore,
+    budget,
+    logger,
+  });
   const lists = new ListService(storage);
   const hub = new GovernanceHub({
     storage,
@@ -1116,6 +1127,11 @@ async function main() {
           routeIds: affectedRouteIds,
         });
         await userUnderstanding.invalidateDerived({
+          artifactIds: affectedArtifactIds,
+          sourceKeys: affectedSourceKeys,
+          routeIds: affectedRouteIds,
+        });
+        inputMediaStore.markStale({
           artifactIds: affectedArtifactIds,
           sourceKeys: affectedSourceKeys,
           routeIds: affectedRouteIds,
@@ -1765,6 +1781,7 @@ async function main() {
       readGate,
       perception,
       sources,
+      inputMedia,
       fetchHistory: async (event, options) => {
         if (!gate.isBusinessReadEnabled()) {
           const error = new Error("恢复治理未完成，禁止读取远端历史");
@@ -2413,6 +2430,13 @@ async function main() {
         await markProcessed(ledgerEventId, "suppressed");
         return { status: "suppressed" };
       }
+    }
+    // 新 typed 纠正一旦进入真实互动轮，就先让旧媒体任务的 pending 槽失效，
+    // 不等 provider/旧 ASR 占槽结束。
+    try {
+      inputMedia.noteInbound({ event, text: event.text });
+    } catch (error) {
+      safeLog(logger, "warn", "input media correction note failed", error);
     }
 
     if (event.channel !== "local") {

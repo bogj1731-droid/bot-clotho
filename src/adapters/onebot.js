@@ -866,6 +866,9 @@ export class OneBotAdapter {
       ...(groupId ? { groupId } : {}),
       text: parsed.text || (Array.isArray(payload.message) ? "" : rawMessage),
       attachments: parsed.attachments,
+      ...(Array.isArray(parsed.media) && parsed.media.length
+        ? { inputMedia: parsed.media }
+        : {}),
       links: Array.isArray(parsed.links) ? parsed.links : [],
       timestamp: new Date(fact.occurredAt).toISOString(),
     };
