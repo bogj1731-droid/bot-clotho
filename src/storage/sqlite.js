@@ -42,6 +42,10 @@ import {
   mainSql as firstContactMainSql,
   yearSql as firstContactYearSql,
 } from "./migrations/010-first-contact.js";
+import {
+  mainSql as goodnightMainSql,
+  yearSql as goodnightYearSql,
+} from "./migrations/011-goodnight.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -93,6 +97,11 @@ const MIGRATIONS = Object.freeze([
     version: 10,
     mainSql: firstContactMainSql,
     yearSql: firstContactYearSql,
+  }),
+  Object.freeze({
+    version: 11,
+    mainSql: goodnightMainSql,
+    yearSql: goodnightYearSql,
   }),
 ]);
 

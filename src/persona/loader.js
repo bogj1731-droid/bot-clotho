@@ -14,6 +14,8 @@ export const MAX_PERSONA_LIST_ITEMS = 8;
 export const MAX_PERSONA_LIST_ITEM_CHARS = 120;
 export const MAX_FIRST_CONTACT_TEMPLATES = 6;
 export const MAX_FIRST_CONTACT_TEMPLATE_CHARS = 80;
+export const MAX_GOODNIGHT_TEMPLATES = 8;
+export const MAX_GOODNIGHT_TEMPLATE_CHARS = 80;
 export const MAX_PERSONA_PACKAGE_PATH_CHARS = 240;
 
 const PACKAGE_FIELDS = Object.freeze([
@@ -22,6 +24,7 @@ const PACKAGE_FIELDS = Object.freeze([
   "preferences",
   "opinions",
   "firstContactTemplates",
+  "goodnightTemplates",
 ]);
 const PACKAGE_FIELD_SET = new Set(PACKAGE_FIELDS);
 const BUILTIN_ID = "alice-builtin";
@@ -64,6 +67,9 @@ function freezeSnapshot(snapshot) {
     Object.freeze(snapshot.firstContactTemplates.friend);
     Object.freeze(snapshot.firstContactTemplates.group);
     Object.freeze(snapshot.firstContactTemplates);
+  }
+  if (snapshot.goodnightTemplates) {
+    Object.freeze(snapshot.goodnightTemplates);
   }
   return Object.freeze(snapshot);
 }
@@ -160,6 +166,40 @@ function validateFirstContactTemplates(label, value) {
 }
 
 /**
+ * 晚安纯文本模板池：本地人格数据，只允许有限短句，拒绝换行与占位符。
+ * 生产发送不调用模型，也不从模板生成用户事实。
+ */
+function validateGoodnightTemplates(label, value) {
+  if (!Array.isArray(value) || value.length > MAX_GOODNIGHT_TEMPLATES) {
+    return invalid(
+      label,
+      `.goodnightTemplates 必须是最多 ${MAX_GOODNIGHT_TEMPLATES} 条的字符串数组`,
+    );
+  }
+  const templates = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      return invalid(label, ".goodnightTemplates 每条必须是字符串");
+    }
+    const text = item.trim();
+    if (
+      !text ||
+      text.length > MAX_GOODNIGHT_TEMPLATE_CHARS ||
+      text.includes("{") ||
+      text.includes("}") ||
+      /[\r\n]/.test(text)
+    ) {
+      return invalid(
+        label,
+        `.goodnightTemplates 每条必须是 1..${MAX_GOODNIGHT_TEMPLATE_CHARS} 字符、无换行/占位符的纯文本`,
+      );
+    }
+    templates.push(text);
+  }
+  return { ok: true, value: templates };
+}
+
+/**
  * 校验包/覆盖允许的字段。字段缺失时按调用方要求决定是否报错。
  * 返回值只包含传入对象里出现过的字段，避免默认值覆盖下层设定。
  */
@@ -217,6 +257,14 @@ export function validatePersonaFields(
     if (!checked.ok) return checked;
     result.firstContactTemplates = checked.value;
   }
+  if (value.goodnightTemplates !== undefined) {
+    const checked = validateGoodnightTemplates(
+      label,
+      value.goodnightTemplates,
+    );
+    if (!checked.ok) return checked;
+    result.goodnightTemplates = checked.value;
+  }
   return { ok: true, value: result };
 }
 
@@ -232,6 +280,7 @@ function builtinSnapshot(config) {
     preferences: stringList(persona.preferences),
     opinions: stringList(persona.opinions),
     firstContactTemplates: null,
+    goodnightTemplates: null,
     source: "builtin",
     packagePath: null,
     warning: null,
@@ -252,6 +301,7 @@ function applyOverrides(base, overrides, overrideError, warn) {
     preferences: [...base.preferences],
     opinions: [...base.opinions],
     firstContactTemplates: base.firstContactTemplates ?? null,
+    goodnightTemplates: base.goodnightTemplates ?? null,
   };
   if (overrides.name !== undefined) merged.name = overrides.name;
   if (overrides.systemPrompt !== undefined) {
@@ -263,6 +313,9 @@ function applyOverrides(base, overrides, overrideError, warn) {
   if (overrides.opinions !== undefined) merged.opinions = overrides.opinions;
   if (overrides.firstContactTemplates !== undefined) {
     merged.firstContactTemplates = overrides.firstContactTemplates;
+  }
+  if (overrides.goodnightTemplates !== undefined) {
+    merged.goodnightTemplates = overrides.goodnightTemplates;
   }
   return freezeSnapshot(merged);
 }
@@ -338,6 +391,7 @@ async function readPackage({
       preferences: checked.value.preferences ?? [],
       opinions: checked.value.opinions ?? [],
       firstContactTemplates: checked.value.firstContactTemplates ?? null,
+      goodnightTemplates: checked.value.goodnightTemplates ?? null,
     },
   };
 }
@@ -395,6 +449,7 @@ export async function loadPersonaSnapshot({
     preferences: loaded.value.preferences,
     opinions: loaded.value.opinions,
     firstContactTemplates: loaded.value.firstContactTemplates ?? null,
+    goodnightTemplates: loaded.value.goodnightTemplates ?? null,
     source: "package",
     packagePath: selected,
     warning: null,

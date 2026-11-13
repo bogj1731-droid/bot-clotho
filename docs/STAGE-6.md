@@ -12,20 +12,30 @@
   载荷伪造 `mentionedSelf`，`collection` 本身也不授予互动资格。
 - **A5（真实接线）本批覆盖**：normalized notice → Hub 场景 → actions →
   gateway → 既有 delivery unit/attempt，未新增平行正文/预算/资源权威。
-- **A4的C部分（统一回访/收尾）已完成；D晚安仍待实现**：回访时间只来自已有明确时间语义与本地
+- **A4的C部分（统一回访/收尾）已接线；D晚安也已接线，均待阶段末缺口修复后验收**：回访时间只来自已有明确时间语义与本地
   24 小时时/分规则，非法或歧义时本地放弃；删除独立 `needs_time` 解析 AI 与
   发送前 check AI；创建时一次性固定 `dueAt`/`expiresAt`（默认到期后 30
   分钟），作息只在创建时顺延一次，执行迟到不续命。`sending` 恢复为
   `unknown`，旧 `needs_time`/`resolving` 本地过期，不重新付费求时间。
-- **A5的A–C批接线已完成，D与阶段末验收仍待完成**：新增
+- **A5的A–D批接线已完成，阶段末验收尚未完成**：新增
   `src/hub/scenarios/scenario-scheduler.js`，生产环境只有一个 60 秒 tick
   owner，注册 `follow-up`/`idle-exit`/`group-participation`；旧
   `FollowUpScheduler.start()` 不再自建 interval，`onTick` 传入被移除。
   Autonomy/QZone 保留各自既有 timer 与外部契约，不被误停或双触发。
   真实回访仍经 `Stage3Hub`/actions/唯一 gateway，只有 gateway `sent` 才写
   assistant-only 历史并 `activity.noteBot`。
-- **D（睡眠周期/偏好/晚安）尚未开始**。C 只暴露 producer 注册、`inspect`
-  与取消接口，不抢做晚安原子预占或跨平台补投。
+- **阶段末状态（最终定向修复前）**：一次现有 `npm test` 为 726 项/700 通过/10 失败/0 cancelled/16 skipped，`npm run check` 退出0。唯一新增边界核对确认：旧迁移/配置/回访测试契约需收敛，replyFlow自消息硬门、首发前场景取消/偏好复核、合并后晚安去重、群生命周期持久与对应解除仍有缺口。不得把5项晚安通过或子代理“非D引入”归因当作全阶段通过；只做定向修复及相关子集，不再全量/第二review。
+- **D（睡眠周期/偏好/晚安）已接线，待上述边界修复**：`RhythmService` 在原有
+  `rhythm_days` 持久计划上生成稳定 `sleepCycleId`（按 persona/时区/当晚
+  `sleepAt` 派生，重复 `ensureDay`、普通重启与跨午夜不重算）；新增
+  `goodnight_claims` 原子预占内部身份 + 周期，生成/发送前先占坑，同一周期
+  最多 3 个不同内部身份，同一内部身份跨平台至多一条有效晚安；`sent`/
+  `unknown` 保留 claim，过期/重启不补投。候选只来自最近 24h「真实用户事件
+  + 之后真实 `sent` 单元」的既有私聊 route，且关系 closeness ≥ 70、显式
+  `contactPreference=welcome`；晚安窗口只落在原 `preparing_sleep` 最后
+  ≤15 分钟且不超过原 `sleepAt`，纯本地模板 0 AI。新增私聊
+  `/晚安偏好` 命令作为可信写入口（welcome/neutral/avoid，未知视为
+  neutral，群聊不生效）。
 - 主动初见、兴趣接话与冒泡**默认关闭**。关闭时被动 @、普通消息、好友申请
   处理保持原行为；已启用的回访仍按 `followUp.enabled` 工作。
 - 本批证据：新增 `test/follow-up-window.test.js` 7 项；更新
@@ -64,6 +74,38 @@
 约束：只允许 `friend` / `group` 两个键；每类最多 6 条；每条 1..80 字符；
 纯文本，不允许换行或 `{}` 占位符；不执行任何脚本/表达式。缺省或非法时使用
 `src/hub/scenarios/first-contact.js` 内置兜底池（friend/group 各 3 条）。
+
+## 晚安配置
+
+`data/config.json` 顶层 `goodnight`（默认关闭，没有 Web 表单）：
+
+| 键 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | `false` | 布尔 | 总开关；关闭时 `tick()` 直接返回 `disabled` |
+| `windowMinutes` | `15` | `1..15` 整数 | `preparing_sleep` 内允许执行的尾部窗口；实际截止取 `min(now+window, sleepAt)` |
+| `recentExchangeHours` | `24` | `1..24` 整数 | 只认这段时间内「真实用户事件 + 之后真实 `sent` 单元」的交流 |
+| `minCloseness` | `70` | `1..100` 整数 | 关系 close 下限，复用 `relationships.closeness` |
+| `maxIdentitiesPerCycle` | `3` | `1..3` 整数 | 同一 persona/睡眠周期最多不同内部身份数（跨平台合计） |
+| `maxCandidates` | `8` | `1..16` 整数 | 每次 tick 最多评估的真实私聊候选数；仍只发送原子预占成功者 |
+
+晚安模板在 persona 包（或 fallback 文件）的 `goodnightTemplates` 字段，纯
+本地文本：最多 8 条、每条 1..80 字符、不允许换行或 `{}`；与
+`firstContactTemplates` 不同，晚安只有这一层平铺数组。缺省/非法时使用
+`src/hub/scenarios/goodnight.js` 的内置 4 条兜底池，不调用模型。
+
+偏好写入口只接受真实私聊 `/晚安偏好`：
+
+```text
+/晚安偏好 欢迎      # welcome：允许主动晚安
+/晚安偏好 一般      # neutral：默认，未知历史值也归一为 neutral
+/晚安偏好 不要      # avoid：不主动晚安
+/晚安偏好 查看      # 只读当前值
+```
+
+命令只解析固定词表，`welcome` 必须由用户显式输入，不能由客气话、人格或
+AI 推断；群聊、网页本机、非 onebot/qq 私聊不匹配。写入复用
+`relationships.contact_preference` 与 `relationship_changes` 幂等来源，回复
+走既有控制面 `binding-commands` 的静默发送，0 模型、0 历史。
 
 ## 群参与配置
 
@@ -204,6 +246,55 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   记录直接 `expired`，不从 `now` 续命。旧 `needs_time`/`resolving` 在
   `start()` 时本地过期，不重新调用模型解析时间。
 
+## 晚安、睡眠周期与偏好
+
+- **唯一调度**：`GoodnightCoordinator` 只注册为 `ScenarioScheduler` 的
+  `goodnight` producer，没有新增 interval；C 的 `follow-up`/`idle-exit`/
+  `group-participation` 注册保持不变。生产装配在 `src/index.js` 构造
+  `GoodnightCoordinator` 后 `await goodnight.init()`，再在 scheduler
+  `start()` 前 `register("goodnight", {tick})`。
+- **睡眠周期**：`RhythmService` 仍每天只持久化一份原计划；`sleep_cycle_id`
+  由 `personaId|timeZone|sleepAt` 的 SHA-256 派生（`sleep-<24hex>`），写入
+  `rhythm_days.sleep_cycle_id`。读路径对迁移前旧行按已存 `plan_json` 补齐，
+  重复 `ensureDay`、普通重启、跨午夜都以同一真实 `sleepAt` 为准；新的一天
+  产生新周期。`current()` 同时返回 `sleepAt`/`sleepCycleId`。
+- **候选与真实交流**：`#candidates` 只查已注册、启用、非 local 的
+  `routes.kind='private'`；按 `store_history.conversation_key` 聚合最近
+  `recentExchangeHours` 的真实记录，要求同一会话里先有 `role=user` 的
+  `kind=event` 事件行（带 `source_event_id`），之后有 `role=assistant` 的
+  `kind=delivery` 行（带真实 `unit_id`）。通知、欢迎、单独冒泡、
+  `lastBotAt`、`delivery_units` 未 `sent` 都不算交流。
+- **资格**：候选经 `platform_links`/`identities` 解析内部身份（只解析已存在
+  link，不为晚安创建新身份）；`relationships.closeness ≥ minCloseness` 且
+  `normalizeContactPreference(...) === "welcome"`。已有真实收尾
+  （`chatExit.getTerminatedAt`）不主动晚安；space/avoid/pause/takeover/
+  restore/名单/平台门仍由 Stage3Hub 与各原门决定，welcome 不放宽它们。
+- **原子预占**：`#claim` 在单事务内按 `(persona_id, sleep_cycle_id)` 统计
+  不同 `identity_id`，未达 `maxIdentitiesPerCycle` 才插入 `pending`
+  （`UNIQUE(persona_id,sleep_cycle_id,identity_id)` 为最终跨平台/重启保护）；
+  预占发生在任何生成/外发之前，`pending`/`sending`/`sent`/`unknown` 都占
+  名额。只有显式 Identity merge 才使两个平台链同一个人；`unknown` 不跨
+  账号补投。
+- **执行窗口**：仅 `rhythm.current().state === "preparing_sleep"`、`now <
+  sleepAt` 且剩余 ≤ `windowMinutes` 时执行；`expiresAt = min(sleepAt,
+  now+window)`。真实 `sleep` 状态 `tick()` 返回 `sleeping`、零候选零发送；
+  没有候选安静收尾，不强行把普通主动工作塞进夜晚。
+- **发送链**：合成事件仍走 `readGate.access`、`captureSnapshot`/
+  `snapshotIsCurrent` 与 `Stage3Hub.runWork({type:"goodnight"})`（父槽、
+  actions 唯一键、原预算/资源门），发送前再核对 claim 仍是 `sending`、
+  route/身份/偏好/交流/收尾未变。只有 gateway `sent`/`partial` 且拿到
+  `unitId` 才 CAS `sent`，随后 `activity.noteBot(routeKey, unitId)` +
+  `store.append` 一条 assistant-only 历史；`unknown` 保持 unknown、不写
+  历史、不重发。
+- **取消/恢复**：新的真实私聊输入、recall、debug、takeover 只取消仍
+  `pending` 的晚安；在途 `sending` 等 gateway 真实 settle，保留费用与
+  `sent`/`unknown` 回执。`init()` 把重启前的 `pending` 归一为 `expired`、
+  `sending` 归一为 `unknown`，两者都不会重放旧候选。
+- **偏好优先级**：`welcome` 只是晚安的额外必要条件，不放宽 space/avoid/
+  pause/takeover/restore/名单/平台门；普通被动回复不受 `/晚安偏好` 影响，
+  仍走原对话链。`neutral`/未知历史自由文本一律归一为 `neutral`，不推断
+  `welcome`。
+
 ## 证据（本次实际运行）
 
 - S6A `test/first-contact.test.js`：6 个用例，真实 SQLite/Store/Ingress/
@@ -239,8 +330,32 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   `group-participation` 11 项、`support-debug` 10 项、
   `gateway-interactions` 3 项，全部 0 fail。`follow-up` 的 16 个 skip 是
   已删除的时间解析/发送前 check AI 旧契约，不计入新覆盖。
-- 改动文件 `node --check` 通过；`npm test`/`npm run check` 全量由父任务在
-  阶段末执行，本任务未跑。
+- S6D `test/goodnight.test.js`：5 个用例，真实 SQLite/Store/Identity/
+  Source/List/Governance/ReadGate/Action/Stage3Hub/Activity/Relationship/
+  Rhythm/persona loader、真实 `deliverPreparedPlan` 与可推进假时钟，假
+  adapter 不触网。覆盖：①同一内部身份跨两个平台同一周期最多一条，第二
+  tick 不补发，unknown/restart 保 claim 不补投；②重复 `ensureDay`、新建
+  `RhythmService` 与跨午夜周期稳定，新一天正常恢复；③avoid、无真实交流、
+  真实 sleep 均 0 候选 0 发送；④`preparing_sleep` 尾部窗口内本地模板真实
+  发送、assistant-only + 恰好一次 `noteBot`、0 模型调用，且普通 passive 在
+  睡眠期仍被 `STAGE3_SLEEP` 拒绝（无夜间豁免）；⑤私聊 `/晚安偏好` 真实
+  写入/读取 welcome/avoid、重复事件幂等、未知历史归一 neutral、群聊不生效。
+  运行：`node --test /home/kerze/bot/qqbot_kerzeftu/test/goodnight.test.js`
+  → 5 pass / 0 fail。
+- S6D 受影响既有小集：`goodnight` + `first-contact` + `group-participation`
+  + `follow-up-window` + `rhythm-relationships` + `sqlite-storage` +
+  `stage3-assembly` + `stage3-boundary-fixes` + `integration-wiring` +
+  `reply-flow` + `stage4-persona-quality` 共 94 项，93 pass / 1 fail。唯一
+  失败是既有 `stage3-boundary-fixes` F4 的 self-danger 用例（期望
+  `suppressed`，实际 `sent`）；把 D 对 `stage3.js` 的 3 处改动临时移除后该
+  用例仍失败，确认不是 D 引入，D 未改动该闸门，也未在结果里把它算作已修。
+  `sqlite-storage`/`stage4-persona-quality` 只更新了迁移 11 与
+  `goodnightTemplates` 的快照断言。
+- 改动文件 `node --check` 通过（index、goodnight、goodnight-preference、
+  binding-commands、stage3、config、persona loader、relationships、rhythm、
+  sqlite 与 011 迁移）；`npm test`/`npm run check` 全量由父任务在阶段末
+  执行，本任务未跑；`follow-up.test.js` 的 16 个旧 AI 契约用例仍显式 skip，
+  不计入新覆盖。
 
 ## 未验证（明确声明）
 
@@ -263,6 +378,18 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   正常内容生成只由假 `chat` 验证一次预算调用；真实模型延迟/失败未实测。
 - C 的取消路径（新输入、recall、debug、takeover）由既有套件与静态接通覆盖，
   未做真实平台事件并发矩阵。
+- **D 的晚安发送只在假 adapter 上验证**：没有真实 QQ/NapCat 发送回执、
+  真实 OneBot 断线重连、真实进程崩溃或真实 gateway 超时样本；`unknown`
+  保持 claim 的行为由假适配器失败与手工恢复状态验证，未在真实发送中触发。
+- D 的「真实交流」依赖既有 `store_history` 的 user event 行与 assistant
+  `delivery` 行引用；没有对真实账号的历史数据回填验证，也没有真实关系
+  closeness 分布样本。跨平台「同一内部身份」只在显式 Identity merge 的
+  离线夹具上验证，未接真实双平台账号。
+- `/晚安偏好` 的写入口只在归一化私聊事件与真实 `RelationshipService` 上
+  验证；没有真实 QQ 命令日志、没有 Web 表单，也没有与旧自由文本
+  `contact_preference` 的生产数据迁移样本（旧值按 neutral 读取）。
+- D 没有真实付费 AI 调用：模板路径 0 模型；`Stage3Hub` 的预算/资源门沿用
+  真实实现但未在真实付费环境下跑一次晚安。
 
 ## 后续批次依赖
 
@@ -279,8 +406,15 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   `chatExit.cancelForRoute/cancelForSource/cancelAll`、状态条目的
   `provenance`/`routeId`/`expiresAt`。D 不应新建第二个 timer，也不应复制
   正文或另造关系/资源权威。
-- D 的睡眠周期/晚安仍待做；C 只复用 `rhythm` 的现有作息门，没有新增
-  `sleepCycleId`、偏好三态或跨平台预占。
+- D 已接上 C 的 producer 注册：`goodnight` 与 `follow-up`/`idle-exit`/
+  `group-participation` 共用 `ScenarioScheduler`；睡眠周期复用
+  `rhythm_days` 原计划，偏好复用 `relationships.contact_preference`，预占
+  使用迁移 011 的 `goodnight_claims`，没有第二 timer/正文/关系/预算权威。
+  C 的 `followUp.inspect/cancel*`、`chatExit.cancel*` 仍是回访取消接口，D
+  只按真实输入/recall/debug/takeover 取消自己的 `pending` claim。
+- D 未做的新增范围（按冻结 Brief）：真实平台/付费 AI/部署/额外矩阵/
+  第二 review 不做；夜间敞口仍由原 space/avoid/pause/takeover/restore 门
+  决定，welcome 不放宽。
 - 任何新主动场景必须复用 Hub 父槽、actions 唯一键、source/access/版本门与
   gateway 的 `sent` 单元引用；不得新增平行正文/预算/资源权威。
 - 阶段 7–8、许可恢复、push 均不在本批范围。

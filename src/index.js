@@ -92,6 +92,8 @@ import {
 import { classifySupport } from "./hub/support.js";
 import { applyRelationshipSplit } from "./hub/identity-relationships.js";
 import { BindingCommandRouter } from "./hub/binding-commands.js";
+import { GoodnightPreferenceCommand } from "./hub/goodnight-preference.js";
+import { GoodnightCoordinator } from "./hub/scenarios/goodnight.js";
 import { FriendRequestService } from "./hub/friend-requests.js";
 import { GovernanceHub } from "./hub/governance.js";
 import { BindingService } from "./identity/binding.js";
@@ -1188,6 +1190,8 @@ async function main() {
   // ActionService 的 takeover 校验必须看到同一份 hub 活动状态；旧
   // ChatActivityTracker 只负责空闲终止/回访，不暴露 get()。
   let actions = null;
+  // 晚安在 debug 回调里也要能撤销 pending；先声明，构造在场景装配处。
+  let goodnight = null;
   const debugSessions = new DebugController({
     onInvalidate: async ({ sessionId, scope, reason }) => {
       const routeIds = new Set();
@@ -1216,12 +1220,21 @@ async function main() {
       try {
         if (scope?.type === "global") {
           await followUp.cancelAll(`debug_${reason ?? "invalidated"}`);
+          if (goodnight) {
+            await goodnight.cancelAll(`debug_${reason ?? "invalidated"}`);
+          }
         } else {
           for (const routeId of routeIds) {
             await followUp.cancelForRoute(
               routeId,
               `debug_${reason ?? "invalidated"}`,
             );
+            if (goodnight) {
+              await goodnight.cancelForRoute(
+                routeId,
+                `debug_${reason ?? "invalidated"}`,
+              );
+            }
           }
         }
       } catch (error) {
@@ -1834,6 +1847,43 @@ async function main() {
       }),
     logger,
   });
+  // 晚安：只由原 Rhythm 的 preparing_sleep 最后窗口触发，复用唯一 60 秒
+  // 调度、Stage3Hub/actions/预算与唯一 gateway；原子预占 identity+周期，
+  // 本地模板零模型；真实 sent 后才写 assistant-only 引用与 bot 活动。
+  goodnight = new GoodnightCoordinator({
+    storage,
+    getConfig,
+    getPersona: () =>
+      loadPersonaSnapshot({
+        config: getConfig(),
+        warn: (message) => safeLog(logger, "warn", message),
+      }),
+    stage3: stage3State.instance,
+    readGate,
+    identity,
+    relationships,
+    activity: stage3Activity,
+    store,
+    chatExit,
+    deliver: (args) =>
+      replyFlow.deliverPreparedPlan(onebot, args.event, args.reply, {
+        plan: args.plan,
+        access: args.access,
+        sourceEventIds: args.sourceEventIds,
+        inputVersion: args.inputVersion,
+        accessVersion: args.accessVersion,
+        signal: args.signal,
+        beforeSend: args.beforeSend,
+        onStatus: args.onStatus,
+      }),
+    logger,
+  });
+  const goodnightInit = await goodnight.init();
+  if (!goodnightInit?.ok) {
+    throw new Error(
+      `晚安生命周期恢复失败：${goodnightInit?.message ?? goodnightInit?.code}`,
+    );
+  }
   // 唯一生产 tick owner：回访/空闲收尾/群参与都挂到同一个 60 秒场景调度。
   // autonomy/qzone 继续使用各自既有 timer，这里不重复触发，也不改变空间语义。
   const scenarioScheduler = new ScenarioScheduler({ logger });
@@ -1842,6 +1892,7 @@ async function main() {
   scenarioScheduler.register("group-participation", {
     tick: () => groupParticipation.tick(),
   });
+  scenarioScheduler.register("goodnight", { tick: () => goodnight.tick() });
   // 进程内真实回执登记：覆盖 route 尚未登记、没有持久 attempt 的控制面
   // 发送（G1），并处理“回声先于 RPC 回执”的短暂窗口。
   const sentRegistry = createSentMessageRegistry();
@@ -1856,6 +1907,18 @@ async function main() {
     queue: delivery,
     journal,
     registry: sentRegistry,
+  });
+  // 主动晚安偏好的唯一可信入口：私聊显式命令，写原关系 contact_preference；
+  // 回复复用控制面静默发送，不进模型/历史。
+  const goodnightPreference = new GoodnightPreferenceCommand({
+    identity,
+    relationships,
+    getConfig,
+    gate,
+    canDeliver: (event, options) => hub.canDeliver(event, options),
+    send: (adapter, event, text) =>
+      bindingRouter.sendControl(adapter, event, text),
+    logger,
   });
   const chatService = new LocalChatService({
     engine: runtimeEngine,
@@ -1923,8 +1986,20 @@ async function main() {
     queue: delivery,
     batcher,
     cancelCorrections: (scope) => replyFlow.cancelCorrections(scope),
-    cancelPending: (routeId, reason) =>
-      followUp.cancelForRoute(routeId, `takeover_${reason ?? "engaged"}`),
+    cancelPending: async (routeId, reason) => {
+      const cancelled = await followUp.cancelForRoute(
+        routeId,
+        `takeover_${reason ?? "engaged"}`,
+      );
+      if (goodnight) {
+        await goodnight
+          .cancelForRoute(routeId, `takeover_${reason ?? "engaged"}`)
+          .catch((error) =>
+            safeLog(logger, "warn", "goodnight takeover cancel failed", error),
+          );
+      }
+      return cancelled;
+    },
     getConfig,
     logger,
   });
@@ -2031,6 +2106,13 @@ async function main() {
           .catch((error) =>
             safeLog(logger, "warn", "follow-up source cancel failed", error),
           );
+        if (goodnight) {
+          await goodnight
+            .cancelForRoute(recalledRouteId, "source_withdrawn")
+            .catch((error) =>
+              safeLog(logger, "warn", "goodnight source cancel failed", error),
+            );
+        }
       }
       safeLog(logger, "debug", "recall perception", decision);
       return { status: "handled", recall: handled.value.status };
@@ -2146,6 +2228,16 @@ async function main() {
       } catch (error) {
         safeLog(logger, "warn", "first contact cancel failed", error);
       }
+      // 用户重新开口：只撤销尚未外发的晚安 pending；在途 sending 等真实 settle。
+      try {
+        await goodnight?.cancelForInput(event);
+      } catch (error) {
+        safeLog(logger, "warn", "goodnight cancel failed", error);
+      }
+      const preferenceMatch = goodnightPreference.match(event);
+      if (preferenceMatch) {
+        return goodnightPreference.handle(adapter, event);
+      }
       const bindingMatch = bindingRouter.match(event);
       if (bindingMatch) {
         return bindingRouter.handle(adapter, event);
@@ -2154,7 +2246,8 @@ async function main() {
       if (
         ["onebot", "qq"].includes(bindingPlatform) &&
         event.fact.route?.conversationType !== "private" &&
-        bindingRouter.isBindingShaped(event)
+        (bindingRouter.isBindingShaped(event) ||
+          goodnightPreference.isShaped(event))
       ) {
         return { status: "suppressed" };
       }
@@ -2449,9 +2542,11 @@ async function main() {
     // settle，不在关闭时伪造取消。
     await groupParticipation?.close();
     firstContact.close();
+    await goodnight?.close();
     await stage3.close();
     await firstContact.drain();
     await groupParticipation?.drain();
+    await goodnight?.drain();
     await debugSessions.close();
     if (actions) await actions.close();
     await Promise.allSettled([

@@ -232,6 +232,11 @@ export class BindingCommandRouter {
     );
   }
 
+  /** 供同进程其它私有控制命令复用：静默控制面文本，不写历史/正文 payload。 */
+  async sendControl(adapter, event, text) {
+    return this.#send(adapter, event, text);
+  }
+
   async #send(adapter, event, text) {
     try {
       const route = event.fact.route;

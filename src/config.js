@@ -92,6 +92,22 @@ export const firstContactDefaults = Object.freeze({
 });
 
 /**
+ * 主动晚安：默认关闭。
+ *
+ * 只在原作息 preparing_sleep 末段、真实 sleepAt 之前，对有最近真实
+ * 交流、关系足够近且明确欢迎主动消息的少量内部身份，各发至多一次本地
+ * 纯文本晚安；不调用模型、不跨平台补投、不在真睡眠/重启后重放。
+ */
+export const goodnightDefaults = Object.freeze({
+  enabled: false,
+  windowMinutes: 15,
+  recentExchangeHours: 24,
+  minCloseness: 70,
+  maxIdentitiesPerCycle: 3,
+  maxCandidates: 8,
+});
+
+/**
  * 群参与（未 @ 的有限兴趣接话 / 安静冒泡）：默认全关。
  *
  * 只消费已通过 collection 授权并登记的群消息；统计窗口与样本数有界，
@@ -244,6 +260,7 @@ export const defaultConfig = deepFreeze({
     quietHours: { ...followUpDefaults.quietHours },
   },
   firstContact: { ...firstContactDefaults },
+  goodnight: { ...goodnightDefaults },
   groupParticipation: {
     ...groupParticipationDefaults,
     purposes: { ...groupParticipationDefaults.purposes },
@@ -374,6 +391,42 @@ function validateCollection(collection) {
     throw new TypeError("collection.routes 必须是数组");
   }
   collection.routes.forEach(assertCollectionRoute);
+}
+
+const GOODNIGHT_FIELDS = new Set(Object.keys(goodnightDefaults));
+
+/**
+ * 主动晚安配置：窗口、来源新鲜度、门槛与每周期身份上限都有上限，
+ * 不允许通过放大配置绕过“真睡眠 0、每身份每周期至多一次”的硬门。
+ */
+function validateGoodnight(settings) {
+  if (!isPlainObject(settings)) {
+    throw new TypeError("goodnight 必须是对象");
+  }
+  for (const key of Object.keys(settings)) {
+    if (!GOODNIGHT_FIELDS.has(key)) {
+      throw new TypeError(`goodnight 不支持字段 ${key}`);
+    }
+  }
+  if (typeof settings.enabled !== "boolean") {
+    throw new TypeError("goodnight.enabled 必须是布尔值");
+  }
+  const ranges = {
+    windowMinutes: [1, 15],
+    recentExchangeHours: [1, 24],
+    minCloseness: [1, 100],
+    maxIdentitiesPerCycle: [1, 3],
+    maxCandidates: [1, 16],
+  };
+  for (const [key, [min, max]] of Object.entries(ranges)) {
+    if (
+      !Number.isInteger(settings[key]) ||
+      settings[key] < min ||
+      settings[key] > max
+    ) {
+      throw new TypeError(`goodnight.${key} 必须是 ${min}..${max} 的整数`);
+    }
+  }
 }
 
 const GROUP_PARTICIPATION_PURPOSES = new Set(["chat", "work", "quiet"]);
@@ -702,6 +755,7 @@ function validateConfig(config) {
     "webSearch",
     "followUp",
     "firstContact",
+    "goodnight",
     "groupParticipation",
     "conversationState",
     "userUnderstanding",
@@ -1099,6 +1153,7 @@ function validateConfig(config) {
   ) {
     throw new TypeError("firstContact.ttlMinutes 必须是 1..120 的整数");
   }
+  validateGoodnight(config.goodnight);
   validateGroupParticipation(config.groupParticipation);
   if (!isPlainObject(config.conversationState)) {
     throw new TypeError("conversationState 必须是对象");

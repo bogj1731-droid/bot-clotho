@@ -72,6 +72,24 @@ function normalizePreference(value) {
   return { value };
 }
 
+/**
+ * 主动消息偏好只认三个稳定值：welcome / neutral / avoid。
+ * 历史自由文本、空值与无法识别的内容一律按 neutral 处理，绝不把
+ * 客气话、人格设定或模型判断猜成 welcome。
+ */
+export const CONTACT_PREFERENCES = Object.freeze([
+  "welcome",
+  "neutral",
+  "avoid",
+]);
+
+export function normalizeContactPreference(value) {
+  if (typeof value !== "string") return "neutral";
+  const text = value.trim().toLowerCase();
+  if (text === "welcome" || text === "avoid") return text;
+  return "neutral";
+}
+
 function readPolicy(getPolicy) {
   const raw = getPolicy();
   if (raw === undefined || raw === null) return { ...DEFAULT_POLICY };
@@ -292,6 +310,27 @@ export class RelationshipService {
           SET adjustment = ?, valid_turns = ?, version = version + 1, updated_at = ?
         WHERE subject_key = ?`,
     ).run(nextAdjustment, nextTurns, now, key);
+  }
+
+  async setContactPreference({ subject, preference, sourceKey = null } = {}) {
+    const parsedSubject = parseSubject(subject);
+    if (parsedSubject.error) return parsedSubject.error;
+    if (!isNonEmptyString(preference) || !CONTACT_PREFERENCES.includes(preference.trim())) {
+      return fail(
+        "INVALID_PREFERENCE",
+        `preference must be one of ${CONTACT_PREFERENCES.join(", ")}`,
+      );
+    }
+    let key = sourceKey;
+    if (!isNonEmptyString(key)) {
+      key = `explicit_contact_preference:${parsedSubject.type}:${parsedSubject.id}:${this.#nowMillis()}`;
+    }
+    return this.apply({
+      subject: parsedSubject,
+      sourceKey: key,
+      reason: "explicit_contact_preference",
+      contactPreference: preference.trim(),
+    });
   }
 
   async get({ type, id } = {}, { known = false } = {}) {

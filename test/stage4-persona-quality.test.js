@@ -298,6 +298,7 @@ test("persona package replaces legacy defaults and validated overrides layer on 
   assert.deepEqual(Object.keys(snapshot).sort(), [
     "fallback",
     "firstContactTemplates",
+    "goodnightTemplates",
     "id",
     "name",
     "opinions",

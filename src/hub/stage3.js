@@ -39,6 +39,7 @@ const WORK_TYPES = Object.freeze([
   "qzone_comment",
   "sticker",
   "interaction",
+  "goodnight",
   "first_contact",
   "group_participation",
 ]);
@@ -793,7 +794,9 @@ export class Stage3Hub {
       // 初见只用本地纯文本模板，不调用模型；不因 demo/API key 缺失或
       // 模型预算耗尽而阻断，也不占用一次生成预算。
       const templateOnly =
-        type === "first_contact" || type === "group_participation";
+        type === "first_contact" ||
+        type === "group_participation" ||
+        type === "goodnight";
       const providerAvailable = templateOnly
         ? true
         : config.demo !== true && Boolean(config.ai?.apiKey);
@@ -972,6 +975,7 @@ export class Stage3Hub {
     if (type === "first_contact" || type === "group_participation") {
       return "proactive";
     }
+    if (type === "goodnight") return "proactive";
     if (
       type === "autonomy" ||
       type === "qzone_publish" ||

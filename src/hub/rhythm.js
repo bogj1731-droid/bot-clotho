@@ -5,6 +5,8 @@
  * 本服务不读取项目配置或用户位置，时区与配置由调用方显式传入。
  */
 
+import { createHash } from "node:crypto";
+
 import { fail, ok } from "../core/contracts.js";
 
 const DEFAULT_PERSONA = "alice";
@@ -160,6 +162,18 @@ function buildPlan(bounds, timeZone, wakeHour, sleepStartHour, random) {
   return intervals;
 }
 
+/**
+ * 稳定睡眠周期标识：只由角色、时区与本次真实 sleepAt 决定。
+ * 重启、进程重启、ensureDay 重复调用都不会产生新周期；跨午夜仍指向
+ * 这次入睡对应的同一周期。
+ */
+function sleepCycleIdOf(personaId, timeZone, sleepAt) {
+  const digest = createHash("sha256")
+    .update(`${personaId}|${timeZone}|${sleepAt}`)
+    .digest("hex");
+  return `sleep-${digest.slice(0, 24)}`;
+}
+
 function validateTimeZone(timeZone) {
   if (!isNonEmptyString(timeZone)) return { error: fail("INVALID_TIMEZONE", "timeZone must be a non-empty string") };
   try {
@@ -194,13 +208,60 @@ export class RhythmService {
 
   #dayView(row) {
     const intervals = JSON.parse(row.plan_json);
+    const dayStart = intervals.length > 0 ? intervals[0].startAt : null;
+    const sleepInterval =
+      dayStart === null
+        ? null
+        : intervals.find(
+            (item) => item.state === "sleep" && item.startAt > dayStart,
+          ) ?? null;
     return {
       personaId: row.persona_id,
       localDate: row.local_date,
       timeZone: row.timezone,
       version: row.version,
+      sleepAt: sleepInterval ? sleepInterval.startAt : null,
+      sleepCycleId: row.sleep_cycle_id ?? null,
       intervals,
     };
+  }
+
+  /** 旧计划行没有 sleepCycleId 时，按 plan_json 里固定的 sleepAt 幂等补齐。 */
+  #withCycle(row) {
+    const view = this.#dayView(row);
+    if (view.sleepCycleId || !view.sleepAt) return view;
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const current = db
+          .prepare(
+            "SELECT * FROM rhythm_days WHERE persona_id = ? AND local_date = ?",
+          )
+          .get(row.persona_id, row.local_date);
+        if (!current) return view;
+        if (current.sleep_cycle_id) return this.#dayView(current);
+        const currentView = this.#dayView(current);
+        const cycleId = currentView.sleepAt
+          ? sleepCycleIdOf(
+              current.persona_id,
+              current.timezone,
+              currentView.sleepAt,
+            )
+          : null;
+        if (!cycleId) return currentView;
+        db.prepare(
+          `UPDATE rhythm_days
+              SET sleep_cycle_id = ?, version = version + 1, updated_at = ?
+            WHERE persona_id = ? AND local_date = ?`,
+        ).run(cycleId, this.#nowMillis(), row.persona_id, row.local_date);
+        return this.#dayView(
+          db
+            .prepare(
+              "SELECT * FROM rhythm_days WHERE persona_id = ? AND local_date = ?",
+            )
+            .get(row.persona_id, row.local_date),
+        );
+      }),
+    );
   }
 
   async ensureDay({ personaId = DEFAULT_PERSONA, timeZone = DEFAULT_TIME_ZONE, config = {} } = {}) {
@@ -228,14 +289,14 @@ export class RhythmService {
     const existing = this.#storage.main
       .prepare("SELECT * FROM rhythm_days WHERE persona_id = ? AND local_date = ?")
       .get(personaId, localDate);
-    if (existing) return ok(this.#dayView(existing));
+    if (existing) return ok(this.#withCycle(existing));
 
     return this.#storage.withWriteBarrier(() =>
       this.#storage.transaction((db) => {
         const recheck = db
           .prepare("SELECT * FROM rhythm_days WHERE persona_id = ? AND local_date = ?")
           .get(personaId, localDate);
-        if (recheck) return ok(this.#dayView(recheck));
+        if (recheck) return ok(this.#withCycle(recheck));
 
         const bounds = dayBounds(now, timeZone);
         const intervals = buildPlan(
@@ -245,11 +306,27 @@ export class RhythmService {
           settings.sleepStartHour,
           () => this.#random(),
         );
+        const sleepAt = wallToUtc(
+          timeZone,
+          bounds.year,
+          bounds.month,
+          bounds.day,
+          settings.sleepStartHour * 60,
+        );
+        const cycleId = sleepCycleIdOf(personaId, timeZone, sleepAt);
         db.prepare(
           `INSERT INTO rhythm_days
-             (persona_id, local_date, timezone, plan_json, version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 1, ?, ?)`,
-        ).run(personaId, localDate, timeZone, JSON.stringify(intervals), now, now);
+             (persona_id, local_date, timezone, plan_json, sleep_cycle_id, version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+        ).run(
+          personaId,
+          localDate,
+          timeZone,
+          JSON.stringify(intervals),
+          cycleId,
+          now,
+          now,
+        );
         const row = db
           .prepare("SELECT * FROM rhythm_days WHERE persona_id = ? AND local_date = ?")
           .get(personaId, localDate);
@@ -281,14 +358,24 @@ export class RhythmService {
     const row = this.#storage.main
       .prepare("SELECT * FROM rhythm_days WHERE persona_id = ? AND local_date = ?")
       .get(personaId, localDate);
-    if (!row) return ok({ day: null, state: null, nextChangeAt: null });
+    if (!row) {
+      return ok({
+        day: null,
+        state: null,
+        nextChangeAt: null,
+        sleepAt: null,
+        sleepCycleId: null,
+      });
+    }
 
-    const day = this.#dayView(row);
+    const day = this.#withCycle(row);
     const interval = day.intervals.find((item) => now >= item.startAt && now < item.endAt);
     return ok({
       day,
       state: interval ? interval.state : null,
       nextChangeAt: interval ? interval.endAt : null,
+      sleepAt: day.sleepAt,
+      sleepCycleId: day.sleepCycleId,
     });
   }
 }
