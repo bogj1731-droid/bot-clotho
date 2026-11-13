@@ -121,11 +121,44 @@ function normalizeCreatePlanInput(input) {
     if (!isRecord(unit.payload)) {
       return fail("INVALID_UNIT_PAYLOAD", `units[${ordinal}].payload 必须是普通对象`);
     }
-    if (typeof unit.payload.text !== "string") {
-      return fail(
-        "INVALID_UNIT_PAYLOAD",
-        `units[${ordinal}].payload.text 必须是字符串`,
-      );
+    // payload_json 是外发正文唯一权威。text/face/image 是当前真实支持的
+    // 语义单元；其他 kind 不猜测生产者的意图，直接拒绝。
+    if (unit.kind === "text") {
+      if (typeof unit.payload.text !== "string") {
+        return fail(
+          "INVALID_UNIT_PAYLOAD",
+          `units[${ordinal}].payload.text 必须是字符串`,
+        );
+      }
+    } else if (unit.kind === "face") {
+      if (
+        !Number.isInteger(unit.payload.faceId) ||
+        unit.payload.faceId < 0
+      ) {
+        return fail(
+          "INVALID_UNIT_PAYLOAD",
+          `units[${ordinal}].payload.faceId 必须是非负整数`,
+        );
+      }
+    } else if (unit.kind === "image") {
+      if (
+        typeof unit.payload.dataUrl !== "string" ||
+        !unit.payload.dataUrl.startsWith("data:image/")
+      ) {
+        return fail(
+          "INVALID_UNIT_PAYLOAD",
+          `units[${ordinal}].payload.dataUrl 必须是 data:image/ 数据地址`,
+        );
+      }
+    } else {
+      // 旧消费者（如 sticker）仍以文本主体记账；expression plan 只生成
+      // text/face/image，因此这里保留历史兼容而不猜测新语义。
+      if (typeof unit.payload.text !== "string") {
+        return fail(
+          "INVALID_UNIT_PAYLOAD",
+          `units[${ordinal}].payload.text 必须是字符串`,
+        );
+      }
     }
 
     let payloadJson;

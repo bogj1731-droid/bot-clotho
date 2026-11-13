@@ -111,11 +111,11 @@ src/conversation-state.js    安全跨场景画像、ACL 上下文、事项/情�
 src/conversation-style.js    无原文的跨轮回复习惯统计
 src/chat-exit.js             私聊结束判断、终止/回访状态、v1→v2 迁移
 src/follow-up.js             可见上下文回访、到期检查、夜间顺延、重试
-src/delivery.js              打字延迟、分段计划与可取消的按会话发送队列
+src/gateway/delivery.js    唯一发送实现：打字延迟、分段计划、可取消队列、表达计划逐单元发送（src/delivery.js 仅兼容 re-export）
 src/message-batcher.js       语义等待、ACK 补充、连续消息合并、打断与批次状态
 src/search.js                关键词搜索、中文二元组匹配、打分与排序
 src/web-search.js            DeepSeek 网页搜索/抓取、结果归一化、正文截断与错误映射
-src/typing.js                OneBot 私聊“正在输入”续期、计数与按会话隔离
+src/gateway/typing.js        OneBot 私聊“正在输入”续期、计数与按会话隔离（src/typing.js 仅兼容 re-export）
 src/style.js                 场景长度、审校和跨轮习惯约束
 src/ai.js                    OpenAI 兼容聊天、图片、工具、思考强度、错误映射
 src/server.js                本地 HTTP、鉴权、静态文件、API、表情图片流
@@ -344,9 +344,9 @@ releases/                    历史发布包
   -> src/user-understanding.js（私聊每日理解与 7 日汇总）
   -> src/chat-exit.js（私聊主动结束判断）
   -> src/follow-up.js（终止后主动回访）
-  -> src/delivery.js（按会话打字延迟和发送队列）
+  -> src/gateway/delivery.js（表达计划逐单元发送、按会话打字延迟和发送队列）
   -> src/message-batcher.js（连续消息合并、输入前静默与打断）
-  -> src/typing.js（OneBot 私聊正在输入）
+  -> src/gateway/typing.js（OneBot 私聊正在输入）
   -> src/search.js（记忆/聊天记录搜索）
   -> src/web-search.js（DeepSeek 网页搜索/抓取）
   -> src/store.js（历史/记忆）
@@ -577,7 +577,7 @@ DeepSeek 思考模式默认开启，默认 effort 为 `high`；思考模式下 `
 
 ### 打字延迟
 
-- 每个实际文字段都通过 `src/delivery.js` 的 `calculateReplyDelay()` 按该段可见字符数计算：`baseMs + 字数 × msPerChar`，再应用慢节奏提示、`jitter`；`maxMs > 0` 时限制到 `maxMs`，`maxMs = 0` 表示不限。分段回复的首段也按首段自身计算，不按整篇计算。
+- 每个实际文字段都通过 `src/gateway/delivery.js` 的 `calculateReplyDelay()` 按该段可见字符数计算：`baseMs + 字数 × msPerChar`，再应用慢节奏提示、`jitter`；`maxMs > 0` 时限制到 `maxMs`，`maxMs = 0` 表示不限。分段回复的首段也按首段自身计算，不按整篇计算。
 - 纯表情包通过 `Engine` 返回的 `stickerOnly` 标记跳过；表情包+文字仍按文字延迟。
 - 纯图片、纯 face、空文本不增加延迟。
 - 网页本机聊天不经过 `receive()`，所以不受延迟影响。
@@ -589,8 +589,8 @@ DeepSeek 思考模式默认开启，默认 effort 为 `high`；思考模式下 `
 
 ### 调整分段发送节奏
 
-- 计划：`src/delivery.js` 的 `canSegmentReply()`、`planReplySegments()`、`calculateReplyDelay()`、`deliverPlannedReply()`。
-- 生产接线：`src/index.js` 的 `createReplyFlow().deliverReply/processEvent`；测试直接复用生产工厂。
+- 计划：`src/gateway/delivery.js` 的 `canSegmentReply()`、`planReplySegments()`、`calculateReplyDelay()`、`deliverPlannedReply()`、`deliverExpressionPlan()`。
+- 生产接线：`src/index.js` 的 `createReplyFlow().deliverReply/processEvent`；历史提交在 `src/gateway/commit.js`；旧 `src/delivery.js` 仅兼容 re-export，测试直接复用生产工厂。
 - 只允许 QQ/OneBot 长纯文本，最多两段，总字符不超过 180、单段不超过 120；代码、URL、列表/表格、结构化内容、图片、表情、动作结果和 `actionExecuted:true` 不分段。
 - 后续段在发送前按该段文字重新计算 `replyDelay`；不再叠加固定 gap，段间等待同样遵守长度、慢节奏、`jitter` 和 `maxMs`。`delayOverride` 仍只覆盖首段等待。`replyDelay.enabled:false` 禁用分段和等待。
 - 首段前调用提交边界；每段成功后才写对应 assistant 文本。partial/fail 只保留已成功段；主动回访显式关分段以免 scheduler 重试造成重复。
@@ -826,7 +826,7 @@ node --check public/app.js
 - 接口封装：`src/web-search.js` 的 `WebSearchClient.search()` / `fetch()`；固定调用 DeepSeek `https://api.deepseek.com/v1/tools/search` 和 `/v1/tools/fetch`。Key 优先取 `webSearch.apiKey`，留空回退 `ai.apiKey`。
 - 工具定义和分支：`src/engine.js` 的 `TOOL_DEFINITIONS`、`validateToolArguments`、`_runAI`、`_explicitWebSearchRequest`。
 - 默认每轮最多 4 次联网、6 次工具调用；群聊只有明确搜索词才允许；搜索结果不写入历史。
-- 搜索期间“正在输入”由 `src/typing.js` 的定时续期维持，不需要额外发送进度消息；群聊和官方 QQ 无法显示。
+- 搜索期间“正在输入”由 `src/gateway/typing.js` 的定时续期维持，不需要额外发送进度消息；群聊和官方 QQ 无法显示。
 - 错误码：401 Key 无效、402 余额不足、403 抓取被拒、404 无正文、429 限速、5xx/超时服务不可用。失败按没查到处理。
 - 计费：Search 和 Fetch 分开按成功请求计费，约 ¥5 / 1000 次；`count` 不影响单价。
 - 修改后运行 `test/web-search.test.js`、`test/core.test.js`、`test/server.test.js`，重启 Alice，并用私聊“搜一下今天的新闻”和群聊未明确要求两种情况确认。
@@ -846,7 +846,7 @@ node --check public/app.js
 - 网页设置 → 打字延迟：启用、显示正在输入、基础延迟、每字延迟、最大延迟。
 - 或 `POST /api/config`：`{ "replyDelay": { "typingIndicator": true, "baseMs": 500, "msPerChar": 120 } }`。
 - 抖动比例 `replyDelay.jitter` 目前只改配置文件；直接改文件后需重启。
-- 修改延迟算法或队列：`src/delivery.js`；修改正在输入：`src/typing.js` 和 `src/adapters/onebot.js` 的 `setInputStatus()`。
+- 修改延迟算法或队列：`src/gateway/delivery.js`（旧 `src/delivery.js` 仅兼容 re-export）；修改正在输入：`src/gateway/typing.js`（旧 `src/typing.js` 仅兼容 re-export）和 `src/adapters/onebot.js` 的 `setInputStatus()`。
 - 修改发送接入：`src/index.js` 的 `processEvent()` / `receive()`；正在输入在 `try/finally` 中停止，不要绕过该清理。
 - 纯表情包判断依赖 `Engine` 的 `stickerOnly`；改表情工具时不要破坏该标记。
 - 修改后运行 `test/delivery.test.js`、`test/typing.test.js`、`test/adapters.test.js`、`test/core.test.js`，并重启 Alice 用两个 OneBot 私聊验证隔离。

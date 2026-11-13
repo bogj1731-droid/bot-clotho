@@ -16,8 +16,8 @@ src/server.js ──> src/engine.js ──> src/ai.js
     |                  ├─> src/user-understanding.js（私聊每日理解与 7 日汇总）
     |                  ├─> src/chat-exit.js（私聊主动结束判断）
     |                  ├─> src/follow-up.js（终止后主动回访调度）
-    |                  ├─> src/delivery.js（按会话打字延迟）
-    |                  ├─> src/typing.js（OneBot 私聊正在输入）
+    |                  ├─> src/gateway/delivery.js（表达计划逐单元发送/按会话延迟）
+    |                  ├─> src/gateway/typing.js（OneBot 私聊正在输入；旧文件仅 re-export）
     |                  ├─> src/search.js（记忆/聊天记录搜索）
     |                  ├─> src/web-search.js（DeepSeek 网页搜索/抓取）
     |                  ├─> src/store.js（历史/记忆）
@@ -47,9 +47,10 @@ src/server.js ──> src/engine.js ──> src/ai.js
 | `src/chat-exit.js` | 私聊收尾判断、表情包收尾识别、终止时间与回访计划持久化、按私聊会话隔离。 |
 | `src/chat-activity.js` | 记录私聊最后用户/Alice 活动时间、10 分钟空闲终止、连续未回复次数和到期检查。 |
 | `src/follow-up.js` | 回访到期检查、上下文生成、夜间顺延、失败重试、发送、重复空闲时由 AI 决定延长。 |
-| `src/delivery.js` | 按回复字数计算延迟、纯表情包豁免、按会话独立发送队列。 |
+| `src/gateway/delivery.js` | 唯一发送实现：表达计划校验与逐单元发送、按回复字数计算延迟、纯表情包豁免、按会话独立发送队列；计算取消只影响未开始单元。 |
 | `src/message-batcher.js` | 连续消息合并、输入前静默、批次打断、发送边界和 generation token。 |
-| `src/typing.js` | OneBot 私聊“正在输入”的按会话计数、续期、退避与清理；群聊/官方 QQ/本机跳过。 |
+| `src/gateway/typing.js` | OneBot 私聊“正在输入”的按会话计数、续期、退避与清理；群聊/官方 QQ/本机跳过。`src/typing.js`/`src/delivery.js` 仅兼容 re-export。 |
+| `src/gateway/commit.js` | 唯一历史提交服务：`commitTurn`/`commitDeliveredTurn`；`Engine` 旧方法只转发。 |
 | `src/search.js` | 关键词归一化、中文二元组匹配、匹配打分和排序；供记忆与聊天记录搜索共用。 |
 | `src/web-search.js` | DeepSeek Search / Fetch 调用、结果归一化、正文截断、URL 校验和错误映射。 |
 | `src/engine.js` | 事件校验、去重/串行、历史与记忆注入/隔离、工具调用、外发权限、表情发送。 |
@@ -164,7 +165,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 - `webSearch.enabled` 是总开关；`searchEnabled` 和 `fetchEnabled` 分别控制两个工具，运行时还会再次检查。
 - 群聊只有用户消息命中明确搜索词（搜一下/查一下/搜索/上网查等）才允许联网，Engine 在运行时再次拦截。
 - 联网失败或没有结果时返回结构化错误/空结果，要求模型如实说不知道，不编造；默认每轮最多 4 次联网、6 次工具调用，均可在 Web 调整，联网上限不会超过工具上限。
-- 搜索期间 OneBot 私聊的“正在输入”由 `src/typing.js` 持续续期；引擎只在工具轮次结束后生成并发送最终答复，不发送搜索过程文字。
+- 搜索期间 OneBot 私聊的“正在输入”由 `src/gateway/typing.js` 持续续期；引擎只在工具轮次结束后生成并发送最终答复，不发送搜索过程文字。
 
 ## 空间评论
 
@@ -228,7 +229,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 
 ## 分段发送
 
-- `createReplyFlow()` 只对 QQ/OneBot 纯文本调用 `planReplySegments()`；最多两段、总可见字符不超过 180、单段不超过 120。
+- `createReplyFlow()` 对无 `expressionPlan` 的 QQ/OneBot 纯文本仍调用 `planReplySegments()` 兼容分段（最多两段、总可见字符不超过 180、单段不超过 120）；有 `expressionPlan` 时按 text/face/image 单元顺序逐条发送。发送/账本实现只在 `src/gateway/delivery.js`。
 - `actionExecuted`、图片、表情、代码、URL、列表/表格或结构化输出禁用分段；普通回复约 35%，工具、搜索、recall 或认真处理约 50%。
 - 段间默认随机 180–900ms，`replyPacing.gapMinMs/gapMaxMs/probability` 可覆盖；搜索、工具和认真请求会延长停顿。
 - 首段发送前调用合并器提交边界；每段发送成功后才写入对应 assistant 历史。partial/fail 时保留已成功段并停止剩余段，不补发失败段。

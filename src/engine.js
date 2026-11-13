@@ -13,6 +13,7 @@ import {
   projectBatchText,
 } from "./chat/history.js";
 import { createToolRuntime, resolveTools } from "./chat/tools.js";
+import { createDeliveryCommitService } from "./gateway/commit.js";
 import {
   EXPRESSION_ENVELOPE_PREFIX,
   buildExpressionPlan,
@@ -170,6 +171,8 @@ export class Engine {
     this._inflight = new Map();
     this._actionLog = new Map();
     this._lastActionAt = new Map();
+    // 唯一历史提交服务；下面 commitTurn/commitDeliveredTurn 只做兼容转发。
+    this.deliveryCommit = createDeliveryCommitService(this);
   }
 
   _requestKey(event) {
@@ -477,6 +480,7 @@ export class Engine {
         text: "",
         faces: [],
         images: [],
+        media: [],
         suppressed: true,
         reason: "stage3_local_support_empty",
       };
@@ -501,6 +505,7 @@ export class Engine {
       text: fallbackText,
       faces: [],
       images: [],
+      media: [],
       stage3Support: "local",
       turn,
     };
@@ -800,6 +805,7 @@ export class Engine {
         });
         if (signal?.aborted) throw cancelledError();
         let images = [];
+        let media = [];
         if (
           event.channel === "onebot" &&
           this.stickers &&
@@ -816,6 +822,10 @@ export class Engine {
             });
             if (claimed?.ok && typeof claimed.dataUrl === "string" && claimed.dataUrl) {
               images = [claimed.dataUrl];
+              if (claimed.resource) {
+                media = [{ dataUrl: claimed.dataUrl, resource: claimed.resource }];
+              // 无可信 resource 的旧图片只作 inline 兼容记录，不因此获得发送授权。
+              }
             }
           } catch (error) {
             this._logWarning("发送终止聊天表情失败", error);
@@ -826,6 +836,7 @@ export class Engine {
             text: "",
             faces: [],
             images,
+            media,
             stickerOnly: true,
             chatEnded: true,
             terminatedAt: verdict.terminatedAt ?? null,
@@ -836,6 +847,7 @@ export class Engine {
           text: "",
           faces: [],
           images: [],
+          media: [],
           suppressed: true,
           chatEnded: true,
           terminatedAt: verdict.terminatedAt ?? null,
@@ -1673,6 +1685,7 @@ export class Engine {
           text: "",
           faces,
           images: replyImages,
+          media: replyMedia,
           suppressed: true,
           reason: error.code,
         };
@@ -1694,6 +1707,7 @@ export class Engine {
           text,
           faces,
           images: replyImages,
+          media: replyMedia,
           stickerOnly: false,
           stage3Support: "local_fallback",
           contextRefs,
@@ -1727,6 +1741,7 @@ export class Engine {
             : this._friendlyAIError(error),
         faces,
         images: replyImages,
+        media: replyMedia,
         stickerOnly: false,
         ...(execution.attempted ? { actionExecuted: true } : {}),
       };
@@ -1745,6 +1760,7 @@ export class Engine {
         text: "",
         faces,
         images: replyImages,
+        media: replyMedia,
         suppressed: true,
         reason: "context_too_long",
         contextRefs,
@@ -2159,264 +2175,20 @@ export class Engine {
   }
 
   async commitTurn(reply, { assistantUnitId = null } = {}) {
-    const turn = reply?.turn;
-    if (
-      !turn ||
-      turn.committed ||
-      (turn.deliveredAssistantCount ?? 0) > 0 ||
-      (turn.deliveredUserSupplementCount ?? 0) > 0
-    ) {
-      return false;
-    }
-    const hasAssistant =
-      typeof turn.assistantText === "string" && turn.assistantText.trim() !== "";
-    if (hasAssistant && typeof assistantUnitId !== "string") {
-      throw new TypeError("提交 assistant 历史需要已发送的投递单元");
-    }
-    const accessOk = turn.access
-      ? await this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
-      : true;
-    turn.stale = !accessOk;
-    const stage3Entry = this._stage3TurnEntry(turn);
-    const learningAllowed = await this._stage3CanLearn(stage3Entry);
-    const messages = [];
-    const sourceEventIds = eventSourceIds(turn.event);
-    if (sourceEventIds.length) {
-      messages.push({
-        role: "user",
-        content: turn.userText,
-        sourceEventIds,
-      });
-    }
-    if (hasAssistant && accessOk) {
-      messages.push({
-        role: "assistant",
-        content: turn.assistantText,
-        unitId: assistantUnitId,
-      });
-    }
-    if (messages.length) {
-      await this.store.append(turn.conversationKey, messages);
-      if (learningAllowed) {
-        await this._recordUnderstanding(
-          turn.event,
-          messages.map((message) => ({ role: message.role, content: message.content })),
-          {
-            access: turn.access,
-            sourceSnapshot: turn.evidenceSnapshot ?? turn.sourceSnapshot,
-            verifySnapshot: turn.sourceSnapshot
-              ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
-              : null,
-          },
-        );
-      }
-    }
-
-    if (hasAssistant && accessOk) {
-      await this._applyRelationshipTurn(turn, {
-        entry: stage3Entry,
-        learningAllowed,
-      });
-    }
-    turn.committed = true;
-    const cached = this._dedupe.get(this._requestKey(turn.event));
-    if (cached?.turn) cached.turn.committed = true;
-    if (
-      accessOk &&
-      learningAllowed &&
-      (turn.stateReview || turn.styleFlags) &&
-      this.conversationState
-    ) {
-      try {
-        await this.conversationState.updateTurn({
-          conversationKey: turn.stateKey,
-          event: turn.event,
-          config: turn.config,
-          review: turn.stateReview,
-          styleFlags: turn.styleFlags,
-          access: turn.access,
-          sourceSnapshot: turn.sourceSnapshot,
-          sources: this.sources,
-          verify: turn.sourceSnapshot
-            ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
-            : null,
-        });
-      } catch {
-        this._logWarning("保存会话短期状态失败");
-      }
-    }
-    if (hasAssistant && accessOk && learningAllowed) {
-      const evidenceKeys =
-        Array.isArray(turn.evidenceKeys) && turn.evidenceKeys.length
-          ? turn.evidenceKeys
-          : turn.access && this.readGate
-            ? await this.readGate.sourceKeysForEventIds(eventSourceIds(turn.event))
-            : [];
-      this._scheduleMemory({
-        event: turn.event,
-        memoryKey: turn.memoryKey,
-        history: turn.history,
-        config: turn.config,
-        explicitRemembered: turn.explicitRemembered,
-        access: turn.access,
-        evidenceKeys,
-        evidenceSnapshot: turn.evidenceSnapshot,
-        sourceSnapshot: turn.sourceSnapshot,
-      });
-    }
-    turn.finalized = true;
-    return true;
+    // 兼容签名只转发；唯一实现与幂等规则在 gateway/commit.js。
+    return this.deliveryCommit.commitTurn(reply, { assistantUnitId });
   }
 
   async commitDeliveredTurn(
     reply,
     { assistantText = null, assistantUnitId = null, userTexts = [], final = false } = {},
   ) {
-    const turn = reply?.turn;
-    if (!turn || turn.finalized) return false;
-    const assistant =
-      typeof assistantText === "string" && assistantText.trim()
-        ? assistantText
-        : null;
-    if (assistant && typeof assistantUnitId !== "string") {
-      throw new TypeError("提交 assistant 历史需要已发送的投递单元");
-    }
-    const supplements = Array.isArray(userTexts)
-      ? userTexts
-          .map((item) => {
-            if (typeof item === "string") {
-              return { text: item.trim(), sourceEventIds: [] };
-            }
-            if (!item || typeof item !== "object") return null;
-            const sourceEventIds = Array.isArray(item.sourceEventIds)
-              ? item.sourceEventIds.filter(
-                  (id) => typeof id === "string" && id,
-                )
-              : [];
-            return {
-              text: typeof item.text === "string" ? item.text.trim() : "",
-              sourceEventIds,
-            };
-          })
-          .filter((item) => item && item.text && item.sourceEventIds.length)
-      : [];
-    return this._serialize(turn.conversationKey, async () => {
-      if (turn.finalized) return false;
-      const accessOk = turn.access
-        ? await this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
-        : true;
-      turn.stale = !accessOk;
-      const stage3Entry = this._stage3TurnEntry(turn);
-      const learningAllowed = await this._stage3CanLearn(stage3Entry);
-      const messages = [];
-      const firstCommit = !turn.committed;
-      if (firstCommit) {
-        const turnSourceIds = eventSourceIds(turn.event);
-        if (turnSourceIds.length) {
-          messages.push({
-            role: "user",
-            content: turn.userText,
-            sourceEventIds: turnSourceIds,
-          });
-        }
-      }
-      for (const supplement of supplements) {
-        messages.push({
-          role: "user",
-          content: supplement.text,
-          sourceEventIds: supplement.sourceEventIds,
-        });
-      }
-      if (assistant && accessOk) {
-        messages.push({
-          role: "assistant",
-          content: assistant,
-          unitId: assistantUnitId,
-        });
-      }
-      if (messages.length) {
-        await this.store.append(turn.conversationKey, messages);
-        if (learningAllowed) {
-          await this._recordUnderstanding(
-            turn.event,
-            messages.map((message) => ({ role: message.role, content: message.content })),
-            {
-              access: turn.access,
-              sourceSnapshot: turn.evidenceSnapshot ?? turn.sourceSnapshot,
-              verifySnapshot: turn.sourceSnapshot
-                ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
-                : null,
-            },
-          );
-        }
-      }
-      if (firstCommit) turn.committed = true;
-      if (assistant && accessOk) {
-        turn.deliveredAssistantCount = (turn.deliveredAssistantCount ?? 0) + 1;
-      }
-      if (supplements.length) {
-        turn.deliveredUserSupplementCount =
-          (turn.deliveredUserSupplementCount ?? 0) + supplements.length;
-      }
-      const cached = this._dedupe.get(this._requestKey(turn.event));
-      if (cached?.turn) {
-        cached.turn.committed = turn.committed;
-        cached.turn.deliveredAssistantCount = turn.deliveredAssistantCount;
-        cached.turn.deliveredUserSupplementCount = turn.deliveredUserSupplementCount;
-      }
-      if (assistant && accessOk) {
-        await this._applyRelationshipTurn(turn, {
-          entry: stage3Entry,
-          learningAllowed,
-        });
-      }
-      if (!final) return true;
-      if (
-        accessOk &&
-        learningAllowed &&
-        (turn.stateReview || turn.styleFlags) &&
-        this.conversationState
-      ) {
-        try {
-          await this.conversationState.updateTurn({
-            conversationKey: turn.stateKey,
-            event: turn.event,
-            config: turn.config,
-            review: turn.stateReview,
-            styleFlags: turn.styleFlags,
-            access: turn.access,
-            sourceSnapshot: turn.sourceSnapshot,
-            sources: this.sources,
-            verify: turn.sourceSnapshot
-              ? () => this._commitAccessCurrent(turn.event, turn.access, turn.sourceSnapshot)
-              : null,
-          });
-        } catch {
-          this._logWarning("保存会话短期状态失败");
-        }
-      }
-      if (accessOk && learningAllowed && (turn.deliveredAssistantCount ?? 0) > 0) {
-        const evidenceKeys =
-          Array.isArray(turn.evidenceKeys) && turn.evidenceKeys.length
-            ? turn.evidenceKeys
-            : turn.access && this.readGate
-              ? await this.readGate.sourceKeysForEventIds(eventSourceIds(turn.event))
-              : [];
-        this._scheduleMemory({
-          event: turn.event,
-          memoryKey: turn.memoryKey,
-          history: turn.history,
-          config: turn.config,
-          explicitRemembered: turn.explicitRemembered,
-          access: turn.access,
-          evidenceKeys,
-          evidenceSnapshot: turn.evidenceSnapshot,
-          sourceSnapshot: turn.sourceSnapshot,
-        });
-      }
-      turn.finalized = true;
-      if (cached?.turn) cached.turn.finalized = true;
-      return true;
+    // 兼容签名只转发；逐段幂等/部分历史/学习钩子唯一实现在 gateway/commit.js。
+    return this.deliveryCommit.commitDeliveredTurn(reply, {
+      assistantText,
+      assistantUnitId,
+      userTexts,
+      final,
     });
   }
 

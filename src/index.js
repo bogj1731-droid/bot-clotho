@@ -15,12 +15,16 @@ import {
 } from "./conversation-state.js";
 import {
   ConversationDeliveryQueue,
+  buildCompatExpressionPlan,
   calculateReplyDelay,
   conversationDeliveryKey,
+  deliverExpressionPlan,
   deliverPlannedReply,
+  deliveryCapabilities,
   planReplySegments,
   segmentReply,
 } from "./delivery.js";
+import { maxUnitsFor } from "./gateway/expression-plan.js";
 import { Engine } from "./engine.js";
 import { createCapabilityHost } from "./extensions/host.js";
 import { FollowUpScheduler } from "./follow-up.js";
@@ -165,6 +169,7 @@ export function createReplyFlow({
   governance = null,
   readGate = null,
   runPassive = null,
+  isTakeover = null,
 }) {
   if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
   if (!engine || typeof engine.handle !== "function") {
@@ -261,99 +266,179 @@ export function createReplyFlow({
         : await readGate.inputVersionForEventIds(eventSourceIds(event));
       accessVersion = planAccess.permissionVersion ?? 0;
     }
+    const capabilities = deliveryCapabilities(event?.channel);
+    const hasExpressionPlan = Boolean(
+      reply?.expressionPlan && typeof reply.expressionPlan === "object",
+    );
+    const hasMediaReply =
+      (reply?.faces?.length ?? 0) > 0 ||
+      (reply?.images?.length ?? 0) > 0 ||
+      (reply?.media?.length ?? 0) > 0 ||
+      reply?.stickerOnly === true;
     const segmentSettings = latest.replyPacing ?? {};
-    const planned =
-      segmentation && latest.replyDelay?.enabled !== false
-        ? planReplySegments(reply, { event, settings: segmentSettings })
-        : [{ index: 0, total: 1, text: String(reply?.text ?? "") }];
+    // 纯文本旧回复保留既有分段语义；带表情/图片的旧回复改走兼容计划，
+    // 让每个媒体单元在账本中有独立 kind 与发送前核验。
+    let planned = null;
+    if (!hasExpressionPlan && !hasMediaReply) {
+      planned =
+        segmentation && latest.replyDelay?.enabled !== false
+          ? planReplySegments(reply, { event, settings: segmentSettings })
+          : [{ index: 0, total: 1, text: String(reply?.text ?? "") }];
+    }
+    const delaySource = planned ? segmentReply(reply, planned[0]) : reply;
     const delayMs =
       Number.isFinite(delayOverride) && delayOverride >= 0
         ? delayOverride
-        : calculateReplyDelay(segmentReply(reply, planned[0]), latest.replyDelay, {
-            random,
-          });
+        : calculateReplyDelay(delaySource, latest.replyDelay, { random });
+    let expressionPlan = reply?.expressionPlan ?? null;
+    if (!expressionPlan && hasMediaReply) {
+      try {
+        expressionPlan = buildCompatExpressionPlan({
+          reply,
+          event,
+          access: planAccess,
+          sourceSnapshot: reply?.turn?.sourceSnapshot ?? null,
+          inputVersion,
+          maxUnits: maxUnitsFor(latest),
+        });
+      } catch (error) {
+        safeLog(logger, "warn", "compat expression plan failed", error);
+        notify("suppressed", { reason: "expression_plan_invalid" });
+        return { status: "suppressed", sentSegments: [] };
+      }
+    }
     notify("delayed", { delayMs });
-    const outcome = await deliverPlannedReply({
-      queue: delivery,
-      key: conversationDeliveryKey(event),
-      event,
-      reply,
-      segments: planned,
-      delayMs,
-      signal,
-      journal,
-      routeId: journal ? routeIdForEvent(event) : null,
-      sourceEventIds: journal ? eventSourceIds(event) : null,
-      inputVersion,
-      accessVersion,
-      send: (target, segmentReply) => adapter.send(target, segmentReply),
-      isAllowed: () => {
-        const current = getConfig();
-        if (current.policy?.paused) return false;
-        if (
-          !conversationAllowed(event, current.policy) &&
-          !isRestrictedSupport(current)
-        ) {
+    const checkAllowed = () => {
+      const current = getConfig();
+      if (current.policy?.paused) return false;
+      if (
+        !conversationAllowed(event, current.policy) &&
+        !isRestrictedSupport(current)
+      ) {
+        return false;
+      }
+      if (governance?.hub) {
+        const routeId = routeIdForEvent(event);
+        if (routeId && governance.hub.isRouteBlocked(routeId)) return false;
+      }
+      return true;
+    };
+    const verifyAllowedForUnit = async (index, unit = null) => {
+      if (!readGate) return true;
+      if (!checkAllowed()) return false;
+      if (unit && capabilities[unit.kind] === false) return false;
+      // 人工接管可能发生在任意两个单元之间：每次真实平台调用前重查一次。
+      if (typeof isTakeover === "function") {
+        try {
+          if ((await isTakeover(event)) === true) return false;
+        } catch {
           return false;
         }
-        if (governance?.hub) {
-          const routeId = routeIdForEvent(event);
-          if (routeId && governance.hub.isRouteBlocked(routeId)) return false;
-        }
-        return true;
-      },
-      verifyAllowed: readGate
-        ? async () => {
-            const current = getConfig();
-            if (current.policy?.paused) return false;
-            if (
-              !conversationAllowed(event, current.policy) &&
-              !isRestrictedSupport(current)
-            ) {
-              return false;
-            }
-            const latestAccess = await readGate.access({
-              event,
-              purpose: "chat",
-            });
-            if (!latestAccess) return false;
-            if (
-              planAccess &&
-              (latestAccess.identityVersion !== planAccess.identityVersion ||
-                latestAccess.permissionVersion !== planAccess.permissionVersion)
-            ) {
-              return false;
-            }
-            if (reply?.turn?.sourceSnapshot) {
-              return await readGate.snapshotIsCurrent(
-                reply.turn.sourceSnapshot,
+      }
+      const latestAccess = await readGate.access({
+        event,
+        purpose: "chat",
+      });
+      if (!latestAccess) return false;
+      if (
+        planAccess &&
+        (latestAccess.identityVersion !== planAccess.identityVersion ||
+          latestAccess.permissionVersion !== planAccess.permissionVersion)
+      ) {
+        return false;
+      }
+      if (reply?.turn?.sourceSnapshot) {
+        return await readGate.snapshotIsCurrent(reply.turn.sourceSnapshot);
+      }
+      return await readGate.isCurrentForEventIds(eventSourceIds(event));
+    };
+    let outcome;
+    if (planned) {
+      outcome = await deliverPlannedReply({
+        queue: delivery,
+        key: conversationDeliveryKey(event),
+        event,
+        reply,
+        segments: planned,
+        delayMs,
+        signal,
+        journal,
+        routeId: journal ? routeIdForEvent(event) : null,
+        sourceEventIds: journal ? eventSourceIds(event) : null,
+        inputVersion,
+        accessVersion,
+        send: (target, segmentReplyPayload) =>
+          adapter.send(target, segmentReplyPayload),
+        isAllowed: checkAllowed,
+        verifyAllowed: (index) => verifyAllowedForUnit(index, null),
+        pauseBetween: (segmentIndex) =>
+          sleep(
+            calculateReplyDelay(
+              segmentReply(reply, planned[segmentIndex]),
+              latest.replyDelay,
+              { random },
+            ),
+            signal,
+          ),
+        beforeFirstSend: async () => {
+          if (beforeSend) await beforeSend();
+          // 生成时捕获的 stage3 scope 在真正发送前再复检一次 debug/来源/权限；
+          // 抛错让 delivery 放弃发送，绝不把已过期草稿发出去。
+          if (typeof engine?.beforeDelivery === "function") {
+            await engine.beforeDelivery(reply);
+          }
+        },
+        afterSegmentSent,
+        onStatus: notify,
+      });
+    } else {
+      const delayForUnit = (unit) =>
+        unit.kind === "text"
+          ? calculateReplyDelay(
+              { ...reply, text: String(unit.payload?.text ?? "") },
+              latest.replyDelay,
+              { random },
+            )
+          : 0;
+      outcome = await deliverExpressionPlan({
+        queue: delivery,
+        key: conversationDeliveryKey(event),
+        event,
+        reply,
+        plan: expressionPlan,
+        capabilities,
+        delayMs,
+        signal,
+        journal,
+        routeId: journal ? routeIdForEvent(event) : null,
+        sourceEventIds: journal ? eventSourceIds(event) : null,
+        inputVersion,
+        accessVersion,
+        send: (target, unitReply) => adapter.send(target, unitReply),
+        isAllowed: checkAllowed,
+        verifyAllowed: (index, unit) => verifyAllowedForUnit(index, unit),
+        pauseBetween: (index, unit) => sleep(delayForUnit(unit), signal),
+        beforeFirstSend: async () => {
+          if (beforeSend) await beforeSend();
+          if (typeof engine?.beforeDelivery === "function") {
+            await engine.beforeDelivery(reply);
+          }
+        },
+        afterUnitSent: afterSegmentSent
+          ? async (unit, info) => {
+              await afterSegmentSent(
+                {
+                  index: unit.index,
+                  total: unit.total,
+                  text: info.assistantText ?? "",
+                },
+                info,
               );
             }
-            return await readGate.isCurrentForEventIds(
-              eventSourceIds(event),
-            );
-          }
-        : null,
-      pauseBetween: (segmentIndex) =>
-        sleep(
-          calculateReplyDelay(
-            segmentReply(reply, planned[segmentIndex]),
-            latest.replyDelay,
-            { random },
-          ),
-          signal,
-        ),
-      beforeFirstSend: async () => {
-        if (beforeSend) await beforeSend();
-        // 生成时捕获的 stage3 scope 在真正发送前再复检一次 debug/来源/权限；
-        // 抛错让 delivery 放弃发送，绝不把已过期草稿发出去。
-        if (typeof engine?.beforeDelivery === "function") {
-          await engine.beforeDelivery(reply);
-        }
-      },
-      afterSegmentSent,
-      onStatus: notify,
-    });
+          : null,
+        onStatus: notify,
+      });
+    }
     if ((outcome?.sentSegments?.length ?? 0) > 0) {
       try {
         if (reply?.chatEnded) {
@@ -1385,6 +1470,14 @@ async function main() {
     governance: { hub, gate },
     readGate,
     logger,
+    isTakeover: async (event) => {
+      if (event?.channel === "local") return false;
+      const routeId = routeIdForEvent(event);
+      const tracker = activityRef.current;
+      if (!routeId || !tracker) return true;
+      const state = await tracker.get(routeId);
+      return !state?.ok || state.value?.mode === "takeover";
+    },
     runPassive: (event, work) =>
       // 本机网页聊天不经过平台被动入口，Engine 自身也跳过 stage3；不要为
       // 它虚构 passive 候选或占用真实 route 槽。
