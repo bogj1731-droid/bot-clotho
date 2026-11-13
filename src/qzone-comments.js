@@ -3,7 +3,8 @@ import path from "node:path";
 
 import { chat as defaultChat } from "./ai.js";
 import { extractQzonePostLinks } from "./qzone-links.js";
-import { QzoneWebClient, QzoneWebError } from "./qzone-web.js";
+import { QzoneWebError } from "./qzone-web.js";
+import { createQzoneEdge } from "./edges/qzone.js";
 
 const STATE_FILE = path.join("data", "qzone-comments.json");
 const STATE_VERSION = 2;
@@ -273,6 +274,7 @@ export class QzoneCommentsManager {
     canInteractUser = null,
     stage3 = null,
     route = null,
+    edge = null,
   } = {}) {
     if (!root) throw new TypeError("QzoneCommentsManager 需要 root");
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
@@ -295,6 +297,19 @@ export class QzoneCommentsManager {
     if (route !== null && !isPlainObject(route)) {
       throw new TypeError("route 必须是普通对象或 null");
     }
+    if (
+      edge !== null &&
+      (typeof edge?.fetchPost !== "function" ||
+        typeof edge?.fetchMoods !== "function" ||
+        typeof edge?.addComment !== "function" ||
+        typeof edge?.replyComment !== "function" ||
+        typeof edge?.ensureSession !== "function" ||
+        typeof edge?.getFriendIds !== "function" ||
+        typeof edge?.invalidateSession !== "function" ||
+        typeof edge?.hasSession !== "function")
+    ) {
+      throw new TypeError("edge 必须提供空间读写与内存会话接口");
+    }
     this.stage3 = stage3;
     this.route = route;
     this.logger = logger;
@@ -309,12 +324,14 @@ export class QzoneCommentsManager {
               typeof onebot?.status === "function" ? onebot.status() : null;
             return !status || status.ready === true;
           };
-    this.web = new QzoneWebClient({
-      onebot,
-      fetchImpl: fetchImpl ?? globalThis.fetch,
-      logger,
-      now,
-    });
+    this.edge =
+      edge ??
+      createQzoneEdge({
+        onebot,
+        fetchImpl: fetchImpl ?? globalThis.fetch,
+        logger,
+        now,
+      });
     this.statePath = path.join(root, STATE_FILE);
     this.state = emptyState();
     this.initialized = false;
@@ -326,6 +343,18 @@ export class QzoneCommentsManager {
     this.lastResult = null;
     this._lastNextAt = null;
     this.writeQueue = Promise.resolve();
+  }
+
+  /**
+   * 兼容旧测试/旧调用方的传输接缝：管理器自身只经 Edge 调用，拿到的仍是
+   * Edge 内部的网页兼容实现，不会形成第二条协议路径。
+   */
+  get web() {
+    return this.edge.web;
+  }
+
+  set web(value) {
+    this.edge.web = value;
   }
 
   async init() {
@@ -456,7 +485,7 @@ export class QzoneCommentsManager {
     let attempted = false;
     let attemptedText = "";
     try {
-      const detail = await this.web.fetchPost(post.owner, post.tid);
+      const detail = await this.edge.fetchPost(post.owner, post.tid);
       if (!detail) return { ok: false, reason: "post_not_found" };
       const mood = {
         owner: post.owner,
@@ -511,7 +540,7 @@ export class QzoneCommentsManager {
           }
           attempted = true;
           attemptedText = text;
-          const sent = await this.web.addComment({
+          const sent = await this.edge.addComment({
             owner: post.owner,
             tid: post.tid,
             content: text,
@@ -574,7 +603,7 @@ export class QzoneCommentsManager {
         };
         this.#touchActivity(settings);
       }
-      if (error instanceof QzoneWebError && error.auth) this.web.invalidateSession();
+      if (error instanceof QzoneWebError && error.auth) this.edge.invalidateSession();
       await this.#writeState();
       return { ok: false, reason: error?.code ?? "qzone_error" };
     }
@@ -587,7 +616,7 @@ export class QzoneCommentsManager {
       enabled: config?.qzoneComments?.enabled === true,
       running: this.started && !this.stopped,
       dryRun: config?.qzoneComments?.dryRun !== false,
-      cookie: this.web.session ? "ready" : "missing",
+      cookie: this.edge.hasSession() ? "ready" : "missing",
       lastPollAt: this.state.lastPollAt,
       nextPollAt: this.state.nextPollAt,
       lastActivityAt: this.state.lastActivityAt,
@@ -642,13 +671,13 @@ export class QzoneCommentsManager {
     const pollStats = emptyPollStats();
 
     try {
-      const session = await this.web.ensureSession({
+      const session = await this.edge.ensureSession({
         maxAgeMs: this.#minutes(settings.cookieRefreshMinutes, 10) * 60_000,
       });
       const self = session.uin;
       const friendIds =
-        settings.onlyFriends === true ? await this.web.getFriendIds() : null;
-      const moods = await this.web.fetchMoods(self, 10);
+        settings.onlyFriends === true ? await this.edge.getFriendIds() : null;
+      const moods = await this.edge.fetchMoods(self, 10);
       const ownPosts = moods.filter((mood) => String(mood?.tid ?? "").trim());
       pollStats.posts = ownPosts.length;
 
@@ -834,7 +863,7 @@ export class QzoneCommentsManager {
       this.state.lastError = safeError(error);
       this.state.stats.failed += 1;
       if (error instanceof QzoneWebError && error.auth) {
-        this.web.invalidateSession();
+        this.edge.invalidateSession();
       }
       this.lastResult = {
         ok: false,
@@ -868,7 +897,7 @@ export class QzoneCommentsManager {
         continue;
       }
       try {
-        const moods = await this.web.fetchMoods(tracked.owner, 10);
+        const moods = await this.edge.fetchMoods(tracked.owner, 10);
         const mood = moods.find((item) => String(item?.tid ?? "") === String(tracked.tid));
         if (!mood) {
           tracked.failures = Number(tracked.failures ?? 0) + 1;
@@ -1097,7 +1126,7 @@ export class QzoneCommentsManager {
           await scope.beforeSend();
         }
         try {
-          const result = await this.web.replyComment(reply(decision.text));
+          const result = await this.edge.replyComment(reply(decision.text));
           return { status: result.ok ? "replied" : "unknown", result };
         } catch (error) {
           return { status: "unknown", error };
@@ -1232,7 +1261,7 @@ export class QzoneCommentsManager {
       rulesAllow = true;
     } else {
       try {
-        const friends = friendIds ?? (await this.web.getFriendIds());
+        const friends = friendIds ?? (await this.edge.getFriendIds());
         rulesAllow = friends.has(value);
       } catch {
         rulesAllow = false;

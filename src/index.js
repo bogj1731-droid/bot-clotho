@@ -48,6 +48,7 @@ import {
 } from "./message-batcher.js";
 import { QzoneCommentsManager } from "./qzone-comments.js";
 import { QzonePublisher } from "./qzone.js";
+import { createQzoneEdge } from "./edges/qzone.js";
 import { createWebServer, listenLocal } from "./server.js";
 import { loadPersonaSnapshot } from "./persona/loader.js";
 import { StickerLibrary } from "./stickers.js";
@@ -1568,10 +1569,12 @@ async function main() {
     return result;
   });
   const typing = new TypingIndicator({ getConfig, adapter: onebot, logger });
+  const qzoneEdge = createQzoneEdge({ onebot, logger });
   const qzoneComments = new QzoneCommentsManager({
     root: stateRoot,
     getConfig,
     onebot,
+    edge: qzoneEdge,
     chat: budgetedChat,
     stage3,
     route: botRoute,
@@ -1593,6 +1596,7 @@ async function main() {
     getConfig,
     logger,
     onebot,
+    edge: qzoneEdge,
     stage3,
     route: botRoute,
     onSent: () => qzoneComments.noteActivity(),

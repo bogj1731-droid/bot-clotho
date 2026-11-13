@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { routeKey } from './core/keys.js';
+import { QZONE_UGC_RIGHTS, createQzoneEdge } from './edges/qzone.js';
 
 const OUTBOX_FILE = path.join('data', 'qzone-outbox.json');
 const ACTIVE_STATES = new Set(['sending', 'unknown', 'sent']);
-const VALID_UGC_RIGHTS = new Set([1, 4, 16, 64, 128]);
+const VALID_UGC_RIGHTS = new Set(QZONE_UGC_RIGHTS);
 
 function normalizeForComparison(value) {
   return String(value ?? '')
@@ -140,25 +141,6 @@ function normalizeTargetUins(value) {
   });
 }
 
-function isAmbiguousDispatchFailure(error) {
-  if (error?.dispatched === true) {
-    return true;
-  }
-  if (error?.dispatched === false) {
-    return false;
-  }
-  return (
-    !error?.code ||
-    new Set([
-      'ONEBOT_API_TIMEOUT',
-      'ONEBOT_DISCONNECTED',
-      'ONEBOT_SEND_FAILED',
-      'ECONNRESET',
-      'EPIPE',
-    ]).has(String(error.code))
-  );
-}
-
 function redactRecord(record) {
   if (!record) {
     return null;
@@ -185,7 +167,7 @@ class QzoneOperationError extends Error {
 }
 
 export class QzonePublisher {
-  constructor({ root, getConfig, logger = console, onebot, onSent, stage3 = null, route = null } = {}) {
+  constructor({ root, getConfig, logger = console, onebot, onSent, stage3 = null, route = null, edge = null } = {}) {
     if (!root) {
       throw new TypeError('QzonePublisher 需要 root');
     }
@@ -206,12 +188,23 @@ export class QzonePublisher {
     if (route !== null && (typeof route !== 'object' || Array.isArray(route))) {
       throw new TypeError('QzonePublisher 的 route 必须是 route 对象或 null');
     }
+    if (
+      edge !== null &&
+      (typeof edge?.publish !== 'function' ||
+        typeof edge?.isAmbiguousFailure !== 'function' ||
+        typeof edge?.capabilities !== 'function')
+    ) {
+      throw new TypeError(
+        'QzonePublisher 的 edge 必须提供 publish/isAmbiguousFailure/capabilities',
+      );
+    }
     this.stage3 = stage3;
     this.route = route;
     this.root = root;
     this.getConfig = getConfig;
     this.logger = logger;
     this.onebot = onebot;
+    this.edge = edge ?? createQzoneEdge({ onebot, logger });
     this.onSent = typeof onSent === 'function' ? onSent : null;
     this.outboxPath = path.join(root, OUTBOX_FILE);
     this.queue = Promise.resolve();
@@ -331,6 +324,7 @@ export class QzonePublisher {
         imageUrlPublish: true,
         localFileUpload: false,
       },
+      operations: this.edge.capabilities(),
       outbox: {
         path: this.outboxPath,
         records: items.length,
@@ -554,29 +548,20 @@ export class QzonePublisher {
     await this.#updateRecord(record);
 
     try {
-      const response = await this.onebot.call('send_qzone_msg', {
+      const result = await this.edge.publish({
         content: normalized,
         images,
         ugc_right: ugcRight,
         target_uins: targetUins,
       });
-      const data = response?.data ?? response;
-      const tid = data?.tid;
-      if (typeof tid !== 'string' || !tid.trim()) {
-        throw new QzoneOperationError(
-          'missing_tid',
-          'send_qzone_msg 没有返回 tid，无法确认发布成功。',
-          { dispatched: true },
-        );
-      }
       return this.#finish(record, 'sent', {
         reason: null,
         message: 'NapCat 返回说说 tid，QQ空间发布成功。',
-        providerId: tid.trim(),
-        evidence: 'tid',
+        providerId: result.providerId,
+        evidence: result.evidence,
       });
     } catch (error) {
-      const state = isAmbiguousDispatchFailure(error) ? 'unknown' : 'failed';
+      const state = this.edge.isAmbiguousFailure(error) ? 'unknown' : 'failed';
       return this.#finish(record, state, {
         reason: error?.code ?? 'napcat_publish_failed',
         message:
