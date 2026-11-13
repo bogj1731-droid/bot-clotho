@@ -57,6 +57,8 @@ export class BindingCommandRouter {
    * @param {Function} [options.now]
    * @param {object} [options.queue] 共享 ConversationDeliveryQueue
    * @param {object|null} [options.journal] DeliveryRepository
+   * @param {object|null} [options.registry] 内存 sent-message registry，
+   *   用于 route 尚未登记、没有持久 attempt 的控制面发送（G1）。
    */
   constructor({
     binding,
@@ -67,6 +69,7 @@ export class BindingCommandRouter {
     now = Date.now,
     queue = new ConversationDeliveryQueue(),
     journal = null,
+    registry = null,
   } = {}) {
     if (!binding || typeof binding.start !== "function") {
       throw new TypeError("BindingCommandRouter 需要 BindingService");
@@ -88,6 +91,7 @@ export class BindingCommandRouter {
     this.now = now;
     this.queue = queue;
     this.journal = journal;
+    this.registry = registry;
   }
 
   /** 只匹配私聊 /绑定 命令；群聊永远返回 null。 */
@@ -248,42 +252,55 @@ export class BindingCommandRouter {
         Boolean(this.journal) &&
         (typeof this.journal.hasRoute !== "function" ||
           this.journal.hasRoute(routeId) === true);
-      const outcome = await deliverExpressionPlan({
-        queue: this.queue,
-        key: conversationDeliveryKey(event),
-        event,
-        reply: { text, faces: [], images: [] },
-        plan,
-        capabilities: deliveryCapabilities(event.channel),
-        delayMs: 0,
-        now: this.now,
-        send: (target, unitReply) => adapter.send(target, unitReply),
-        isAllowed: () => {
-          const config = this.getConfig();
-          return !(
-            config?.policy?.paused === true ||
-            !this.gate.isOutboundEnabled(config) ||
-            !this.gate.isBusinessReadEnabled()
-          );
-        },
-        verifyAllowed: async () => {
-          const config = this.getConfig();
-          const allowed = await this.canDeliver(event, {
-            config,
-            gate: this.gate,
-          });
-          return allowed?.allowed === true;
-        },
-        journal: useJournal ? this.journal : null,
-        routeId,
-        sourceEventIds: [],
-        inputVersion: 0,
-        accessVersion: 0,
-        unitDescriptor: (unit) => ({
-          kind: unit.kind,
-          payload: { text: "[redacted]", redacted: true },
-        }),
-      });
+      // 在队列/持久 attempt 之前登记内存 in-flight；回执后记录真实平台 ID，
+      // 供 message_sent 关联。未登记 route 也能识别自己的控制面回声。
+      const registryToken = this.registry?.begin?.(routeId) ?? null;
+      let outcome;
+      try {
+        outcome = await deliverExpressionPlan({
+          queue: this.queue,
+          key: conversationDeliveryKey(event),
+          event,
+          reply: { text, faces: [], images: [] },
+          plan,
+          capabilities: deliveryCapabilities(event.channel),
+          delayMs: 0,
+          now: this.now,
+          send: (target, unitReply) => adapter.send(target, unitReply),
+          isAllowed: () => {
+            const config = this.getConfig();
+            return !(
+              config?.policy?.paused === true ||
+              !this.gate.isOutboundEnabled(config) ||
+              !this.gate.isBusinessReadEnabled()
+            );
+          },
+          verifyAllowed: async () => {
+            const config = this.getConfig();
+            const allowed = await this.canDeliver(event, {
+              config,
+              gate: this.gate,
+            });
+            return allowed?.allowed === true;
+          },
+          journal: useJournal ? this.journal : null,
+          routeId,
+          sourceEventIds: [],
+          inputVersion: 0,
+          accessVersion: 0,
+          unitDescriptor: (unit) => ({
+            kind: unit.kind,
+            payload: { text: "[redacted]", redacted: true },
+          }),
+        });
+      } finally {
+        const platformMessageIds = Array.isArray(outcome?.sentUnits)
+          ? outcome.sentUnits
+              .map((unit) => unit?.platformMessageId)
+              .filter((id) => typeof id === "string" && id)
+          : [];
+        this.registry?.end?.(routeId, registryToken, platformMessageIds);
+      }
       return this.#outcome(outcome);
     } catch (error) {
       // 只记录错误码，绝不记录命令正文或 token。

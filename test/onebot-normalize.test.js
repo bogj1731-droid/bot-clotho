@@ -347,11 +347,13 @@ test("protocol traffic and non-object payloads never become chat events", () => 
       user_id: 20002,
       message_id: 1,
     },
+    // message_sent 现在是安全的关联事实（不是聊天事件），由专门用例覆盖；
+    // 缺少可证明目标/账号的 message_sent 仍必须被丢弃。
     {
       post_type: "message_sent",
       message_type: "private",
       self_id: 10001,
-      user_id: 20002,
+      user_id: 10001,
       message_id: 1,
     },
     null,

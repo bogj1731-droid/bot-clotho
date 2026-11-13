@@ -12,6 +12,10 @@ import {
   redactSecrets,
 } from "./shared.js";
 import { normalizeQqEvent } from "./qq-normalize.js";
+import {
+  interactionCapabilities,
+  unsupportedCapability,
+} from "./interaction-capabilities.js";
 
 const GATEWAY_GROUP_AND_C2C = 1 << 25;
 const RECONNECT_DELAYS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
@@ -211,6 +215,24 @@ export class QQAdapter {
       "QQ_LIKE_UNSUPPORTED",
       { category: "unsupported", fatal: false },
     );
+  }
+
+  /**
+   * 官方 QQ Bot API 没有输入状态、撤回、拍一拍或表情回应接口。能力声明
+   * 必须如实为 unavailable，不能等待超时或降级成普通消息。
+   */
+  interactionCapabilities() {
+    const unsupported = () => unsupportedCapability("qq_official_unsupported");
+    return interactionCapabilities({
+      typing: unsupported(),
+      recall: unsupported(),
+      poke: unsupported(),
+      reaction: unsupported(),
+    });
+  }
+
+  recallCapability(event) {
+    return this.interactionCapabilities(event).recall;
   }
 
   status() {

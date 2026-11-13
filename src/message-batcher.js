@@ -271,6 +271,7 @@ export class MessageBatcher {
         collectStartedAt: null,
         collectCount: 0,
         recentBursts: [],
+        dropped: false,
       };
       this._states.set(key, state);
     }
@@ -295,6 +296,27 @@ export class MessageBatcher {
       this._schedule(state);
     }
     return { status: "batched" };
+  }
+
+  /**
+   * 取消某个会话尚未开始的合并批次（route 接管用）。已经开始生成/发送的
+   * 批次只中止其后续步骤；平台调用一旦开始仍由调用方等待真实结果。
+   */
+  cancelRoute(key) {
+    if (this._stopped) return 0;
+    const state = this._states.get(key);
+    if (!state) return 0;
+    const cancelled = state.pending.length;
+    state.pending = [];
+    state.supplements = [];
+    this._clearTimer(state);
+    if (state.phase === "generating" || state.phase === "delaying") {
+      state.dropped = true;
+      if (!state.controller?.signal.aborted) state.controller?.abort();
+    } else {
+      state.phase = "idle";
+    }
+    return cancelled;
   }
 
   stop() {
@@ -345,6 +367,12 @@ export class MessageBatcher {
 
   async _run(state) {
     if (this._stopped || state.running) return;
+    if (state.dropped) {
+      state.dropped = false;
+      state.pending = [];
+      state.phase = "idle";
+      return;
+    }
     if (!state.pending.length) {
       state.phase = "idle";
       return;

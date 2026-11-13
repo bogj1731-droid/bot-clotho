@@ -14,6 +14,11 @@ import {
   redactSecrets,
 } from "./shared.js";
 import { normalizeOneBotEvent, normalizeOneBotFriendRequest } from "./onebot-normalize.js";
+import {
+  interactionCapabilities,
+  supportedCapability,
+  unsupportedCapability,
+} from "./interaction-capabilities.js";
 
 const RECONNECT_DELAYS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const RATE_LIMIT_BLOCK_MS = 60_000;
@@ -27,6 +32,9 @@ const CHAT_ACTION_POLICY = new Set([
   "delete_msg",
   "set_input_status",
   "set_friend_add_request",
+  "friend_poke",
+  "group_poke",
+  "set_msg_emoji_like",
 ]);
 const FRIEND_REQUEST_TTL_MS = 24 * 60 * 60 * 1_000;
 const FRIEND_REQUEST_MEMORY_LIMIT = 256;
@@ -219,16 +227,47 @@ export class OneBotAdapter {
   }
 
   /**
+   * 互动能力声明。全部动作由 NapCat 扩展提供，不是通用 OneBot 11 保证；
+   * typing 只在真实 NapCat 支持的单聊输入状态上声明。官方 QQ 走
+   * QQAdapter 的全量 unsupported 声明。
+   */
+  interactionCapabilities(event) {
+    if (event?.channel && event.channel !== "onebot") {
+      const unsupported = (reason) => unsupportedCapability(reason, { label: "OneBot" });
+      return interactionCapabilities({
+        typing: unsupported("onebot_channel_mismatch"),
+        recall: unsupported("onebot_channel_mismatch"),
+        poke: unsupported("onebot_channel_mismatch"),
+        reaction: unsupported("onebot_channel_mismatch"),
+      });
+    }
+    return interactionCapabilities({
+      typing: supportedCapability({
+        action: "set_input_status",
+        label: "NapCat set_input_status（仅私聊）",
+        scopes: ["private"],
+      }),
+      recall: supportedCapability({
+        action: "delete_msg",
+        label: "NapCat delete_msg",
+      }),
+      poke: supportedCapability({
+        action: "friend_poke/group_poke",
+        label: "NapCat friend_poke / group_poke",
+      }),
+      reaction: supportedCapability({
+        action: "set_msg_emoji_like",
+        label: "NapCat set_msg_emoji_like",
+      }),
+    });
+  }
+
+  /**
    * 自身消息撤回能力声明。delete_msg 是 OneBot 标准动作，但当前实际实现
    * 由 NapCat 提供；真实平台回执未在本阶段验证。
    */
   recallCapability(event) {
-    return Object.freeze({
-      supported: event?.channel === "onebot",
-      action: "delete_msg",
-      implementation: "napcat",
-      label: "NapCat delete_msg",
-    });
+    return this.interactionCapabilities(event).recall;
   }
 
   /** 仅撤回当前 bot 自己已发送的消息；ID 必须来自持久投递单元。 */
@@ -263,6 +302,74 @@ export class OneBotAdapter {
       { user_id: userId, event_type: 1 },
       { bestEffort: true },
     );
+  }
+
+  /**
+   * NapCat 拍一拍（扩展动作）。targetId 默认是 event.userId，即拍回当前
+   * 会话里真正发出 poke 的人；群聊需要完整 groupId。禁止拍自己，避免
+   * 自己触发自己的循环。
+   */
+  async poke(event, targetId = event?.userId) {
+    if (!event || event.channel !== "onebot") {
+      throw new AdapterError(
+        "OneBot poke is not supported for this channel",
+        "ONEBOT_POKE_UNSUPPORTED",
+        { category: "unsupported" },
+      );
+    }
+    if (!["private", "group"].includes(event.scope)) {
+      throw new AdapterError("OneBot poke needs a private or group route", "ONEBOT_POKE_SCOPE_INVALID", {
+        category: "validation",
+      });
+    }
+    const target = normalizeOneBotId(targetId);
+    if (target === "" || target === null) {
+      throw new AdapterError("OneBot poke needs a target id", "ONEBOT_POKE_TARGET_INVALID", {
+        category: "validation",
+      });
+    }
+    if (this._selfId !== null && String(target) === String(this._selfId)) {
+      throw new AdapterError("OneBot poke must not target the bot itself", "ONEBOT_POKE_SELF", {
+        category: "control",
+      });
+    }
+    if (event.scope === "private") {
+      return this.call("friend_poke", { user_id: target });
+    }
+    const groupId = normalizeOneBotId(event.groupId ?? event.conversationId);
+    if (groupId === "" || groupId === null) {
+      throw new AdapterError("OneBot group poke needs a group id", "ONEBOT_POKE_GROUP_INVALID", {
+        category: "validation",
+      });
+    }
+    return this.call("group_poke", { group_id: groupId, user_id: target });
+  }
+
+  /**
+   * NapCat 表情回应（扩展动作）。messageId 必须来自本程序已验证的来源
+   * 消息，调用方不得用模型猜测的平台 ID。
+   */
+  async react(event, messageId, emojiId) {
+    if (!event || event.channel !== "onebot") {
+      throw new AdapterError(
+        "OneBot reaction is not supported for this channel",
+        "ONEBOT_REACTION_UNSUPPORTED",
+        { category: "unsupported" },
+      );
+    }
+    const raw = String(messageId ?? "").trim();
+    const emoji = String(emojiId ?? "").trim();
+    if (!raw || !/^\d+$/.test(emoji)) {
+      throw new AdapterError("OneBot reaction needs a message id and numeric emoji id", "ONEBOT_REACTION_PARAMS_INVALID", {
+        category: "validation",
+      });
+    }
+    const numeric = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    const paramsId = Number.isSafeInteger(numeric) ? numeric : raw;
+    return this.call("set_msg_emoji_like", {
+      message_id: paramsId,
+      emoji_id: emoji,
+    });
   }
 
   async fetchHistory(
@@ -653,11 +760,15 @@ export class OneBotAdapter {
       return;
     }
 
-    if (payload.post_type !== "message" && payload.post_type !== "notice") {
+    if (
+      payload.post_type !== "message" &&
+      payload.post_type !== "message_sent" &&
+      payload.post_type !== "notice"
+    ) {
       return;
     }
     if (
-      payload.post_type === "message" &&
+      payload.post_type !== "notice" &&
       !["private", "group"].includes(payload.message_type)
     ) {
       return;
@@ -687,11 +798,16 @@ export class OneBotAdapter {
     this._lastEventAt = new Date().toISOString();
 
     const policy = normalizePolicy(this._currentPolicy());
-    const interactionEligible = this._isInteractionEligible(fact, payload, policy);
+    // 只有普通入站消息可能触发聊天互动；poke / message_sent / recall 是
+    // 平台事实，不会被当成新的用户指令或学习材料。
+    const interactionEligible =
+      fact.kind === "message" ? this._isInteractionEligible(fact, payload, policy) : false;
     const event =
       fact.kind === "recall"
         ? this._recallLegacyEvent(fact)
-        : this._messageLegacyEvent(fact, payload);
+        : fact.kind === "message"
+          ? this._messageLegacyEvent(fact, payload)
+          : this._factLegacyEvent(fact);
     event.fact = fact;
     event.interactionEligible = interactionEligible;
     if (!interactionEligible) {
@@ -756,6 +872,27 @@ export class OneBotAdapter {
   }
 
   _recallLegacyEvent(fact) {
+    const groupId =
+      fact.route.conversationType === "group" ? fact.route.conversationId : undefined;
+    return {
+      id: fact.platformEventId ?? "",
+      channel: "onebot",
+      userId: fact.senderId ?? "",
+      scope: fact.route.conversationType,
+      conversationId: fact.route.conversationId,
+      ...(groupId ? { groupId } : {}),
+      text: "",
+      attachments: [],
+      links: [],
+      timestamp: new Date(fact.occurredAt).toISOString(),
+    };
+  }
+
+  /**
+   * 非聊天事实（poke / message_sent）的兼容事件外壳。正文一律为空：
+   * 这些事实永远不会被当成用户输入或助手输出。
+   */
+  _factLegacyEvent(fact) {
     const groupId =
       fact.route.conversationType === "group" ? fact.route.conversationId : undefined;
     return {

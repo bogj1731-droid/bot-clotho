@@ -116,6 +116,8 @@ export const defaultConfig = deepFreeze({
     maxUnits: 4,
     // 普通闲聊的本地轻微错字概率；0 关闭，最大 0.1。
     typoProbability: 0,
+    // 可核验外部客户端发送后，本 route 暂停主动回复的分钟数。
+    takeoverMinutes: 15,
   },
   ai: {
     baseUrl: "https://api.deepseek.com",
@@ -619,6 +621,13 @@ function validateConfig(config) {
     config.gateway.typoProbability > 0.1
   ) {
     throw new TypeError("gateway.typoProbability 必须在 0..0.1 之间");
+  }
+  if (
+    !Number.isInteger(config.gateway.takeoverMinutes) ||
+    config.gateway.takeoverMinutes < 1 ||
+    config.gateway.takeoverMinutes > 120
+  ) {
+    throw new TypeError("gateway.takeoverMinutes 必须是 1..120 的整数");
   }
   if (!isPlainObject(config.ai)) throw new TypeError("ai 必须是对象");
   assertUrl(config.ai.baseUrl, "ai.baseUrl");

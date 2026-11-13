@@ -60,6 +60,11 @@ export function normalizeOneBotEvent(payload, options = {}) {
   if (payload.echo !== undefined) return null;
   if (payload.post_type === "meta_event") return null;
   if (payload.post_type === "message") return normalizeMessageEvent(payload, context);
+  // NapCat 的 message_sent 扩展：本账号发出消息的真实回执。它只作为
+  // 关联事实存在，绝不是新的用户输入。
+  if (payload.post_type === "message_sent") {
+    return normalizeMessageSentEvent(payload, context);
+  }
   if (payload.post_type === "notice") return normalizeNoticeEvent(payload, context);
   return null;
 }
@@ -166,6 +171,7 @@ function normalizeMessageEvent(payload, context) {
  */
 function normalizeNoticeEvent(payload, context) {
   const noticeType = payload.notice_type;
+  if (noticeType === "poke") return normalizePokeNotice(payload, context);
   if (noticeType !== "friend_recall" && noticeType !== "group_recall") return null;
 
   const botAccountId = toPlatformId(payload.self_id);
@@ -209,6 +215,118 @@ function normalizeNoticeEvent(payload, context) {
       noticeType,
       operatorId,
       targetMessageId,
+    },
+  };
+}
+
+/**
+ * NapCat message_sent 扩展：本账号真实发出的消息回执。
+ *
+ * 只保留足以关联投递单元的事实：完整 route、bot 账号、真实平台消息 ID、
+ * 私聊目标/群 ID。正文一律为空，避免程序自己的 echo 被二次记账成
+ * assistant 事实或被当作用户输入。发送者固定是当前 bot。
+ *
+ * @param {Record<string, any>} payload
+ * @param {{receivedAt:number, namespace:string, epoch:string, sequence:number}} context
+ * @returns {OneBotEvent|null}
+ */
+function normalizeMessageSentEvent(payload, context) {
+  const conversationType = payload.message_type;
+  if (conversationType !== "private" && conversationType !== "group") return null;
+
+  const botAccountId = toPlatformId(payload.self_id);
+  if (!botAccountId) return null;
+
+  let conversationId;
+  if (conversationType === "group") {
+    conversationId = toPlatformId(payload.group_id);
+    if (!conversationId) return null;
+  } else {
+    // NapCat 不同版本对 message_sent 私聊目标的字段不一致：优先 target_id，
+    // 退回 user_id；如果退回值是 bot 自己则无法证明目标，直接丢弃。
+    conversationId = firstPlatformId(payload.target_id, payload.user_id);
+    if (!conversationId || conversationId === botAccountId) return null;
+  }
+
+  const { occurredAt, originalTimestamp } = normalizeOccurredAt(
+    payload.time,
+    context.receivedAt,
+  );
+
+  return {
+    route: {
+      platform: "onebot",
+      namespace: context.namespace,
+      botAccountId,
+      conversationType,
+      conversationId,
+    },
+    platformEventId: toPlatformId(payload.message_id),
+    kind: "message_sent",
+    direction: "out",
+    senderId: botAccountId,
+    text: "",
+    segments: [],
+    occurredAt,
+    receivedAt: context.receivedAt,
+    originalTimestamp,
+    replyToKey: null,
+    epoch: context.epoch,
+    sequence: context.sequence,
+    metadata: {
+      selfMessage: true,
+      messageSentType: normalizeLabel(payload.message_sent_type, "self"),
+      targetId: conversationId,
+    },
+  };
+}
+
+/**
+ * NapCat poke 扩展：谁拍了谁。只有目标明确时才产生事实；上层必须再
+ * 验证目标是本 bot、poker 不是 bot/自己、route 与权限门全部通过。
+ *
+ * @param {Record<string, any>} payload
+ * @param {{receivedAt:number, namespace:string, epoch:string, sequence:number}} context
+ * @returns {OneBotEvent|null}
+ */
+function normalizePokeNotice(payload, context) {
+  const botAccountId = toPlatformId(payload.self_id);
+  const senderId = firstPlatformId(payload.user_id, payload.sender_id);
+  const targetId = firstPlatformId(payload.target_id, payload.target);
+  if (!botAccountId || !senderId || !targetId) return null;
+
+  const groupId = toPlatformId(payload.group_id);
+  const conversationType = groupId ? "group" : "private";
+  const { occurredAt, originalTimestamp } = normalizeOccurredAt(
+    payload.time,
+    context.receivedAt,
+  );
+
+  return {
+    route: {
+      platform: "onebot",
+      namespace: context.namespace,
+      botAccountId,
+      conversationType,
+      conversationId: groupId ?? senderId,
+    },
+    platformEventId: firstPlatformId(payload.notice_id, payload.message_id),
+    kind: "poke",
+    direction: "in",
+    senderId,
+    text: "",
+    segments: [],
+    occurredAt,
+    receivedAt: context.receivedAt,
+    originalTimestamp,
+    replyToKey: null,
+    epoch: context.epoch,
+    sequence: context.sequence,
+    metadata: {
+      noticeType: "poke",
+      operatorId: senderId,
+      targetId,
+      groupId,
     },
   };
 }

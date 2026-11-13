@@ -127,8 +127,9 @@ function normalizeCreatePlanInput(input) {
     if (!isRecord(unit.payload)) {
       return fail("INVALID_UNIT_PAYLOAD", `units[${ordinal}].payload 必须是普通对象`);
     }
-    // payload_json 是外发正文唯一权威。text/face/image 是当前真实支持的
-    // 语义单元；其他 kind 不猜测生产者的意图，直接拒绝。
+    // payload_json 是外发正文唯一权威。text/face/image 是聊天语义单元；
+    // poke/reaction 是受能力门控的平台轻互动，同样必须有真实尝试与回执；
+    // 其他 kind 不猜测生产者的意图，直接拒绝。
     if (unit.kind === "text") {
       if (typeof unit.payload.text !== "string") {
         return fail(
@@ -154,6 +155,32 @@ function normalizeCreatePlanInput(input) {
         return fail(
           "INVALID_UNIT_PAYLOAD",
           `units[${ordinal}].payload.dataUrl 必须是 data:image/ 数据地址`,
+        );
+      }
+    } else if (unit.kind === "poke") {
+      // 本地轻互动也走真实投递单元与平台回执；payload 只保留目标/范围，
+      // 不携带任何正文。
+      if (
+        !isNonEmptyString(unit.payload.targetId) ||
+        !["private", "group"].includes(unit.payload.scope)
+      ) {
+        return fail(
+          "INVALID_UNIT_PAYLOAD",
+          `units[${ordinal}].payload 需要 targetId 和 private/group scope`,
+        );
+      }
+      if (unit.payload.scope === "group" && !isNonEmptyString(unit.payload.groupId)) {
+        return fail(
+          "INVALID_UNIT_PAYLOAD",
+          `units[${ordinal}].payload 群聊 poke 需要 groupId`,
+        );
+      }
+    } else if (unit.kind === "reaction") {
+      // 表情回应只能指向已验证的平台消息 ID 与小范围 emoji ID。
+      if (!isNonEmptyString(unit.payload.messageId) || !isNonEmptyString(unit.payload.emojiId)) {
+        return fail(
+          "INVALID_UNIT_PAYLOAD",
+          `units[${ordinal}].payload 需要 messageId 和 emojiId`,
         );
       }
     } else {
@@ -270,6 +297,93 @@ export class DeliveryRepository {
       .prepare("SELECT 1 AS ok FROM routes WHERE id = ?")
       .get(routeId);
     return Boolean(row);
+  }
+
+  /**
+   * 平台回执关联：按完整 route + 真实平台消息 ID 查找本程序已发送的聊天
+   * 单元。只认 text/face/image，poke/reaction 不产生聊天消息 ID。
+   *
+   * @param {{routeId: string, platformMessageId: string}} query
+   * @returns {{unitId:string, planId:string, kind:string,
+   *   platformMessageId:string}|null}
+   */
+  findSentMessageUnitByPlatformId({ routeId, platformMessageId } = {}) {
+    if (!isNonEmptyString(routeId) || !isNonEmptyString(platformMessageId)) {
+      return null;
+    }
+    const row = this.#main()
+      .prepare(
+        `SELECT u.id AS unit_id, u.plan_id, u.kind, u.platform_message_id
+           FROM delivery_units u
+           JOIN delivery_plans p ON p.id = u.plan_id
+          WHERE p.route_id = ?
+            AND u.platform_message_id = ?
+            AND u.status = 'sent'
+            AND u.kind IN ('text', 'face', 'image')
+          ORDER BY u.rowid DESC
+          LIMIT 1`,
+      )
+      .get(routeId, platformMessageId);
+    if (!row) return null;
+    return {
+      unitId: row.unit_id,
+      planId: row.plan_id,
+      kind: row.kind,
+      platformMessageId: row.platform_message_id,
+    };
+  }
+
+  /**
+   * 该 route 上仍可能对应“本程序发送”的聊天单元：sending（平台回执尚未
+   * 到达）、unknown（真实结果未知），以及已 sent 但平台 ID 缺失的单元。
+   * 任一存在时，message_sent 不能断言是外部客户端发送。
+   *
+   * @param {string} routeId
+   * @returns {Array<{unitId:string, planId:string, kind:string, status:string}>}
+   */
+  listUnsettledMessageUnits(routeId) {
+    if (!isNonEmptyString(routeId)) return [];
+    const rows = this.#main()
+      .prepare(
+        `SELECT u.id AS unit_id, u.plan_id, u.kind, u.status
+           FROM delivery_units u
+           JOIN delivery_plans p ON p.id = u.plan_id
+          WHERE p.route_id = ?
+            AND u.kind IN ('text', 'face', 'image')
+            AND (
+              u.status IN ('sending', 'unknown')
+              OR (u.status = 'sent' AND u.platform_message_id IS NULL)
+            )
+          ORDER BY u.rowid DESC`,
+      )
+      .all(routeId);
+    return rows.map((row) => ({
+      unitId: row.unit_id,
+      planId: row.plan_id,
+      kind: row.kind,
+      status: row.status,
+    }));
+  }
+
+  /**
+   * 该 route 上最早一条聊天消息计划的时间。用于判断一条 message_sent
+   * 是否发生在消息发送账本开始覆盖之前（例如 G1 首次绑定回执）。
+   *
+   * @param {string} routeId
+   * @returns {number|null} UTC 毫秒
+   */
+  earliestMessagePlanCreatedAt(routeId) {
+    if (!isNonEmptyString(routeId)) return null;
+    const row = this.#main()
+      .prepare(
+        `SELECT MIN(p.created_at) AS first_at
+           FROM delivery_plans p
+           JOIN delivery_units u ON u.plan_id = p.id
+          WHERE p.route_id = ?
+            AND u.kind IN ('text', 'face', 'image')`,
+      )
+      .get(routeId);
+    return Number.isFinite(row?.first_at) ? row.first_at : null;
   }
 
   /**

@@ -27,6 +27,12 @@ import {
 import { maxUnitsFor } from "./gateway/expression-plan.js";
 import { createCorrectionCoordinator } from "./gateway/correction.js";
 import { appendDeliveredCorrection } from "./gateway/commit.js";
+import { createLocalInteractionService } from "./gateway/interactions.js";
+import {
+  createMessageSentHandler,
+  createSentMessageRegistry,
+} from "./gateway/self-message.js";
+import { createRouteTakeoverService } from "./gateway/takeover.js";
 import { Engine } from "./engine.js";
 import { createCapabilityHost } from "./extensions/host.js";
 import { FollowUpScheduler } from "./follow-up.js";
@@ -1240,6 +1246,15 @@ async function main() {
     canCollect: (event) => {
       const route = event?.route ?? event?.fact?.route;
       if (route?.platform === "local") return true;
+      // 可核验 external_self 只登记平台事件信封（正文为空、无用户文本），
+      // 用于来源追溯；程序自身回声不登记，避免重复 assistant 事实。
+      if (
+        event?.kind === "message_sent" &&
+        event?.metadata?.selfMessage === true &&
+        event?.direction === "out"
+      ) {
+        return true;
+      }
       return canCollectEvent(getConfig(), event);
     },
   });
@@ -1656,6 +1671,16 @@ async function main() {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  // 发送前/发送中统一重查接管状态：只看当前完整 route 的 activity mode。
+  async function routeInTakeover(event) {
+    if (event?.channel === "local") return false;
+    const routeId = routeIdForEvent(event);
+    const tracker = activityRef.current;
+    if (!routeId || !tracker) return true;
+    const state = await tracker.get(routeId);
+    return !state?.ok || state.value?.mode === "takeover";
+  }
+
   replyFlow = createReplyFlow({
     getConfig,
     engine: runtimeEngine,
@@ -1666,14 +1691,7 @@ async function main() {
     governance: { hub, gate, sources },
     readGate,
     logger,
-    isTakeover: async (event) => {
-      if (event?.channel === "local") return false;
-      const routeId = routeIdForEvent(event);
-      const tracker = activityRef.current;
-      if (!routeId || !tracker) return true;
-      const state = await tracker.get(routeId);
-      return !state?.ok || state.value?.mode === "takeover";
-    },
+    isTakeover: routeInTakeover,
     runPassive: (event, work) =>
       // 本机网页聊天不经过平台被动入口，Engine 自身也跳过 stage3；不要为
       // 它虚构 passive 候选或占用真实 route 槽。
@@ -1692,6 +1710,10 @@ async function main() {
             work,
           ),
   });
+  // 进程内真实回执登记：覆盖 route 尚未登记、没有持久 attempt 的控制面
+  // 发送（G1），并处理“回声先于 RPC 回执”的短暂窗口。
+  const sentRegistry = createSentMessageRegistry();
+
   const binding = new BindingService(identity);
   const bindingRouter = new BindingCommandRouter({
     binding,
@@ -1701,6 +1723,7 @@ async function main() {
     logger,
     queue: delivery,
     journal,
+    registry: sentRegistry,
   });
   const chatService = new LocalChatService({
     engine: runtimeEngine,
@@ -1762,6 +1785,42 @@ async function main() {
     logger,
   });
 
+  const routeTakeover = createRouteTakeoverService({
+    getActivity: () => activityRef.current,
+    journal,
+    queue: delivery,
+    batcher,
+    cancelCorrections: (scope) => replyFlow.cancelCorrections(scope),
+    getConfig,
+    logger,
+  });
+
+  const messageSent = createMessageSentHandler({
+    journal,
+    registry: sentRegistry,
+    ingress,
+    takeover: routeTakeover,
+    logger,
+  });
+
+  const interactions = createLocalInteractionService({
+    getConfig,
+    journal,
+    queue: delivery,
+    isTakeover: routeInTakeover,
+    isDebugActive: (event) => {
+      const route = routeForEvent(event);
+      return route ? Boolean(debugSessions.capture(route)) : false;
+    },
+    isRouteBlocked: (routeId) => hub.isRouteBlocked(routeId),
+    isSourceCurrent: async (event) => {
+      const ids = eventSourceIds(event);
+      if (!ids.length) return false;
+      return readGate.isCurrentForEventIds(ids);
+    },
+    logger,
+  });
+
   // 入站消息同时记入 hub ActivityService（care/takeover/夜间联系的真实来源）。
   // 按 eventId 幂等；没有合法 sourceKey/route 时明确跳过，不伪造来源。
   async function noteStage3User(event) {
@@ -1815,6 +1874,56 @@ async function main() {
       safeLog(logger, "debug", "recall perception", decision);
       return { status: "handled", recall: handled.value.status };
     }
+    if (event?.fact?.kind === "message_sent") {
+      // 本程序/本账号发送回声：先归类，绝不作为新的用户指令或聊天轮次。
+      let outcome;
+      try {
+        outcome = await messageSent.handle({ adapter, event });
+      } catch (error) {
+        safeLog(logger, "warn", "message_sent handling failed", error);
+        return { status: "handled", selfMessage: "uncertain", reason: "handler_failed" };
+      }
+      const acceptedEventId = outcome?.ingress?.eventId ?? null;
+      if (acceptedEventId) await markProcessed(acceptedEventId, "handled");
+      return outcome;
+    }
+    if (event?.fact?.kind === "poke") {
+      // poke 不是聊天消息：能采集则登记事实；采集门拒绝仍可按真实 route
+      // 互动（是否允许由本地轻互动服务按同一名单/暂停/接管门复核）。
+      let pokeEvent = event;
+      try {
+        const accepted = await ingress.accept(event.fact);
+        if (!accepted?.ok) {
+          safeLog(logger, "warn", "poke ingress rejected", accepted?.message);
+          return { status: "failed" };
+        }
+        if (accepted.value.status === "duplicate") return { status: "duplicate" };
+        if (accepted.value.status === "accepted") {
+          pokeEvent = {
+            ...event,
+            ledgerEventId: accepted.value.eventId,
+            sourceEventIds: [accepted.value.eventId],
+          };
+        }
+      } catch (error) {
+        safeLog(logger, "warn", "poke ingress failed", error);
+        return { status: "failed" };
+      }
+      let interaction;
+      try {
+        interaction = await interactions.handlePoke({ adapter, event: pokeEvent });
+      } catch (error) {
+        safeLog(logger, "warn", "local poke interaction failed", error);
+        interaction = { status: "failed", code: error?.code ?? "INTERACTION_FAILED" };
+      }
+      if (pokeEvent.ledgerEventId) {
+        await markProcessed(
+          pokeEvent.ledgerEventId,
+          interaction.status === "sent" ? "handled" : "suppressed",
+        );
+      }
+      return { status: "handled", interaction };
+    }
     if (event?.fact?.kind === "message" && event.fact.direction === "in") {
       const bindingMatch = bindingRouter.match(event);
       if (bindingMatch) {
@@ -1866,6 +1975,11 @@ async function main() {
           safeLog(logger, "warn", "inbound source observe failed", observed.message);
           return { status: "failed" };
         }
+        // 明确 @ 本 bot 的群消息可有一次本地表情回应；不阻塞正常聊天，
+        // 真实调用仍走 delivery plan/attempt 与能力声明。
+        void interactions.handleMessage({ adapter, event }).catch((error) => {
+          safeLog(logger, "warn", "local reaction interaction failed", error);
+        });
       }
       const gateConfig = getConfig();
       const restrictedSupport = restrictedLocalSupportDanger(event, gateConfig);
