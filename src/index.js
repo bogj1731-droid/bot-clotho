@@ -80,6 +80,7 @@ import {
 import { IngressService } from "./hub/ingress.js";
 import { LocalChatService } from "./hub/local-chat.js";
 import { FirstContactCoordinator } from "./hub/scenarios/first-contact.js";
+import { GroupParticipationCoordinator } from "./hub/scenarios/group-participation.js";
 import {
   canCollectEvent,
   canCollectTrustedNotice,
@@ -206,7 +207,18 @@ export function createReplyFlow({
   function conversationAllowed(event, policy) {
     const allowedUsers = Array.isArray(policy?.allowedUsers) ? policy.allowedUsers : [];
     const allowedGroups = Array.isArray(policy?.allowedGroups) ? policy.allowedGroups : [];
-    if (allowedUsers.length && !allowedUsers.includes(event.userId)) return false;
+    // 主动群冒泡/模板的 synthetic fact 以 bot 自身发出，没有“用户”可查；
+    // 对应用户名单由场景在候选生成时按真实 actor 检查。这里仍保留群名单。
+    const selfOutbound =
+      event?.fact?.direction === "out" &&
+      event?.fact?.metadata?.selfMessage === true;
+    if (
+      !selfOutbound &&
+      allowedUsers.length &&
+      !allowedUsers.includes(event.userId)
+    ) {
+      return false;
+    }
     if (
       event.scope === "group" &&
       allowedGroups.length &&
@@ -1575,6 +1587,7 @@ async function main() {
   let autonomy = null;
   let idleExit = null;
   let replyFlow = null;
+  let groupParticipation = null;
   const followUp = new FollowUpScheduler({
     getConfig,
     state: chatExit.state,
@@ -1588,7 +1601,11 @@ async function main() {
     isReady: () => onebot.status().ready === true,
     requireRoute: true,
     onTick: async () => {
-      await Promise.allSettled([autonomy?.tick(), idleExit?.tick()]);
+      await Promise.allSettled([
+        autonomy?.tick(),
+        idleExit?.tick(),
+        groupParticipation?.tick(),
+      ]);
     },
     logger,
   });
@@ -1780,6 +1797,33 @@ async function main() {
       `初见生命周期恢复失败：${firstContactInit?.message ?? firstContactInit?.code}`,
     );
   }
+  // 群参与：只观察已合法 collection 的群消息；默认全关，候选低优先，
+  // 发送复用同一 Stage3/ActionService/gateway，不新增正文库或第二时钟。
+  groupParticipation = new GroupParticipationCoordinator({
+    getConfig,
+    getPersona: () =>
+      loadPersonaSnapshot({
+        config: getConfig(),
+        warn: (message) => safeLog(logger, "warn", message),
+      }),
+    stage3: stage3State.instance,
+    readGate,
+    governance: hub,
+    activity: stage3Activity,
+    store,
+    deliver: (args) =>
+      replyFlow.deliverPreparedPlan(onebot, args.event, args.reply, {
+        plan: args.plan,
+        access: args.access,
+        sourceEventIds: args.sourceEventIds,
+        inputVersion: args.inputVersion,
+        accessVersion: args.accessVersion,
+        signal: args.signal,
+        beforeSend: args.beforeSend,
+        onStatus: args.onStatus,
+      }),
+    logger,
+  });
   // 进程内真实回执登记：覆盖 route 尚未登记、没有持久 attempt 的控制面
   // 发送（G1），并处理“回声先于 RPC 回执”的短暂窗口。
   const sentRegistry = createSentMessageRegistry();
@@ -2002,6 +2046,11 @@ async function main() {
         safeLog(logger, "warn", "first contact handling failed", error);
         return { status: "failed" };
       }
+      try {
+        groupParticipation?.observeLifecycle(noticeEvent.fact);
+      } catch (error) {
+        safeLog(logger, "warn", "group lifecycle handling failed", error);
+      }
       await markProcessed(
         noticeEvent.ledgerEventId,
         outcome?.ok && outcome.value?.status !== "failed"
@@ -2116,6 +2165,17 @@ async function main() {
         void interactions.handleMessage({ adapter, event }).catch((error) => {
           safeLog(logger, "warn", "local reaction interaction failed", error);
         });
+        // 群参与只观察已由 ingress/observeInbound 登记来源的合法消息；
+        // 必须在普通互动资格提前 return 之前，否则未 @ 的合法采集永远
+        // 到不了本地统计。观察本身不发送、不调用模型、不阻塞消息。
+        try {
+          groupParticipation?.observe(event, {
+            sourceKey: observed.value.key,
+            sourceEventId: ledgerEventId,
+          });
+        } catch (error) {
+          safeLog(logger, "warn", "group participation observe failed", error);
+        }
       }
       const gateConfig = getConfig();
       const restrictedSupport = restrictedLocalSupportDanger(event, gateConfig);
@@ -2347,10 +2407,13 @@ async function main() {
       qzone.stop(),
     ]);
     await Promise.allSettled([...inflightEvents.values()]);
-    // 先停初见等待 timer；已 started 的真实发送仍由 stage3 等待 settle。
+    // 先停初见/群参与的等待候选；已 started 的真实发送仍由 stage3 等待
+    // settle，不在关闭时伪造取消。
+    await groupParticipation?.close();
     firstContact.close();
     await stage3.close();
     await firstContact.drain();
+    await groupParticipation?.drain();
     await debugSessions.close();
     if (actions) await actions.close();
     await Promise.allSettled([

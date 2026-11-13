@@ -262,6 +262,63 @@ export function canFirstContactEvent(config, event) {
 }
 
 /**
+ * 合法采集是否覆盖该 route。
+ *
+ * 只回答“当前 collection 是否允许采集这条群消息”，不授予互动、历史
+ * 或主动场景资格；群参与场景用它确认候选来源仍在采集范围内。
+ *
+ * @param {object} config 已校验配置（或合成配置）
+ * @param {object} route 五元组
+ * @returns {boolean}
+ */
+export function collectionAllowsRoute(config, route) {
+  if (!isPlainObject(config)) return false;
+  if (!validRoute(route)) return false;
+  const collection = readCollection(config);
+  if (collection === null || collection.enabled !== true) return false;
+  if (collection.routeKeys.size === 0) return false;
+  return collection.routeKeys.has(safeRouteKey(route));
+}
+
+/**
+ * 群参与场景资格：只信任由内部场景入口构造的 synthetic fact。
+ *
+ * 未 @ 的群主动候选必须同时满足：显式 groupParticipation 开关、对应
+ * interest/bubble 子开关、collection 覆盖该 route、未暂停，且事件带内部
+ * 标记、fact 方向为 out、发送者是当前 bot 自身、带 selfMessage 元数据。
+ * 用户载荷无法伪造 mentionedSelf 或本标记；collection 本身仍不授予互动。
+ *
+ * @param {object} config 已校验配置（或合成配置）
+ * @param {object} event synthetic event（.fact 为内部构造）
+ * @returns {boolean}
+ */
+export function canGroupParticipationEvent(config, event) {
+  if (!isPlainObject(config)) return false;
+  if (!isPlainObject(event)) return false;
+  const fact = resolveFact(event);
+  if (!fact || !validRoute(fact.route)) return false;
+  if (fact.route.conversationType !== "group") return false;
+  if (fact.kind !== "message" || fact.direction !== "out") return false;
+  if (fact.metadata?.selfMessage !== true) return false;
+  if (fact.senderId !== fact.route.botAccountId) return false;
+
+  const marker = event.groupParticipation;
+  if (!isPlainObject(marker)) return false;
+  if (marker.source !== "group_participation") return false;
+  if (marker.kind !== "interest" && marker.kind !== "bubble") return false;
+  if (event.interactionEligible === true) return false;
+
+  if (policyOf(config).paused === true) return false;
+  const settings = isPlainObject(config.groupParticipation)
+    ? config.groupParticipation
+    : {};
+  if (settings.enabled !== true) return false;
+  if (marker.kind === "interest" && settings.interestReply !== true) return false;
+  if (marker.kind === "bubble" && settings.bubble !== true) return false;
+  return collectionAllowsRoute(config, fact.route);
+}
+
+/**
  * 互动门：原 policy（含 paused）与 @ 规则；collection 不授予互动资格。
  * 只有真实入站 message 或明确拍向本 bot 的真实 poke 才可能互动；
  * recall/self/bot/未@群等事实不互动，poke 不伪造 message 语义。

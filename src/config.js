@@ -89,6 +89,29 @@ export const firstContactDefaults = Object.freeze({
   groupGreeting: false,
 });
 
+/**
+ * 群参与（未 @ 的有限兴趣接话 / 安静冒泡）：默认全关。
+ *
+ * 只消费已通过 collection 授权并登记的群消息；统计窗口与样本数有界，
+ * 不保存正文、不扫描成员。purposes 可把 routeKey 或 groupId 标成
+ * chat/work/quiet；显式 work/quiet 优先于本地启发式。
+ */
+export const groupParticipationDefaults = Object.freeze({
+  enabled: false,
+  interestReply: false,
+  bubble: false,
+  purposes: Object.freeze({}),
+  windowSeconds: 600,
+  maxSamples: 200,
+  minHumanMessages: 3,
+  botShareLimit: 0.5,
+  interestCooldownMinutes: 60,
+  interestMaxPerDay: 3,
+  bubbleQuietMinutes: 5,
+  bubbleCooldownMinutes: 120,
+  bubbleMaxPerDay: 2,
+});
+
 export const conversationStateDefaults = Object.freeze({
   enabled: true,
   reviewEnabled: true,
@@ -219,6 +242,10 @@ export const defaultConfig = deepFreeze({
     quietHours: { ...followUpDefaults.quietHours },
   },
   firstContact: { ...firstContactDefaults },
+  groupParticipation: {
+    ...groupParticipationDefaults,
+    purposes: { ...groupParticipationDefaults.purposes },
+  },
   conversationState: { ...conversationStateDefaults },
   userUnderstanding: { ...userUnderstandingDefaults },
   chat: { qualityMode: "cost" },
@@ -345,6 +372,87 @@ function validateCollection(collection) {
     throw new TypeError("collection.routes 必须是数组");
   }
   collection.routes.forEach(assertCollectionRoute);
+}
+
+const GROUP_PARTICIPATION_PURPOSES = new Set(["chat", "work", "quiet"]);
+
+function validateGroupParticipation(settings) {
+  if (!isPlainObject(settings)) {
+    throw new TypeError("groupParticipation 必须是对象");
+  }
+  for (const key of Object.keys(settings)) {
+    if (
+      ![
+        "enabled",
+        "interestReply",
+        "bubble",
+        "purposes",
+        "windowSeconds",
+        "maxSamples",
+        "minHumanMessages",
+        "botShareLimit",
+        "interestCooldownMinutes",
+        "interestMaxPerDay",
+        "bubbleQuietMinutes",
+        "bubbleCooldownMinutes",
+        "bubbleMaxPerDay",
+      ].includes(key)
+    ) {
+      throw new TypeError(`groupParticipation 不支持字段 ${key}`);
+    }
+  }
+  for (const key of ["enabled", "interestReply", "bubble"]) {
+    if (typeof settings[key] !== "boolean") {
+      throw new TypeError(`groupParticipation.${key} 必须是布尔值`);
+    }
+  }
+  if (!isPlainObject(settings.purposes)) {
+    throw new TypeError("groupParticipation.purposes 必须是对象");
+  }
+  const purposeKeys = Object.keys(settings.purposes);
+  if (purposeKeys.length > 200) {
+    throw new TypeError("groupParticipation.purposes 最多 200 条");
+  }
+  for (const key of purposeKeys) {
+    if (!key.trim() || key.length > 500) {
+      throw new TypeError(
+        "groupParticipation.purposes 的键必须是 1..500 字符的非空字符串",
+      );
+    }
+    if (!GROUP_PARTICIPATION_PURPOSES.has(settings.purposes[key])) {
+      throw new TypeError(
+        "groupParticipation.purposes 的值必须是 chat、work 或 quiet",
+      );
+    }
+  }
+  for (const [key, min, max] of [
+    ["windowSeconds", 60, 1800],
+    ["maxSamples", 20, 500],
+    ["minHumanMessages", 1, 20],
+    ["interestCooldownMinutes", 0, 1440],
+    ["interestMaxPerDay", 0, 10],
+    ["bubbleQuietMinutes", 1, 120],
+    ["bubbleCooldownMinutes", 5, 1440],
+    ["bubbleMaxPerDay", 0, 10],
+  ]) {
+    if (
+      !Number.isInteger(settings[key]) ||
+      settings[key] < min ||
+      settings[key] > max
+    ) {
+      throw new TypeError(
+        `groupParticipation.${key} 必须是 ${min}..${max} 的整数`,
+      );
+    }
+  }
+  if (
+    typeof settings.botShareLimit !== "number" ||
+    !Number.isFinite(settings.botShareLimit) ||
+    settings.botShareLimit < 0 ||
+    settings.botShareLimit > 1
+  ) {
+    throw new TypeError("groupParticipation.botShareLimit 必须在 0..1 之间");
+  }
 }
 
 const BUDGET_PRICE_FIELDS = Object.freeze([
@@ -592,6 +700,7 @@ function validateConfig(config) {
     "webSearch",
     "followUp",
     "firstContact",
+    "groupParticipation",
     "conversationState",
     "userUnderstanding",
     "chat",
@@ -981,6 +1090,7 @@ function validateConfig(config) {
   ) {
     throw new TypeError("firstContact.ttlMinutes 必须是 1..120 的整数");
   }
+  validateGroupParticipation(config.groupParticipation);
   if (!isPlainObject(config.conversationState)) {
     throw new TypeError("conversationState 必须是对象");
   }

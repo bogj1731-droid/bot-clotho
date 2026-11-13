@@ -2,7 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
 import { routeKey } from "../core/keys.js";
-import { canFirstContactEvent, canInteractEvent } from "./runtime-policy.js";
+import {
+  canFirstContactEvent,
+  canGroupParticipationEvent,
+  canInteractEvent,
+} from "./runtime-policy.js";
 import {
   classifySupport,
   decideSupport,
@@ -36,6 +40,7 @@ const WORK_TYPES = Object.freeze([
   "sticker",
   "interaction",
   "first_contact",
+  "group_participation",
 ]);
 
 const REPLY_TYPES = new Set([
@@ -778,19 +783,21 @@ export class Stage3Hub {
           interactionAllowed =
             type === "first_contact"
               ? canFirstContactEvent(config, origin.event) === true
-              : canInteractEvent(config, origin.event) === true;
+              : type === "group_participation"
+                ? canGroupParticipationEvent(config, origin.event) === true
+                : canInteractEvent(config, origin.event) === true;
         } catch {
           interactionAllowed = false;
         }
       }
       // 初见只用本地纯文本模板，不调用模型；不因 demo/API key 缺失或
       // 模型预算耗尽而阻断，也不占用一次生成预算。
-      const providerAvailable =
-        type === "first_contact"
-          ? true
-          : config.demo !== true && Boolean(config.ai?.apiKey);
-      const budgetAvailable =
-        type === "first_contact" ? true : await this.#budgetAvailable();
+      const templateOnly =
+        type === "first_contact" || type === "group_participation";
+      const providerAvailable = templateOnly
+        ? true
+        : config.demo !== true && Boolean(config.ai?.apiKey);
+      const budgetAvailable = templateOnly ? true : await this.#budgetAvailable();
       const assessmentLevel = assessment.level;
       const decision = decideSupport({
         assessment,
@@ -822,9 +829,14 @@ export class Stage3Hub {
       // rhythm/quiet 处理，这里不重复判夜。轻互动按“正常动作”同样受作息门，
       // 但不生成任何 AI 文本。
       if (
-        ["passive", "continuation", "exit", "interaction", "first_contact"].includes(
-          type,
-        )
+        [
+          "passive",
+          "continuation",
+          "exit",
+          "interaction",
+          "first_contact",
+          "group_participation",
+        ].includes(type)
       ) {
         const night = await this.#sleepState(origin, config);
         if (night.sleeping) {
@@ -957,7 +969,9 @@ export class Stage3Hub {
       return "continuation";
     }
     if (type === "followup") return "followup";
-    if (type === "first_contact") return "proactive";
+    if (type === "first_contact" || type === "group_participation") {
+      return "proactive";
+    }
     if (
       type === "autonomy" ||
       type === "qzone_publish" ||
