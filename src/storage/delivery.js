@@ -14,8 +14,13 @@ import { randomUUID } from "node:crypto";
 
 import { fail, ok } from "../core/contracts.js";
 import { routeFromConversationKey } from "../core/conversation.js";
+import { routeKey } from "../core/keys.js";
 
 const AUDIT_JOB_KIND = "delivery_audit";
+// 已知聊天消息单元：text/face/image 是阶段5表达计划；sticker 是阶段5之前
+// 旧表情消费者留下、仍以文本主体记账的聊天发送。poke/reaction 是轻互动，
+// 不产生平台聊天消息 ID，因此不能参与自消息回声判定。
+const CHAT_MESSAGE_KINDS_SQL = "'text', 'face', 'image', 'sticker'";
 const AUDIT_STATUSES = new Set(["sent", "failed", "unknown"]);
 const AUDIT_KINDS = Object.freeze({
   sent: "delivery_sent",
@@ -300,8 +305,50 @@ export class DeliveryRepository {
   }
 
   /**
+   * 幂等登记最小 route 元数据，供早于普通入站的控制面回复落持久 attempt。
+   *
+   * 只写 routes 表的平台/命名空间/账号/会话五元组，不创建身份、不采集事件、
+   * 不触碰正文；route 已存在时直接返回，绝不覆盖既有记录。登记失败时调用方
+   * 不得在账本之外外发。
+   *
+   * @param {import("../core/contracts.js").Route} route
+   * @returns {Promise<{ok: true, value: {routeId: string, created: boolean}}
+   *   | {ok: false, code: string, retryable: boolean, message: string}>}
+   */
+  async ensureRoute(route) {
+    let routeId;
+    try {
+      routeId = routeKey(route);
+    } catch (error) {
+      return fail("INVALID_ROUTE", error.message);
+    }
+    return this.#storage.withWriteBarrier(() =>
+      this.#storage.transaction((db) => {
+        const existing = db
+          .prepare("SELECT 1 AS present FROM routes WHERE id = ?")
+          .get(routeId);
+        if (existing) return ok({ routeId, created: false });
+        db.prepare(
+          `INSERT INTO routes (
+             id, platform, namespace, bot_account_id, kind, external_id, enabled
+           ) VALUES (?, ?, ?, ?, ?, ?, 1)`,
+        ).run(
+          routeId,
+          route.platform,
+          route.namespace,
+          route.botAccountId,
+          route.conversationType,
+          route.conversationId,
+        );
+        return ok({ routeId, created: true });
+      }),
+    );
+  }
+
+  /**
    * 平台回执关联：按完整 route + 真实平台消息 ID 查找本程序已发送的聊天
-   * 单元。只认 text/face/image，poke/reaction 不产生聊天消息 ID。
+   * 单元。只认聊天消息 kind（text/face/image 与 legacy sticker），
+   * poke/reaction 不产生聊天消息 ID。
    *
    * @param {{routeId: string, platformMessageId: string}} query
    * @returns {{unitId:string, planId:string, kind:string,
@@ -319,7 +366,7 @@ export class DeliveryRepository {
           WHERE p.route_id = ?
             AND u.platform_message_id = ?
             AND u.status = 'sent'
-            AND u.kind IN ('text', 'face', 'image')
+            AND u.kind IN (${CHAT_MESSAGE_KINDS_SQL})
           ORDER BY u.rowid DESC
           LIMIT 1`,
       )
@@ -349,7 +396,7 @@ export class DeliveryRepository {
            FROM delivery_units u
            JOIN delivery_plans p ON p.id = u.plan_id
           WHERE p.route_id = ?
-            AND u.kind IN ('text', 'face', 'image')
+            AND u.kind IN (${CHAT_MESSAGE_KINDS_SQL})
             AND (
               u.status IN ('sending', 'unknown')
               OR (u.status = 'sent' AND u.platform_message_id IS NULL)
@@ -380,7 +427,7 @@ export class DeliveryRepository {
            FROM delivery_plans p
            JOIN delivery_units u ON u.plan_id = p.id
           WHERE p.route_id = ?
-            AND u.kind IN ('text', 'face', 'image')`,
+            AND u.kind IN (${CHAT_MESSAGE_KINDS_SQL})`,
       )
       .get(routeId);
     return Number.isFinite(row?.first_at) ? row.first_at : null;

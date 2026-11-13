@@ -45,6 +45,7 @@ export function reactionEmojiFor(messageId) {
  * @param {(event: object) => boolean} [deps.isDebugActive]
  * @param {(routeId: string) => boolean} [deps.isRouteBlocked]
  * @param {(event: object) => Promise<boolean>} [deps.isSourceCurrent]
+ * @param {(options: object, work: Function) => Promise<any>} [deps.runWork]
  * @param {() => number} [deps.now]
  * @param {object} [deps.logger]
  */
@@ -56,11 +57,15 @@ export function createLocalInteractionService({
   isDebugActive = () => false,
   isRouteBlocked = () => false,
   isSourceCurrent = async () => false,
+  runWork = null,
   now = Date.now,
   logger = console,
 } = {}) {
   if (typeof getConfig !== "function") {
     throw new TypeError("local interactions need getConfig");
+  }
+  if (runWork !== null && typeof runWork !== "function") {
+    throw new TypeError("runWork 必须是函数或 null");
   }
 
   const lastRun = new Map();
@@ -93,7 +98,32 @@ export function createLocalInteractionService({
     return null;
   }
 
-  async function runPlan({ adapter, event, routeId, planId, unit, invoke }) {
+  function stage3Outcome(error) {
+    switch (error?.code) {
+      case "STAGE3_SLEEP":
+        return { status: "skipped", reason: "sleep" };
+      case "STAGE3_CANCELLED":
+        return { status: "cancelled" };
+      case "STAGE3_STALE":
+        return { status: "duplicate", reason: "duplicate" };
+      case "STAGE3_NO_ROUTE":
+        return { status: "skipped", reason: "invalid_route" };
+      case "STAGE3_BLOCKED":
+        return { status: "skipped", reason: "interaction_not_allowed" };
+      default:
+        return null;
+    }
+  }
+
+  async function runPlan({
+    adapter,
+    event,
+    routeId,
+    planId,
+    unit,
+    invoke,
+    dedupeKey,
+  }) {
     if (!journal || !queue) {
       return { status: "unavailable", reason: "delivery_accounting_unavailable" };
     }
@@ -101,7 +131,9 @@ export function createLocalInteractionService({
       return { status: "unavailable", reason: "capability_missing" };
     }
 
-    const run = async (signal) => {
+    // 真实发送与记账必须走既有 delivery 队列；Hub 槽在队列外层获取，
+    // 避免“Hub 槽等队列、队列等 Hub 槽”的互相等待。
+    const execute = async (signal) => {
       if (signal?.aborted) return { status: "cancelled" };
       const early = blockedByGates(event, routeId);
       if (early) return { status: "skipped", reason: early };
@@ -173,8 +205,32 @@ export function createLocalInteractionService({
       }
     };
 
+    const queued = () => queue.enqueue(deliveryKeyFor(event), { run: execute });
+
+    const guarded = async () => {
+      if (typeof runWork !== "function") return queued();
+      try {
+        return await runWork(
+          {
+            type: "interaction",
+            event,
+            route: event?.fact?.route ?? null,
+            sourceEventIds: eventSourceIds(event),
+            collectionAllowed: true,
+            dedupeKey,
+          },
+          async () => queued(),
+        );
+      } catch (error) {
+        const mapped = stage3Outcome(error);
+        if (mapped) return mapped;
+        logger?.warn?.("local interaction hub failed", error?.code ?? "");
+        return { status: "failed", code: error?.code ?? "INTERACTION_FAILED" };
+      }
+    };
+
     try {
-      return await queue.enqueue(deliveryKeyFor(event), { run });
+      return await guarded();
     } catch (error) {
       if (error?.code === "CANCELLED") return { status: "cancelled" };
       logger?.warn?.("local interaction failed", error?.code ?? "");
@@ -220,21 +276,19 @@ export function createLocalInteractionService({
       return { status: "skipped", reason: "route_not_registered" };
     }
 
-    // poke 不是 message；把“直接拍本 bot”视为明确的入站互动来源，
-    // 其余暂停/名单/群策略仍由 canInteractEvent 按真实事实评估。
-    const probe = {
-      ...event,
-      fact: {
-        ...fact,
-        kind: "message",
-        direction: "in",
-        metadata: {
-          ...fact.metadata,
-          mentionedSelf: fact.route.conversationType === "group" ? true : fact.metadata?.mentionedSelf,
-        },
-      },
-    };
-    if (!canInteractEvent(config, probe)) {
+    const sourceIds = eventSourceIds(event);
+    if (!sourceIds.length) {
+      return { status: "skipped", reason: "source_not_registered" };
+    }
+    const eventId = String(
+      event?.ledgerEventId ?? fact.platformEventId ?? sourceIds[0] ?? "",
+    );
+    if (!eventId) {
+      return { status: "skipped", reason: "missing_event_id" };
+    }
+
+    // canInteractEvent 现已识别“真实拍向本 bot 的 poke”，不再伪造成 message。
+    if (!canInteractEvent(config, event)) {
       return { status: "skipped", reason: "interaction_not_allowed" };
     }
     const cooldownKey = `poke:${routeId}:${senderId}`;
@@ -257,8 +311,9 @@ export function createLocalInteractionService({
       adapter,
       event,
       routeId,
-      planId: `local_poke_${hashId(`${routeId}:${senderId}`)}`,
+      planId: `local_poke_${hashId(`${routeId}:${eventId}`)}`,
       unit,
+      dedupeKey: `interaction:poke:${eventId}`,
       invoke: async () => adapter.poke(event, senderId),
     });
   }
@@ -307,6 +362,7 @@ export function createLocalInteractionService({
     markRun(cooldownKey);
 
     const emojiId = reactionEmojiFor(messageId);
+    const eventId = String(event?.ledgerEventId ?? messageId);
     const unit = {
       kind: "reaction",
       payload: { messageId, emojiId },
@@ -317,6 +373,7 @@ export function createLocalInteractionService({
       routeId,
       planId: `local_reaction_${hashId(`${routeId}:${messageId}:${emojiId}`)}`,
       unit,
+      dedupeKey: `interaction:reaction:${eventId}`,
       invoke: async () => adapter.react(event, messageId, emojiId),
     });
   }

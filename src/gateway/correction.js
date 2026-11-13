@@ -22,29 +22,8 @@ import {
 import { classifySendFailure } from "./delivery.js";
 import { revertTypo } from "./typo.js";
 
-const DEFAULT_RECALL_TIMEOUT_MS = 15_000;
-
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function recallTimeoutError() {
-  const error = new Error("recall timed out");
-  error.code = "RECALL_TIMEOUT";
-  error.category = "network";
-  return error;
-}
-
-function withTimeout(promise, timeoutMs) {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
-  let timer = null;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(recallTimeoutError()), timeoutMs);
-    timer?.unref?.();
-  });
-  return Promise.race([promise, timeout]).finally(() => {
-    if (timer !== null) clearTimeout(timer);
-  });
 }
 
 function scopeMatches(plan, scope) {
@@ -72,7 +51,6 @@ export class CorrectionCoordinator {
   #deliver;
   #appendCorrected;
   #now;
-  #recallTimeoutMs;
   #pending = new Map();
   #seq = 0;
 
@@ -84,7 +62,6 @@ export class CorrectionCoordinator {
     deliver,
     appendCorrected = null,
     now = Date.now,
-    recallTimeoutMs = DEFAULT_RECALL_TIMEOUT_MS,
   } = {}) {
     if (typeof deliver !== "function") {
       throw new TypeError("CorrectionCoordinator 需要 deliver 函数");
@@ -99,7 +76,6 @@ export class CorrectionCoordinator {
     this.#deliver = deliver;
     this.#appendCorrected = appendCorrected;
     this.#now = now;
-    this.#recallTimeoutMs = recallTimeoutMs;
   }
 
   /** 新输入/debug 停止时取消尚未开始平台调用的纠正；在途调用不打断。 */
@@ -265,20 +241,17 @@ export class CorrectionCoordinator {
         return { status: "cancelled", reason: "new_input" };
       }
       entry.started = true;
-      const recallPromise = adapter.recall(event, sentUnit.platformMessageId);
+      // 真实撤回可能比任何本地预算都慢：这里只等 adapter transport 自己
+      // 的 settle/超时，不用外层 Promise.race 提前把“仍在途”伪称 unknown，
+      // 也绝不因本地计时先删 pending 而丢掉晚到的真实回执。
       try {
-        await withTimeout(recallPromise, this.#recallTimeoutMs);
+        await adapter.recall(event, sentUnit.platformMessageId);
         recallStatus = "recall_succeeded";
       } catch (error) {
-        if (error?.code === "RECALL_TIMEOUT") {
-          recallStatus = "recall_unknown";
-          recallCode = "RECALL_TIMEOUT";
-        } else {
-          recallStatus = classifySendFailure(error) === true
-            ? "recall_failed"
-            : "recall_unknown";
-          recallCode = error?.code ?? "RECALL_FAILED";
-        }
+        recallStatus = classifySendFailure(error) === true
+          ? "recall_failed"
+          : "recall_unknown";
+        recallCode = error?.code ?? "RECALL_FAILED";
       }
     } finally {
       this.#pending.delete(entryId);

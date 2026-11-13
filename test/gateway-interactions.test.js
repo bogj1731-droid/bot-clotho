@@ -592,6 +592,9 @@ test("本地轻互动：只处理明确指向本 bot 的事实，能力/冷却/�
       attachments: [],
       fact: pokeFact,
       interactionEligible: false,
+      // 轻互动只接受已由 ingress 采集、带 ledger/source 的真实事件。
+      ledgerEventId: "poke-event-1",
+      sourceEventIds: ["poke-event-1"],
     };
 
     const firstPoke = await local.handlePoke({ adapter, event: pokeEvent });

@@ -178,6 +178,7 @@ export function createReplyFlow({
   readGate = null,
   runPassive = null,
   isTakeover = null,
+  verifyResource = null,
 }) {
   if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
   if (!engine || typeof engine.handle !== "function") {
@@ -191,6 +192,9 @@ export function createReplyFlow({
   }
   if (typeof sleep !== "function") throw new TypeError("sleep 必须是函数");
   if (typeof random !== "function") throw new TypeError("random 必须是函数");
+  if (verifyResource !== null && typeof verifyResource !== "function") {
+    throw new TypeError("verifyResource 必须是函数或 null");
+  }
 
   function conversationAllowed(event, policy) {
     const allowedUsers = Array.isArray(policy?.allowedUsers) ? policy.allowedUsers : [];
@@ -445,6 +449,9 @@ export function createReplyFlow({
             }
           : null,
         onStatus: notify,
+        verifyResource: verifyResource
+          ? (unit) => verifyResource(unit, planAccess)
+          : null,
       });
     }
     if ((outcome?.sentSegments?.length ?? 0) > 0) {
@@ -608,6 +615,9 @@ export function createReplyFlow({
         }
       },
       onStatus: notify,
+      verifyResource: verifyResource
+        ? (unit) => verifyResource(unit, access ?? null)
+        : null,
       journal,
       routeId,
       sourceEventIds: resolvedSources,
@@ -1692,6 +1702,21 @@ async function main() {
     readGate,
     logger,
     isTakeover: routeInTakeover,
+    verifyResource: async (unit, access) => {
+      if (unit?.kind !== "image") return true;
+      const resourceId =
+        typeof unit.resource?.id === "string" ? unit.resource.id.trim() : "";
+      if (!resourceId) return false;
+      try {
+        const verified = await stickers.verifyResource({
+          id: resourceId,
+          access: access ?? null,
+        });
+        return verified?.ok === true;
+      } catch {
+        return false;
+      }
+    },
     runPassive: (event, work) =>
       // 本机网页聊天不经过平台被动入口，Engine 自身也跳过 stage3；不要为
       // 它虚构 passive 候选或占用真实 route 槽。
@@ -1818,6 +1843,17 @@ async function main() {
       if (!ids.length) return false;
       return readGate.isCurrentForEventIds(ids);
     },
+    // 轻互动必须作为真实 stage3 候选进入统一槽/动作与作息门；
+    // 未建立 Hub 时明确失败，不旁路本地直发。
+    runWork: async (options, work) => {
+      const hub = stage3State.instance;
+      if (!hub?.runWork) {
+        const error = new Error("stage3 hub unavailable");
+        error.code = "STAGE3_BLOCKED";
+        throw error;
+      }
+      return hub.runWork(options, work);
+    },
     logger,
   });
 
@@ -1888,8 +1924,8 @@ async function main() {
       return outcome;
     }
     if (event?.fact?.kind === "poke") {
-      // poke 不是聊天消息：能采集则登记事实；采集门拒绝仍可按真实 route
-      // 互动（是否允许由本地轻互动服务按同一名单/暂停/接管门复核）。
+      // poke 不是聊天消息：先按采集门登记真实事实，只有真正采集到
+      // ledger/source 的 poke 才能进入轻互动；未采集不洗白、不拍回。
       let pokeEvent = event;
       try {
         const accepted = await ingress.accept(event.fact);
@@ -1898,13 +1934,17 @@ async function main() {
           return { status: "failed" };
         }
         if (accepted.value.status === "duplicate") return { status: "duplicate" };
-        if (accepted.value.status === "accepted") {
-          pokeEvent = {
-            ...event,
-            ledgerEventId: accepted.value.eventId,
-            sourceEventIds: [accepted.value.eventId],
+        if (accepted.value.status === "not_collected") {
+          return {
+            status: "suppressed",
+            interaction: { status: "skipped", reason: "not_collected" },
           };
         }
+        pokeEvent = {
+          ...event,
+          ledgerEventId: accepted.value.eventId,
+          sourceEventIds: [accepted.value.eventId],
+        };
       } catch (error) {
         safeLog(logger, "warn", "poke ingress failed", error);
         return { status: "failed" };

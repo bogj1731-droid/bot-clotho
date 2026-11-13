@@ -1,16 +1,18 @@
-# 阶段5：表达、轻互动与真实送达（S5A/A1 + S5B/A2 + S5C/A3 + S5D/A4 完成范围）
+# 阶段5：表达、轻互动与真实送达（A1–A5完成）
 
 ## 当前状态（2026-11-13）
+
+阶段5代码、合成回归与文档完成；六个原生Flash max实例均已结束，预算6/6后用户明确仅原范围收尾，不加预算/代理/全量检查或第二review。F1–F6已定向修复并抽样验收，主会话未改业务代码；真实QQ/NapCat/付费AI/部署仍未验证。
 
 S5A 已完成 A1（有序表达单元与保护性本地格式化）及 A5 随批的“真实消费者消费 + 最小资源归一/拒绝”部分。真实 `Engine` 的主回复成功分支已经消费新模块：模型输出若是普通文本，就按单 text 计划本地格式化；若带可选 `[[alice-units]]` 信封，则按同一次生成给出的有序 text/face/image 单元生成可信计划。旧 `reply.text/faces/images` 保持兼容，`reply.expressionPlan` 是新接口。表情 claim 现在返回可信 `resource` 引用；裸 `send_image` URL 因没有既有可信解析边界而明确拒绝，不再进入旧发送器。
 
 S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯一 gateway 逐单元实际发送、逐单元核验、取消未开始单元，并按真实 sent/failed/unknown 结果写入既有 SQL 投递账本；Engine 原来的 assistant 投递提交实现已迁到唯一提交服务，`Engine.commitTurn/commitDeliveredTurn` 只做兼容转发。FollowUp、绑定控制与本机 HTTP 已在 S5B-CONSUMERS 中接入同一 gateway（见下节）。S5C 已完成 A3 的本批范围：普通闲聊的本地可逆错字、自身已发送消息的真实撤回、撤回成功后的来源/读路径失效与正确文本补发。S5D 已完成 A4 的本批范围：每平台/群私聊的 typing/recall/poke/reaction 能力声明、明确指向本 bot 的可信拍一拍回拍与群 @ 的有限本地 reaction、`message_sent` 安全关联与可核验外部客户端接管，并接入真实 listener/ingress 与既有 gateway/账本。真实 QQ/NapCat、付费 AI、服务启动与部署仍未验证。
 
-五个原生实例结束后，阶段末仅一次 `npm test` 为689/689（fail/cancel/skip=0），`npm run check`退出0。此为最终修复前证据；唯一新增边界核对确认F1/G1首次绑定缺attempt、F2撤回外层timeout提前结算、F3图片资源未逐unit复核、F4轻互动未过Hub统一门、F5回拍planId永久复用、F6旧sticker自消息漏匹配，尚待最后一次定向修复，不能据全绿就声称完整验收。以下为历史批次定向小测试，不可跨批相加；S5D新增单文件3/3另有子集124/124，自测“是否含新3”口径与命令清单不一致，父不合计两数。S5B 上游批次受影响子集 179/179 通过（含 6 项新增，既有 173 项）；S5B-CONSUMERS 另跑 7 个受影响文件 76/76（见下节）；S5C 新增 7 项撤回/错字测试，受影响子集 9 个文件 60/60；S5D 新增 3 项跨边界测试，受影响子集 13 个文件 124/124。这些批次不累加。12 个改动源码与新增测试的 `node --check` 通过；S5D 改动源码与新增测试的 `node --check` 另均通过。
+五个原生实例结束后，阶段末仅一次 `npm test` 为689/689（fail/cancel/skip=0），`npm run check`退出0。此为最终修复前证据；唯一新增边界核对确认F1/G1首次绑定缺attempt、F2撤回外层timeout提前结算、F3图片资源未逐unit复核、F4轻互动未过Hub统一门、F5回拍planId永久复用、F6旧sticker自消息漏匹配。随后 FINAL-FIXES 定向修复已落实六项（见下节），修后只跑直接受影响子集 9 个文件 88/88、新增定向文件 3/3已包含于88、不能另加，未再跑全量，不能据全绿就声称真实平台验收；全量 689/689 与 check 0 仍只描述修复前基线。以下为历史批次定向小测试，不可跨批相加；S5D新增单文件3/3另有子集124/124，自测“是否含新3”口径与命令清单不一致，父不合计两数。S5B 上游批次受影响子集 179/179 通过（含 6 项新增，既有 173 项）；S5B-CONSUMERS 另跑 7 个受影响文件 76/76（见下节）；S5C 新增 7 项撤回/错字测试，受影响子集 9 个文件 60/60；S5D 新增 3 项跨边界测试，受影响子集 13 个文件 124/124。这些批次不累加。12 个改动源码与新增测试的 `node --check` 通过；S5D 改动源码与新增测试的 `node --check` 另均通过。
 
-过程偏差：S5B代理两次用Python heredoc修改新增测试，违反已约定的read/edit编辑方式，已在自测记录及父状态保留并告知用户；未发生权限拒绝，也不声称全程编辑方式合规。S5B-CONSUMERS另披露多次以只读sed查看片段，S5C披露数次只读shell grep取行号，均违反read/grep工具约定，未用于写项目。S5D披露多次只读shell grep/sed（PRD、`gateway/correction.js`、`message-batcher.js`、`test/integration-wiring.test.js`、`package.json`、`test/gateway-correction.test.js` 及行号定位），无权限拒绝、未用于写项目。S5C未报告权限拒绝或写入方式偏差。未额外重写可用实现或重跑全量；后续实例禁止以shell/Python/inline JS写项目文件。
+过程偏差：S5B代理两次用Python heredoc修改新增测试，违反已约定的read/edit编辑方式，已在自测记录及父状态保留并告知用户；未发生权限拒绝，也不声称全程编辑方式合规。S5B-CONSUMERS另披露多次以只读sed查看片段，S5C披露数次只读shell grep取行号，均违反read/grep工具约定，未用于写项目。S5D披露多次只读shell grep/sed（PRD、`gateway/correction.js`、`message-batcher.js`、`test/integration-wiring.test.js`、`package.json`、`test/gateway-correction.test.js` 及行号定位），无权限拒绝、未用于写项目。S5C未报告权限拒绝或写入方式偏差。未额外重写可用实现或重跑全量；后续实例禁止以shell/Python/inline JS写项目文件。FINAL-FIXES 实例披露以只读 shell grep/sed/ls/wc 辅助定位测试与源码片段，未用于写项目；源文件编辑均为 read 后 edit 或新建 write，无权限拒绝。
 
-待处理的已知缺口：S5B-CONSUMERS首次绑定若route尚未登记，仍发送但不记持久attempt。实现者报告succeeded，父会话按原gateway事实要求登记为partial；76项通过不证明这一分支满足完整验收。该缺口保留到阶段末唯一新增边界核对与预留修复，不因维持控制面可用性就视为已完成。S5D 只用内存回执窗口避免把这类控制面回声误判为外部客户端，未修改账本，因此该缺口继续 pending。其他消费者已接线，不阻塞不依赖此分支的撤回/轻互动实现。
+历史缺口G1已关闭：消费者批次曾在首次未登记route时发送但没有持久attempt，父会话据此将其验收改为partial，并传播到后续批次；不能用当时76项通过替代验收。FINAL-FIXES复用最小route元数据幂等登记，首条控制回复在adapter调用前已有脱敏plan/unit/begin/attempt；登记失败不外发、不采集控制命令正文或扩大身份权限。`test/consumer-gateway.test.js` 正向断言通过，此项现已解决，不再是pending。其余最终限制见“FINAL-FIXES／剩余限制”。
 
 ## S5B 完成范围（2026-11-13）
 
@@ -30,7 +32,8 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 ### 接口
 
 - `src/gateway/delivery.js` 导出：`ConversationDeliveryQueue`、`deliveryCapabilities(channel)`、`validateExpressionPlan(plan,{event,capabilities})`、`replyForUnit(reply,unit)`、`deliverExpressionPlan({queue,key,event,reply,plan,...})`、`deliverPlannedReply({queue,key,event,reply,segments,...})`、`buildCompatExpressionPlan({reply,event,access,sourceSnapshot,inputVersion,maxUnits,now})`，以及原延迟/分段/失败分类函数。
-- `deliverExpressionPlan` 返回值含 `status`（`sent`/`partial`/`suppressed`/`failed`/`unknown`）、`sentSegments`、`sentUnits`、`planId`、`unitIds`；`partial` 带 `reason`（`stale_access`/`cancelled`/`plan_expired`/`untrusted_media` 等）或 `failureKind`。
+- `deliverExpressionPlan` 返回值含 `status`（`sent`/`partial`/`suppressed`/`failed`/`unknown`）、`sentSegments`、`sentUnits`、`planId`、`unitIds`；`partial` 带 `reason`（`stale_access`/`cancelled`/`plan_expired`/`untrusted_media` 等）或 `failureKind`。FINAL-FIXES 起可选传 `verifyResource(unit,index)`：每个 unit 在真实平台调用前异步复核，image 还要求可信 `resource.id`；不通过则 `untrusted_media`，已 sent 单元保留。
+- `src/storage/delivery.js` 新增 `ensureRoute(route)`：幂等登记最小 route 元数据（五元组，enabled=1），供控制面首次回复在 adapter 调用前落脱敏 attempt；route 已存在不覆盖。
 - `src/gateway/commit.js` 导出 `commitTurn(engine,reply,{assistantUnitId})`、`commitDeliveredTurn(engine,reply,{assistantText,assistantUnitId,userTexts,final})`、`createDeliveryCommitService(engine)`；`Engine` 构造时创建 `deliveryCommit`，两个旧方法只调用它。
 - `createReplyFlow({...,isTakeover})`；`deliverReply` 在有 `reply.expressionPlan` 时严格按单元顺序发送，无计划且无媒体的纯文本仍走既有分段兼容，带媒体的旧回复用 `buildCompatExpressionPlan`。ChatExit 表情通过 `images` + `media[{dataUrl,resource}]` 形成 image 单元。
 
@@ -62,8 +65,8 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 | `src/index.js` | `createReplyFlow` 新增 `deliverPreparedPlan(adapter,event,reply,options)`，复用同一 `ConversationDeliveryQueue`、readGate 版本/来源复核与 `adapter.send`；生产接线把共享 `journal`/`delivery` 注入绑定与本机服务 |
 | `src/gateway/delivery.js` | `deliverExpressionPlan` 新增可选 `unitDescriptor`（持久 payload 与内存 payload 分离，默认行为不变）；计划创建失败附带稳定 `code` |
 | `src/gateway/expression-plan.js` | `buildExpressionPlan` 新增 `verbatimText`（默认 false）；仅可信控制命令跳过保护格式化 |
-| `src/storage/delivery.js` | 新增只读 `hasRoute(routeId)`，供绑定在 route 尚未登记时保持可发送且不落 attempt |
-| `test/consumer-gateway.test.js`（新） | 3 项真实 SQLite + 绑定 router + gateway 队列测试：令牌明文实际送达而持久/失败回显/日志脱敏；route 未登记时仍发送且不落计划 |
+| `src/storage/delivery.js` | `hasRoute(routeId)` 与最终 `ensureRoute(route)`：首次控制回复幂等登记最小route元数据，并正常脱敏落attempt；不再允许无账本外发 |
+| `test/consumer-gateway.test.js`（新） | 3 项真实 SQLite + 绑定 router + gateway 队列测试：令牌明文实际送达而持久/失败回显/日志脱敏；route 未登记时仍发送且不落计划（FINAL-FIXES 后改为幂等登记并落脱敏 attempt） |
 | `test/integration-wiring.test.js` | 本机 `prepare` 不建计划、`deliver` 后 sent + 历史；写出前断开不落 sent/历史，写出后断开为 unknown 且不提交 |
 | `test/server.test.js` | `deliver` 分支在响应 finish 后只确认一次 |
 | `test/stage3-proactive.test.js` | 扩展 FollowUp 断言：交付收到显式单 text 计划，历史使用 `sentUnits` 的真实文本与 `unitId`，不是草稿 |
@@ -160,7 +163,33 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 - 改动源码与新增测试 `node --check` 均退出 0；`npm test`/`npm run check` 未运行。
 - 真实 QQ/NapCat 的 `message_sent`、`friend_poke`/`group_poke`、`set_msg_emoji_like`、撤回回执与客户端显示均未验证；测试使用假 adapter/假平台，不声称真实平台回执。
 
+## FINAL-FIXES 定向修复（2026-11-13，基线 3d18378）
 
+只修复边界核对确认的 F1–F6，不扩阶段 6–8、不新增 provider/框架/第二事实库；源文件均先读后 edit，新增测试用 write。
+
+| 缺口 | 修复 | 代表回归 |
+| --- | --- | --- |
+| F1 首次绑定无 attempt | `DeliveryRepository.ensureRoute(route)` 幂等登记 routes 五元组（不建身份、不采集、不碰正文）；绑定 `#send` 在 route 未登记时先登记，登记失败则不在账本之外外发；成功后 plan/unit/begin/attempt 全部持久脱敏，令牌仍只在内存 `send` 参数 | `consumer-gateway` 3/3：routes 行存在、1 plan/1 unit/1 attempt `sent`、payload 仅 `{redacted:true,text:"[redacted]"}`、全表 JSON 无 token、无 event_locator |
+| F2 recall 提前结算 | 移除 correction 外层 `Promise.race`/15s 超时；`started` 后等待真实 `adapter.recall` settle，晚到成功仍 `recordRecall` + 失效原 outbound 来源；已取消的补正以 `cancelled_after_recall` 停止，不再发送 | `gateway-correction` 8/8：虚拟 20s 后仍不结算、release 后 2 次发送且 attempt `recall_succeeded` |
+| F3 逐图资源 ACL | `StickerLibrary.verifyResource({id,access})` 只读复用可见投影；gateway 每 unit 发前新增 `verifyResource` 异步复核，image 无可信 `resource.id` 直接拒绝；index 注入真实 stickers 校验，不复制事实库、不 claim | `gateway-delivery` 7/7：inline 图 0 发送 0 attempt；两图第二图校验失败→`partial`，首图 `sent`、第二图 `cancelled` |
+| F4 轻互动未接 Hub | `WORK_TYPES` 增 `interaction`、归类 proactive、作息门覆盖；runtime-policy 只接受真实拍向本 bot 的 poke（不伪造 message）；interactions `runPlan` 经 `runWork` 进入 Hub 统一动作/作息/槽；index 仅对已采集 poke 处理，reaction 为独立候选 | `stage5-final-fixes` 3/3：休眠→`skipped/sleep` 0 平台调用；Hub 槽被 passive 占用时 0 调用、释放后 sent；全程 0 次 AI 文本 |
+| F5 poke planId 永久复用 | planId 改为 `local_poke_<sha20(routeId:ledgerEventId|platformEventId)>`，dedupeKey 同真实事件；同一事件即使冷却过期也不第二次拍回，新事件冷却后可再拍 | 同上：同事件 +61s→`duplicate` 0 新增调用；新事件→`sent`，planId 不同 |
+| F6 legacy sticker 回声遗漏 | 三处自消息查询固定聊天 kind 集合 `text/face/image/sticker`，排除 poke/reaction；unknown/无平台消息 ID 仍保守返回 null | 同上：sticker 命中、poke 平台 ID 返回 null、sending sticker 计入未结算、earliest 为有限数字 |
+
+### 修复后证据
+
+均在 `.harness/stage5-implementation/FINAL-FIXES` 下、`TMPDIR=<own tmp>` 执行；详细命令/退出码/失败修复/偏差见同目录 `self-test.md`。
+
+- `node --test test/stage5-final-fixes.test.js`：3/3（F4 作息门、F4/F5 真实 Hub 槽与幂等、F6 回声查询）。
+- 直接受影响子集 9 个文件 88/88（`stage5-final-fixes`、`runtime-policy`、`gateway-interactions`、`consumer-gateway`、`gateway-correction`、`gateway-delivery`、`delivery`、`persistent-delivery`、`stage3-assembly`）；退出码 0。
+- 改动源码与新增测试 `node --check` 均退出 0；未运行 `npm test`/`npm run check`/全量矩阵，修后数字不与历史批次相加。
+- 修复前基线 689/689、`npm run check` 0 仍只来自 final/ 证据；修复后未重跑全量，因此不能声称全量再次通过。
+
+### 剩余限制
+
+- 真实 QQ/NapCat 的撤回、poke、reaction、图片资源与客户端显示仍未验证；F4 的 Hub 集成代表回归使用 poke，reaction 复用同一 `runPlan` 路径但未单独加 Hub reaction 新例。
+- F3 的 public/同 route 活跃判定由真实 SQLite + 真实 StickerLibrary 可见投影驱动，但表情资源来源仍是自测夹具，不是真实 QQ 上传链路。
+- 未新增音视频/远程下载/新媒体 provider；binding 控制面权限与普通人格睡眠门保持原样，不因本次修复扩大。
 
 | 文件 | 职责 |
 | --- | --- |
@@ -226,5 +255,5 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 2. `storage/delivery.js` 的 `createPlan` 已支持 text/face/image 三种 payload；旧文本类 kind 仍要求 `payload.text`，避免既有调用面断裂。真实 face/image 平台送达未验证。
 3. `review` 质量档若替换草稿，替换文本仍会作为该轮最终 `text` 进入计划；多单元信封在审校替换时可能丢失，仅在 cost/默认链验证。
 4. 信封前缀是保留哨兵；普通文本若恰好以 `[[alice-units]]` 开头会被当作信封解析，非法则明确抑制。
-5. A4 的 capability 声明、拍一拍/reaction 与 `message_sent` 关联/接管已用假平台并通过真实 normalize/ingress/Hub/SQLite/gateway 跨边界测试；真实 QQ/NapCat 的 `message_sent`、`friend_poke`/`group_poke`、`set_msg_emoji_like`、真实撤回与客户端显示仍未验证。A3 的 OneBot `delete_msg` 亦只在假适配器验证。G1 缺口（首次绑定未登记 route 仍发送但不落持久 attempt）本批只用内存回执窗口关联控制面回声，未修账本，仍待父任务唯一核对/预留修复。
+5. A4 的 capability 声明、拍一拍/reaction 与 `message_sent` 关联/接管已用假平台并通过真实 normalize/ingress/Hub/SQLite/gateway 跨边界测试；真实 QQ/NapCat 的 `message_sent`、`friend_poke`/`group_poke`、`set_msg_emoji_like`、真实撤回与客户端显示仍未验证。A3 的 OneBot `delete_msg` 亦只在假适配器验证。G1（首次绑定未登记 route）已由 FINAL-FIXES 修复为幂等 `ensureRoute` + adapter 调用前脱敏 plan/unit/attempt；F2/F3/F4/F5/F6 的修复与代表回归见上节，真实平台仍未验证。
 6. 不支持音视频/任意 URL 下载器/新媒体生成 provider；`send_image` 只做明确拒绝，未接入可信远程资源登记。

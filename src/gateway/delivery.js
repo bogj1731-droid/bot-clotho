@@ -533,6 +533,7 @@ async function deliverUnitPlan({
   planId = null,
   unitDescriptor = DEFAULT_UNIT_DESCRIPTOR,
   preflight = null,
+  verifyResource = null,
   extraResult = () => ({}),
 }) {
   if (!queue || typeof queue.enqueue !== "function") {
@@ -643,6 +644,34 @@ async function deliverUnitPlan({
                 sentUnits,
                 reason: blocked.reason,
                 failureKind: blocked.confirmedNotExecuted === false ? "unknown" : "failed",
+                ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
+                ...extraResult(),
+              };
+            }
+          }
+          if (verifyResource) {
+            // 资源授权必须按“当前”事实复核，而不是计划构建时的快照：
+            // 每次真正调用 adapter 前重新问宿主（撤源/跨 route/删除立即生效）。
+            let resourceAllowed = false;
+            try {
+              resourceAllowed = (await verifyResource(unit, index)) === true;
+            } catch {
+              resourceAllowed = false;
+            }
+            if (!resourceAllowed) {
+              notify("failed", {
+                failedAtSegment: index,
+                sentSegments,
+                reason: "untrusted_media",
+              });
+              await cancelPendingUnits();
+              return {
+                status: sentSegments.length ? "partial" : "failed",
+                failedAtSegment: index,
+                sentSegments,
+                sentUnits,
+                reason: "untrusted_media",
+                failureKind: "failed",
                 ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
                 ...extraResult(),
               };
@@ -900,6 +929,7 @@ export async function deliverExpressionPlan({
   accessVersion = 0,
   now = () => Date.now(),
   unitDescriptor = null,
+  verifyResource = null,
 }) {
   const validated = validateExpressionPlan(plan, { event, capabilities });
   if (!validated.ok) {
@@ -953,11 +983,18 @@ export async function deliverExpressionPlan({
       if (now() > plan.expiresAt) {
         return { reason: "plan_expired", confirmedNotExecuted: true };
       }
-      if (unit.kind === "image" && !unit.resource) {
-        return { reason: "untrusted_media", confirmedNotExecuted: true };
+      if (unit.kind === "image") {
+        const resourceId =
+          typeof unit.resource?.id === "string" ? unit.resource.id.trim() : "";
+        if (!resourceId) {
+          // inline_compat/无 ID 资源不构成授权；缓存 verified 标记也不作数，
+          // 必须由宿主按可信 resource ID 复查当前可见性。
+          return { reason: "untrusted_media", confirmedNotExecuted: true };
+        }
       }
       return null;
     },
+    verifyResource,
     extraResult: () => ({
       expressionPlanId: plan.planId,
       skippedUnits: validated.skipped ?? [],

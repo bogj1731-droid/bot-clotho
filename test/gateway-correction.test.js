@@ -599,3 +599,68 @@ test("撤回在途时取消不打断真实调用，结果仍落账并继续纠�
     await c.close();
   }
 });
+
+test("撤回超过旧外层超时仍等待真实 transport 并继续纠正", async (t) => {
+  const c = await createCase("recall-beyond-timeout", "好的吧。", {
+    typoProbability: 0.1,
+  });
+  const originalRandom = Math.random;
+  Math.random = () => 0;
+  try {
+    // 旧实现会在 15s 外层 race 提前结算；只 mock setTimeout，
+    // 让“旧超时”在虚拟时间 20s 后触发，真实 recall Promise 仍手动释放。
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const fact = makeFact("好的吧。", "s5c-recall-long-1");
+    await observe(c, fact);
+    const event = botEvent(fact);
+    const sends = [];
+    const recalls = [];
+    let release = null;
+    const adapter = {
+      async send(_event, reply) {
+        sends.push(reply.text);
+        return { message_id: platformIdFor(sends.length) };
+      },
+      recallCapability() {
+        return { supported: true };
+      },
+      recall(event, messageId) {
+        recalls.push({ event, messageId });
+        return new Promise((resolve) => {
+          release = () => resolve({});
+        });
+      },
+      async setInputStatus() {},
+    };
+    const flow = flowFor(c);
+    const processing = flow.processEvent(adapter, event, {
+      deferCommit: true,
+    });
+    await waitFor(() => recalls.length === 1 && release, "撤回调用进入在途");
+
+    await t.mock.timers.tick(20_000);
+    let settled = false;
+    processing.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false, "transport 未 settle 时不得提前结算/补发");
+
+    release();
+    const outcome = await processing;
+    assert.equal(outcome.status, "sent", c.logged.join("\n"));
+    assert.equal(outcome.correction?.status, "sent");
+    assert.equal(sends.length, 2);
+    assert.ok(
+      latestAttempts(c).some((attempt) => attempt.status === "recall_succeeded"),
+    );
+  } finally {
+    Math.random = originalRandom;
+    await c.close();
+  }
+});

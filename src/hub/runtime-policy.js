@@ -104,6 +104,17 @@ function isBotSender(config, fact, senderId) {
 }
 
 /**
+ * 真实入站 poke：只能由 adapter 采集的 fact 表达，且必须明确拍向本 bot。
+ * 不把普通消息伪装成 poke，也不允许出站/自身 poke 进入轻互动。
+ */
+function isInboundPokeAtBot(fact) {
+  if (fact.kind !== "poke" || fact.direction !== "in") return false;
+  const targetId = fact.metadata?.targetId;
+  if (targetId === undefined || targetId === null || targetId === "") return false;
+  return String(targetId) === String(fact.route.botAccountId);
+}
+
+/**
  * 原互动 @ 规则：OneBot 群消息必须 @ 自身；QQ 只推送 GROUP_AT 群消息，
  * 因此 QQ 群事实天然满足 @。
  */
@@ -139,7 +150,8 @@ function readCollection(config) {
 /**
  * 采集门：只决定事实是否允许登记，不决定是否回复。
  * - 未提供 collection：原合法互动范围，但忽略 policy.paused；self/bot/未@群
- *   仍不采，旧空名单不等于全群采集授权。
+ *   仍不采，旧空名单不等于全群采集授权。真实 poke 只在明确拍向本 bot 时
+ *   与 message 同口径采集/互动，不获得 @ 或正文语义。
  * - 提供 collection：enabled=true 且完整 route 精确命中才采；命中未@群也采，
  *   但不会因此获得互动资格。普通 allowedUsers/allowedGroups 不额外授权采集。
  *
@@ -159,7 +171,11 @@ export function canCollectEvent(config, event) {
     return key !== null && collection.routeKeys.has(key);
   }
 
-  if (fact.kind !== "message" || fact.direction !== "in") return false;
+  if (fact.kind === "message") {
+    if (fact.direction !== "in") return false;
+  } else if (!isInboundPokeAtBot(fact)) {
+    return false;
+  }
   if (isSelfFact(fact)) return false;
   const senderId = factSenderId(fact);
   if (senderId === null) return false;
@@ -170,7 +186,8 @@ export function canCollectEvent(config, event) {
   if (allowedUsers.length > 0 && !allowedUsers.includes(senderId)) return false;
 
   if (fact.route.conversationType === "group") {
-    if (!isGroupMentionSatisfied(fact)) return false;
+    // poke 没有 @ 语义；只要求群在允许名单内，是否拍回由互动层再复核。
+    if (fact.kind === "message" && !isGroupMentionSatisfied(fact)) return false;
     const allowedGroups = stringList(policy.allowedGroups);
     if (
       allowedGroups.length > 0 &&
@@ -184,7 +201,8 @@ export function canCollectEvent(config, event) {
 
 /**
  * 互动门：原 policy（含 paused）与 @ 规则；collection 不授予互动资格。
- * self/bot/未@群、recall 等非 message 事实不互动。
+ * 只有真实入站 message 或明确拍向本 bot 的真实 poke 才可能互动；
+ * recall/self/bot/未@群等事实不互动，poke 不伪造 message 语义。
  *
  * @param {object} config 已校验配置（或合成配置）
  * @param {object} event fact，或携带 .fact 的旧回调 event
@@ -197,7 +215,11 @@ export function canInteractEvent(config, event) {
 
   const policy = policyOf(config);
   if (policy.paused === true) return false;
-  if (fact.kind !== "message" || fact.direction !== "in") return false;
+  if (fact.kind === "message") {
+    if (fact.direction !== "in") return false;
+  } else if (!isInboundPokeAtBot(fact)) {
+    return false;
+  }
   if (isSelfFact(fact)) return false;
   const senderId = factSenderId(fact);
   if (senderId === null) return false;
@@ -207,7 +229,8 @@ export function canInteractEvent(config, event) {
   if (allowedUsers.length > 0 && !allowedUsers.includes(senderId)) return false;
 
   if (fact.route.conversationType === "group") {
-    if (!isGroupMentionSatisfied(fact)) return false;
+    // poke 没有 @ 语义；只要求群在允许名单内。
+    if (fact.kind === "message" && !isGroupMentionSatisfied(fact)) return false;
     const allowedGroups = stringList(policy.allowedGroups);
     if (
       allowedGroups.length > 0 &&

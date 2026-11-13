@@ -604,6 +604,35 @@ export class StickerLibrary {
     return { entry, filePath, contentType: mimeForFile(entry.file) };
   }
 
+  /**
+   * 宿主发送前的只读资源核验：按可信 resource ID 查“当前”可见投影。
+   * public 表情始终可见；route 表情必须与 access.routeId 相同且来源仍
+   * active。这里不 claim、不写索引、不更新使用次数，不做第二事实库。
+   *
+   * @param {{ id?: string, access?: object|null }} input
+   * @returns {Promise<{ ok: true, item: { id: string, visibility: string, routeId: string|null } } | { ok: false, reason: string }>}
+   */
+  async verifyResource({ id, access = null } = {}) {
+    await this.init();
+    const resourceId = typeof id === "string" ? id.trim() : "";
+    if (!resourceId) return { ok: false, reason: "invalid_resource" };
+    // 无 access 的旧管理/自测路径只能看到 public；发送路径必须带可信 access。
+    const items =
+      access === null || access === undefined
+        ? this.index.items.filter((item) => item.visibility === "public")
+        : await this.#visibleItems(access);
+    const item = items.find((candidate) => candidate.id === resourceId) ?? null;
+    if (!item) return { ok: false, reason: "resource_not_visible" };
+    return {
+      ok: true,
+      item: {
+        id: item.id,
+        visibility: item.visibility === "public" ? "public" : "route",
+        routeId: item.visibility === "route" ? item.routeId ?? null : null,
+      },
+    };
+  }
+
   async remove(id) {
     await this.init();
     return this.#serialize(async () => {

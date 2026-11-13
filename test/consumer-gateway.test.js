@@ -237,7 +237,7 @@ test("绑定发送回显正文且结果不明时只保留稳定错误码", async
   }
 });
 
-test("route 尚未登记时绑定仍可发送但不落脱敏计划", async () => {
+test("route 未登记时绑定先幂等登记最小 route 并落脱敏计划", async () => {
   const c = await createCase("binding-route-missing");
   try {
     const { warnings, logger } = captureLogger();
@@ -267,8 +267,33 @@ test("route 尚未登记时绑定仍可发送但不落脱敏计划", async () =>
     assert.equal(result.status, "sent");
     assert.equal(sent.length, 1);
     assert.match(sent[0], /\/绑定 认领 \S+/u);
+    const token = /\/绑定 认领 (\S+)/u.exec(sent[0])?.[1];
+    assert.ok(token);
+
+    // 首次控制回复也必须在 adapter 调用前已有持久、脱敏的 plan/unit/attempt。
+    const route = c.storage.main
+      .prepare("SELECT * FROM routes WHERE id = ?")
+      .get(routeKey(ROUTE));
+    assert.ok(route, "绑定发送前必须幂等登记最小 route 元数据");
+    assert.equal(route.external_id, ROUTE.conversationId);
+    assert.equal(route.kind, ROUTE.conversationType);
+    assert.equal(route.enabled, 1);
+
+    const rows = bindingRows(c.storage);
+    assert.equal(rows.plans.length, 1);
+    assert.equal(rows.plans[0].route_id, routeKey(ROUTE));
+    assert.equal(rows.units.length, 1);
+    assert.equal(rows.units[0].status, "sent");
+    assert.deepEqual(JSON.parse(rows.units[0].payload_json), {
+      redacted: true,
+      text: "[redacted]",
+    });
+    assert.equal(rows.attempts.length, 1);
+    assert.equal(rows.attempts[0].status, "sent");
+    assert.equal(JSON.stringify(rows).includes(token), false);
+    // 控制命令不采集聊天事实，也不新增身份/权限。
     assert.equal(
-      c.storage.main.prepare("SELECT COUNT(*) AS n FROM delivery_plans").get().n,
+      c.storage.main.prepare("SELECT COUNT(*) AS n FROM event_locator").get().n,
       0,
     );
     assert.equal(warnings.length, 0);

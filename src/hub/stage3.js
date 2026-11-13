@@ -34,6 +34,7 @@ const WORK_TYPES = Object.freeze([
   "qzone_publish",
   "qzone_comment",
   "sticker",
+  "interaction",
 ]);
 
 const REPLY_TYPES = new Set([
@@ -807,8 +808,9 @@ export class Stage3Hub {
         return support;
       }
       // 作息只作为普通聊天回复的单一门；followup/autonomy/qzone 自己已有
-      // rhythm/quiet 处理，这里不重复判夜。
-      if (["passive", "continuation", "exit"].includes(type)) {
+      // rhythm/quiet 处理，这里不重复判夜。轻互动按“正常动作”同样受作息门，
+      // 但不生成任何 AI 文本。
+      if (["passive", "continuation", "exit", "interaction"].includes(type)) {
         const night = await this.#sleepState(origin, config);
         if (night.sleeping) {
           throw new Stage3Error("STAGE3_SLEEP", "休眠时段，普通工作不发送");
@@ -940,7 +942,12 @@ export class Stage3Hub {
       return "continuation";
     }
     if (type === "followup") return "followup";
-    if (type === "autonomy" || type === "qzone_publish" || type === "qzone_comment") {
+    if (
+      type === "autonomy" ||
+      type === "qzone_publish" ||
+      type === "qzone_comment" ||
+      type === "interaction"
+    ) {
       return "proactive";
     }
     return "continuation";

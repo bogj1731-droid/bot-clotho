@@ -4,7 +4,8 @@
  * 识别发生在普通 ledger/history/engine 之前；命令正文（含一次性 token）只在
  * 内存中构造发送计划并交给平台，不写入 ledger、历史、持久投递 payload、模型
  * 上下文或错误日志。持久 attempt 只保存脱敏占位；route 尚未由 ledger 登记时
- * 跳过 attempt，保留控制面可用性。群聊不识别、不回复、不展示码。
+ * 先幂等登记最小 route 元数据，登记失败则不在账本之外外发。群聊不识别、不
+ * 回复、不展示码。
  */
 import { routeKey } from "../core/keys.js";
 import { conversationKeyFor } from "../core/conversation.js";
@@ -246,8 +247,32 @@ export class BindingCommandRouter {
         // 普通正文的保护格式化改写。
         verbatimText: true,
       });
-      // 控制面早于 ingress 时 route 可能尚未登记；此时不落 attempt，
-      // 仍复用同一队列/真实回执，绝不把命令正文写进持久 payload。
+      // 控制面早于 ingress 时 route 可能尚未登记：先幂等登记最小 route 元
+      // 数据，再把脱敏计划/单元/begin 落进持久账本，确保首条控制回复也有
+      // durable attempt。登记失败则不在账本之外外发；下次命令可重试，不做
+      // 永久禁用。绝不把命令正文或 token 写进持久 payload。
+      if (this.journal) {
+        const registered =
+          typeof this.journal.hasRoute !== "function" ||
+          this.journal.hasRoute(routeId) === true;
+        if (!registered) {
+          if (typeof this.journal.ensureRoute !== "function") {
+            return {
+              handled: true,
+              status: "failed",
+              errorCode: "ROUTE_NOT_REGISTERED",
+            };
+          }
+          const ensured = await this.journal.ensureRoute(route);
+          if (!ensured?.ok) {
+            return {
+              handled: true,
+              status: "failed",
+              errorCode: ensured?.code ?? "ROUTE_REGISTER_FAILED",
+            };
+          }
+        }
+      }
       const useJournal =
         Boolean(this.journal) &&
         (typeof this.journal.hasRoute !== "function" ||

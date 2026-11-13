@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { defaultConfig } from "../src/config.js";
-import { conversationKeyFor } from "../src/core/conversation.js";
+import { conversationKeyFor, deliveryKeyFor } from "../src/core/conversation.js";
 import { routeKey } from "../src/core/keys.js";
 import { Engine } from "../src/engine.js";
 import {
@@ -656,6 +656,117 @@ test("ChatExit 表情经兼容计划按图片单元发送并清理活动计时",
     );
     assert.equal(units[0].status, "sent");
     assert.equal(units[0].platform_message_id, "platform-exit");
+  } finally {
+    await c.close();
+  }
+});
+
+test("逐图复核：inline 无资源被拒，第二图按可信 ID 失败且首段 sent 保留", async () => {
+  const c = await createCase("resource-reverify", envelope(["不使用"]));
+  try {
+    const fact = makeFact("发两张图", "s5b-resource-1");
+    await observe(c, fact);
+    const event = botEvent(fact);
+    const journal = new DeliveryRepository(c.storage);
+    const queue = new ConversationDeliveryQueue({ sleep: async () => {} });
+    const capabilities = deliveryCapabilities("onebot");
+    const sourceEventIds = [fact.ledgerEventId];
+    const sticker = (id) => ({
+      kind: "sticker",
+      id,
+      visibility: "public",
+      routeId: null,
+      sourceKeys: [],
+    });
+
+    // 1) inline dataURL 没有可信 resource ID：平台调用前即失败。
+    const inlinePlan = buildExpressionPlan({
+      text: "",
+      images: [IMAGE_DATA_URL],
+      route: PRIVATE_ROUTE,
+      conversationKey: conversationKeyFor(event),
+      sourceEventIds,
+      now: NOW,
+    });
+    const inlineSent = [];
+    const inlineOutcome = await deliverExpressionPlan({
+      queue,
+      key: deliveryKeyFor(event),
+      event,
+      reply: { text: "" },
+      plan: inlinePlan,
+      capabilities,
+      journal,
+      routeId: PRIVATE_ROUTE_ID,
+      sourceEventIds,
+      now: () => NOW,
+      send: async (_event, reply) => {
+        inlineSent.push(reply);
+        return { message_id: "must-not-send" };
+      },
+    });
+    assert.equal(inlineOutcome.status, "failed");
+    assert.equal(inlineOutcome.reason, "untrusted_media");
+    assert.equal(inlineSent.length, 0);
+    assert.equal(
+      c.storage.main.prepare("SELECT COUNT(*) AS n FROM delivery_attempts").get().n,
+      0,
+    );
+
+    // 2) 两个 public 资源图：第一个复核通过并真实发送，第二个复核失败。
+    const mediaPlan = buildExpressionPlan({
+      text: "",
+      media: [
+        { dataUrl: `${IMAGE_DATA_URL}A`, resource: sticker("sticker-a") },
+        { dataUrl: `${IMAGE_DATA_URL}B`, resource: sticker("sticker-b") },
+      ],
+      route: PRIVATE_ROUTE,
+      conversationKey: conversationKeyFor(event),
+      sourceEventIds,
+      now: NOW,
+    });
+    const sent = [];
+    const checked = [];
+    const outcome = await deliverExpressionPlan({
+      queue,
+      key: deliveryKeyFor(event),
+      event,
+      reply: { text: "" },
+      plan: mediaPlan,
+      capabilities,
+      journal,
+      routeId: PRIVATE_ROUTE_ID,
+      sourceEventIds,
+      now: () => NOW,
+      verifyResource: async (unit, index) => {
+        checked.push({ index, id: unit.resource?.id });
+        return index === 0;
+      },
+      send: async (_event, reply) => {
+        sent.push(reply.images?.[0]);
+        return { message_id: `platform-resource-${sent.length}` };
+      },
+    });
+    assert.deepEqual(
+      checked.map((item) => item.id),
+      ["sticker-a", "sticker-b"],
+      "每个图片单元都要按可信 resource ID 复核",
+    );
+    assert.equal(outcome.status, "partial");
+    assert.equal(outcome.reason, "untrusted_media");
+    assert.equal(outcome.sentUnits.length, 1);
+    assert.equal(sent.length, 1, "第二图未通过复核前不得调用平台");
+    const units = c.storage.main
+      .prepare(
+        `SELECT status, platform_message_id FROM delivery_units
+          WHERE kind = 'image' ORDER BY rowid ASC`,
+      )
+      .all();
+    assert.deepEqual(
+      units.map((unit) => unit.status),
+      ["sent", "cancelled"],
+    );
+    assert.equal(units[0].platform_message_id, "platform-resource-1");
   } finally {
     await c.close();
   }
