@@ -319,10 +319,12 @@ test("sticker-only goodbye messages terminate without a text judge", async (t) =
   assert.equal(verdict.terminate, true);
   assert.equal(verdict.reason, "sticker_goodbye");
   assert.equal(verdict.stickerMood, "困倦");
-  assert.equal(verdict.followUpStatus, "needs_time");
+  assert.equal(verdict.followUpStatus, "skipped");
   assert.equal(chatCalls, 0);
-  assert.equal(needsTime.length, 1);
-  assert.equal((await manager.getEntry(target)).followUpStatus, "needs_time");
+  assert.equal(needsTime.length, 0);
+  const entry = await manager.getEntry(target);
+  assert.equal(entry.followUpStatus, "skipped");
+  assert.equal(entry.lastError, "invalid_followup_minutes: missing");
 });
 
 test("chat exit judge records a high-confidence termination", async (t) => {

@@ -36,6 +36,7 @@ import { createRouteTakeoverService } from "./gateway/takeover.js";
 import { Engine } from "./engine.js";
 import { createCapabilityHost } from "./extensions/host.js";
 import { FollowUpScheduler } from "./follow-up.js";
+import { ScenarioScheduler } from "./hub/scenarios/scenario-scheduler.js";
 import { LearningRepository } from "./learning/repository.js";
 import { MemoryManager } from "./memory.js";
 import {
@@ -1212,6 +1213,20 @@ async function main() {
         for (const key of delivery._cancellations?.keys?.() ?? []) delivery.cancel(key);
       }
       replyFlow?.cancelCorrections?.(scope);
+      try {
+        if (scope?.type === "global") {
+          await followUp.cancelAll(`debug_${reason ?? "invalidated"}`);
+        } else {
+          for (const routeId of routeIds) {
+            await followUp.cancelForRoute(
+              routeId,
+              `debug_${reason ?? "invalidated"}`,
+            );
+          }
+        }
+      } catch (error) {
+        safeLog(logger, "warn", "follow-up debug cancel failed", error);
+      }
     },
   });
   debugState.current = debugSessions;
@@ -1600,13 +1615,8 @@ async function main() {
         : replyFlow.deliverReply(onebot, event, reply, { segmentation: false }),
     isReady: () => onebot.status().ready === true,
     requireRoute: true,
-    onTick: async () => {
-      await Promise.allSettled([
-        autonomy?.tick(),
-        idleExit?.tick(),
-        groupParticipation?.tick(),
-      ]);
-    },
+    readGate,
+    activity: stage3Activity,
     logger,
   });
   await followUp.init();
@@ -1824,6 +1834,14 @@ async function main() {
       }),
     logger,
   });
+  // 唯一生产 tick owner：回访/空闲收尾/群参与都挂到同一个 60 秒场景调度。
+  // autonomy/qzone 继续使用各自既有 timer，这里不重复触发，也不改变空间语义。
+  const scenarioScheduler = new ScenarioScheduler({ logger });
+  scenarioScheduler.register("follow-up", { tick: () => followUp.tick() });
+  scenarioScheduler.register("idle-exit", { tick: () => idleExit.tick() });
+  scenarioScheduler.register("group-participation", {
+    tick: () => groupParticipation.tick(),
+  });
   // 进程内真实回执登记：覆盖 route 尚未登记、没有持久 attempt 的控制面
   // 发送（G1），并处理“回声先于 RPC 回执”的短暂窗口。
   const sentRegistry = createSentMessageRegistry();
@@ -1905,6 +1923,8 @@ async function main() {
     queue: delivery,
     batcher,
     cancelCorrections: (scope) => replyFlow.cancelCorrections(scope),
+    cancelPending: (routeId, reason) =>
+      followUp.cancelForRoute(routeId, `takeover_${reason ?? "engaged"}`),
     getConfig,
     logger,
   });
@@ -1995,6 +2015,22 @@ async function main() {
       if (decision.regenerate && recalledRouteId) {
         // 只清内存缓存；未发出的旧草稿在发送前会因来源已失效被 verifyAllowed 拦截，已发送/unknown 不回滚。
         engine?.invalidateRouteCaches?.([recalledRouteId]);
+      }
+      if (recalledRouteId) {
+        const recalledIds = resolved.length
+          ? resolved
+          : platformEventId
+            ? [String(platformEventId)]
+            : [];
+        await followUp
+          .cancelForSource({
+            routeId: recalledRouteId,
+            eventIds: recalledIds,
+            reason: "source_withdrawn",
+          })
+          .catch((error) =>
+            safeLog(logger, "warn", "follow-up source cancel failed", error),
+          );
       }
       safeLog(logger, "debug", "recall perception", decision);
       return { status: "handled", recall: handled.value.status };
@@ -2376,6 +2412,7 @@ async function main() {
   await qzoneComments.start();
   await autonomy.start();
   await followUp.start();
+  await scenarioScheduler.start();
   await userUnderstanding.start();
 
   let closing = false;
@@ -2401,6 +2438,7 @@ async function main() {
     await Promise.allSettled([
       autonomy.stop(),
       qzoneComments.stop(),
+      scenarioScheduler.stop(),
       followUp.stop(),
       qq.stop(),
       onebot.stop(),

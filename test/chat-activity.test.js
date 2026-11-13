@@ -79,7 +79,7 @@ test("tracks user and bot activity, idle deadlines, and repeated idle counts", a
   assert.deepEqual((await reloaded.snapshot()).conversations, {});
 });
 
-test("idle termination marks chat state and asks AI for a follow-up time", async (t) => {
+test("idle termination marks chat state without asking AI for a follow-up time", async (t) => {
   const root = await setup(t);
   const store = await new Store(root).init();
   const chatExit = await new ChatExitManager({ root, logger }).init();
@@ -103,16 +103,14 @@ test("idle termination marks chat state and asks AI for a follow-up time", async
   });
   const first = await scheduler.tick();
   assert.equal(first.processed, 1);
-  assert.equal(needsTime.length, 1);
-  assert.equal(needsTime[0].idleCount, 1);
-  assert.equal(needsTime[0].key, JSON.stringify(["onebot", "private", "10001"]));
+  assert.equal(needsTime.length, 0);
   let entry = await chatExit.getEntry(target);
-  assert.equal(entry.followUpStatus, "needs_time");
-  assert.equal(entry.lastError, "idle_timeout");
+  assert.equal(entry.followUpStatus, "skipped");
+  assert.equal(entry.lastError, "idle_timeout_no_local_follow_up_time");
   assert.equal(entry.terminatedAt, "2026-10-19T12:10:30.000Z");
 
   await chatExit.state.markFollowUpSent(
-    needsTime[0].key,
+    entry.key,
     "2026-10-19T12:15:00.000Z",
   );
   await activity.noteBot(target, {
@@ -130,12 +128,14 @@ test("idle termination marks chat state and asks AI for a follow-up time", async
   });
   const second = await secondScheduler.tick();
   assert.equal(second.processed, 1);
-  assert.equal(needsTime.length, 2);
-  assert.equal(needsTime[1].idleCount, 2);
+  assert.equal(needsTime.length, 0);
   entry = await chatExit.getEntry(target);
-  assert.equal(entry.followUpStatus, "needs_time");
+  assert.equal(entry.followUpStatus, "skipped");
 
   await activity.noteUser(target, "2026-10-19T12:21:00.000Z");
   const snapshot = await activity.snapshot();
-  assert.equal(snapshot.conversations[needsTime[0].key].idleCount, 0);
+  assert.equal(
+    Object.values(snapshot.conversations).every((item) => item.idleCount === 0),
+    true,
+  );
 });

@@ -1,4 +1,4 @@
-# 阶段 6：可信初见与群参与（A1–A3/A5）
+# 阶段 6：可信初见、群参与与统一回访（A1–A5）
 
 ## 当前状态
 
@@ -12,17 +12,31 @@
   载荷伪造 `mentionedSelf`，`collection` 本身也不授予互动资格。
 - **A5（真实接线）本批覆盖**：normalized notice → Hub 场景 → actions →
   gateway → 既有 delivery unit/attempt，未新增平行正文/预算/资源权威。
-- **C（统一回访/收尾）、D（周期/晚安）尚未开始**。本批新增群 producer 提供
-  显式 `tick`/`close`/`drain` 接口，仍由既有 `FollowUpScheduler.onTick`
-  统一驱动，没有第二个永久 interval，也没有宣称移除任何旧 tick。
+- **A4的C部分（统一回访/收尾）已完成；D晚安仍待实现**：回访时间只来自已有明确时间语义与本地
+  24 小时时/分规则，非法或歧义时本地放弃；删除独立 `needs_time` 解析 AI 与
+  发送前 check AI；创建时一次性固定 `dueAt`/`expiresAt`（默认到期后 30
+  分钟），作息只在创建时顺延一次，执行迟到不续命。`sending` 恢复为
+  `unknown`，旧 `needs_time`/`resolving` 本地过期，不重新付费求时间。
+- **A5的A–C批接线已完成，D与阶段末验收仍待完成**：新增
+  `src/hub/scenarios/scenario-scheduler.js`，生产环境只有一个 60 秒 tick
+  owner，注册 `follow-up`/`idle-exit`/`group-participation`；旧
+  `FollowUpScheduler.start()` 不再自建 interval，`onTick` 传入被移除。
+  Autonomy/QZone 保留各自既有 timer 与外部契约，不被误停或双触发。
+  真实回访仍经 `Stage3Hub`/actions/唯一 gateway，只有 gateway `sent` 才写
+  assistant-only 历史并 `activity.noteBot`。
+- **D（睡眠周期/偏好/晚安）尚未开始**。C 只暴露 producer 注册、`inspect`
+  与取消接口，不抢做晚安原子预占或跨平台补投。
 - 主动初见、兴趣接话与冒泡**默认关闭**。关闭时被动 @、普通消息、好友申请
-  处理保持原行为。
-- 本批证据：新增 `test/group-participation.test.js` 11 项；受影响既有小集
-  `runtime-policy`/`first-contact`/`message-batcher` 57 项全绿；改动文件
-  `node --check` 通过。未运行阶段末全量或真实平台验证。
-- 操作偏差：本批两次用 shell `grep` 读取源码（查 `replyToKey`、查既有测试
-  名单），违反既定 read/edit 纪律；无权限拒绝，已停止该做法并在
-  `self-test.md` 披露。许可调整仍暂停，不 push。
+  处理保持原行为；已启用的回访仍按 `followUp.enabled` 工作。
+- 本批证据：新增 `test/follow-up-window.test.js` 7 项；更新
+  `chat-exit`/`chat-activity`/`follow-up` 受影响断言；相关既有小集
+  `integration-wiring` 9 项、`server` 19 项、`group-participation` 11 项、
+  `support-debug` 10 项、`gateway-interactions` 3 项全绿。`follow-up.test.js`
+  3 过 / 16 个已删除 AI 契约用例显式 skip（数量不累加为新覆盖）。
+- 操作偏差：S6B 两次用 shell `grep` 读取源码；S6C 仍多次使用 shell
+  `sed`/`grep` 读源码，违反工具读取纪律（自测记录第83–89行已披露）。
+  无权限拒绝，不把只读偏差冒称完全合规。许可调整仍暂停，不 push。
+  C 的精确命令、退出码与失败修复见其内部 `self-test.md`。
 
 ## 配置
 
@@ -76,6 +90,29 @@
 显式用途优先；没有显式用途时，只有样本足够（≥8 条）才用局部启发式推断
 `work`/`quiet`，信息不足保持安静（`unknown`）。统计只来自已成功登记来源的
 合法采集消息，不扫成员、不拉历史、不逐条调用模型。
+
+## 回访配置
+
+`data/config.json` 顶层 `followUp`（沿用既有键，新增 `expiresMinutes`；没有
+Web 表单，修改后重启 Alice）：
+
+| 键 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | `true` | 布尔 | 回访总开关；关闭时新终止不再形成 scheduled 候选 |
+| `minMinutes` | `5` | `5..10080` 整数 | 合法建议的最小提前量 |
+| `maxMinutes` | `1440` | `5..10080` 整数 | 合法建议的最大提前量，且不得小于 `minMinutes` |
+| `quietHours.start` | `23` | `0..23` 整数 | 本地安静时段起点（含） |
+| `quietHours.end` | `8` | `0..23` 整数 | 本地安静时段终点（不含） |
+| `timezone` | `Asia/Shanghai` | 非空字符串 | 本地时间、作息和安静时段使用的 IANA 时区 |
+| `retryDelayMinutes` | `5` | `1..60` 整数 | 窗口内失败后的下一次尝试间隔；不会越过固定窗口 |
+| `expiresMinutes` | `30` | `1..1440` 整数 | 创建时一次性计算：`expiresAt = dueAt + expiresMinutes` |
+
+时间语义：只接受终止判断已经给出的合法 `followup_minutes`（`minMinutes..
+maxMinutes`）和明确成因；其余一律本地放弃，不调用模型重选时间，也不在后台
+重问。`dueAt` 与 `expiresAt` 在创建时一次写入状态文件；创建时若落在安静
+时段，只顺延一次到安静时段结束。执行时若已过期、处于睡眠/安静时段、paused、
+takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped`，不滑动
+续命、不排队到醒来补发。
 
 ## 可信入口与幂等
 
@@ -134,7 +171,38 @@
   不无限推迟。自身禁言/离群/群关闭取消 pending；普通成员禁言/退群不影响
   本 route；解禁/新自身入群只清状态，不重放旧稿。
 - 无回应只降低后续主动意愿/维持冷却，不追问、不补投；没有真实回执不宣称
-  成功。旧回访 timer、autonomy/QZone 周期未被本批改动。
+  成功。autonomy/QZone 的既有 timer 未被改动。
+
+## 回访、收尾与恢复
+
+- **唯一调度 owner**：`ScenarioScheduler` 每 60 秒并发调用已注册 producer
+  （`follow-up`、`idle-exit`、`group-participation`），单个 producer 失败只
+  记录、不阻塞其他场景；`start()` 立即执行一次，`stop()` 清 timer 并等待
+  in-flight 结束，注册信息保留以便再次 `start()`。生产装配在 `src/index.js`
+  的启动/关闭段；没有为回访新增第二个永久 interval。
+- **收尾候选**：`ChatExitManager`/`IdleExitScheduler` 只产生“已终止 + 合法
+  建议时间”的候选并直接写入固定窗口，不再调用 `onNeedsTime` 时间解析模型；
+  没有合法建议时标记 `skipped`（`invalid_followup_minutes` 或
+  `idle_timeout_no_local_follow_up_time`），不猜测。
+- **执行顺序**：`FollowUpScheduler._process` 先校验过期窗口，再按作息/安静、
+  ready、route、activity/takeover/care、来源与 access 顺序本地核验；随后
+  `claimFollowUp` 持久写入 `sending`（进程重启后只会恢复为 `unknown`），
+  才调用既有预算内的正常内容生成一次；发送前再次核验窗口、live 状态、
+  `readGate.access` 与持久化来源快照是否仍为当前版本。
+- **回执语义**：gateway `sent`（或 `partial` 且拿到最近 `unitId`）才
+  `store.append` 一条 assistant-only 历史并 `activity.noteBot`；
+  `unknown` 标记 `unknown`、不写历史、不 noteBot、不自动重发；`failed` 只在
+  固定窗口内按 `retryDelayMinutes` 重试，不越过 `expiresAt`。
+- **取消**：新用户输入经既有 `chatExit.clear` 使旧 pending 失效；来源撤回
+  （recall）调用 `cancelForSource`；debug 失效按 route/global 调用
+  `cancelForRoute`/`cancelAll`；takeover 的 `engage()` 在接管时取消同 route
+  回访。取消只影响未开始的候选，已提交模型/在途传输继续真实 settle 并保留
+  费用与 sent/failed/unknown 回执。
+- **恢复**：状态文件读取时旧 `sending`/`resolving` 一律归一为 `unknown`
+  （不再变回 `scheduled`/`needs_time`）；旧无 `expiresAt` 记录只从可信
+  `dueAt` 与 `expiresMinutes` 推导一次保守窗口，缺少时间/route/来源的歧义
+  记录直接 `expired`，不从 `now` 续命。旧 `needs_time`/`resolving` 在
+  `start()` 时本地过期，不重新调用模型解析时间。
 
 ## 证据（本次实际运行）
 
@@ -157,6 +225,20 @@
 - 本次受影响小集：`runtime-policy` + `first-contact` + `message-batcher`
   共 57 项全绿（含 runtime-policy 中 collection/可信通知相关既有用例）。
   重跑只更新同一批断言，不把重叠数量累加为新总数。
+- S6C `test/follow-up-window.test.js`：7 个用例，真实 `ChatExitState`/
+  `Store`/`DeliveryRepository`（真实 `ensureRoute`/plan/begin/recordSent
+  生成 `unitId`）、真实 `ScenarioScheduler`，假 `chat`/`deliver`/`readGate`/
+  `activity`，固定注入时钟。覆盖：创建时安静时段一次性顺延；过期窗口
+  `expired` 且 0 模型调用；旧 `needs_time` 本地过期、手写旧 `sending`
+  重启归一为 `unknown` 且不再 due；`sent` 路径单条 assistant-only + 恰好
+  一次 `noteBot`、模型调用时状态为 `sending`；`unknown` 不重发不记录；
+  `cancelForSource` 按 provenance 取消；调度器立即 tick、失败隔离、
+  stop 清 timer 且注册保留。
+- S6C 受影响既有小集：`chat-exit` 13 项、`chat-activity` 2 项、
+  `follow-up` 3 过/16 skip、`integration-wiring` 9 项、`server` 19 项、
+  `group-participation` 11 项、`support-debug` 10 项、
+  `gateway-interactions` 3 项，全部 0 fail。`follow-up` 的 16 个 skip 是
+  已删除的时间解析/发送前 check AI 旧契约，不计入新覆盖。
 - 改动文件 `node --check` 通过；`npm test`/`npm run check` 全量由父任务在
   阶段末执行，本任务未跑。
 
@@ -174,17 +256,30 @@
   表单，`unknown` 启发式未做人工标注校准。
 - 群参与兴趣匹配只是人格公开偏好/观点的本地词面重合，不是语义模型；信息
   不足时静默，宁可少说。
+- **C 的固定窗口与恢复只在假时钟/手工旧状态文件上验证**：没有真实进程崩溃、
+  真实 gateway 超时或真实 OneBot 断线重连样本；`unknown` 恢复逻辑未在真实
+  发送中触发过。
+- **C 没有真实 AI 调用证据**：新路径刻意不调用时间解析/发送前 check 模型，
+  正常内容生成只由假 `chat` 验证一次预算调用；真实模型延迟/失败未实测。
+- C 的取消路径（新输入、recall、debug、takeover）由既有套件与静态接通覆盖，
+  未做真实平台事件并发矩阵。
 
 ## 后续批次依赖
 
 - B 已复用 A 的 `selfNoticeSubject` 与 `group_ban`/`group_decrease`
   `selfAffected` 元数据；B 不修改初见内部生命周期表，只在自身禁言/离群时
   取消本场景 pending。
-- C 接群 producer 的显式接口：`group.tick()` 由既有
-  `FollowUpScheduler.onTick` 统一调用；shutdown 顺序为 `group.close()` →
-  `stage3.close()` → `firstContact.drain()` → `group.drain()`。C 统一回访/
-  收尾时不要新建第二 interval，也不要绕过既有 actions/预算/gateway。
-- D 的睡眠周期/晚安仍待做；本批只复用 `rhythm` 的现有作息门，没有新增
+- C 已完成统一调度迁移：`group.tick()`、回访 tick、idle tick 都注册到
+  `ScenarioScheduler`，生产环境不再由 `FollowUpScheduler` 自建 interval。
+  shutdown 顺序保持 `group.close()` → `stage3.close()` → `firstContact.drain()`
+  → `group.drain()`，`scenarioScheduler.stop()` 在 `followUp.stop()` 之前。
+- C 暴露给后续的接口：`scenarioScheduler.register(id,{tick,stop})`（D 的
+  晚安/周期 producer 在 `start()` 前注册）、`followUp.inspect(routeId)`、
+  `followUp.cancelForRoute/cancelForSource/cancelAll`、
+  `chatExit.cancelForRoute/cancelForSource/cancelAll`、状态条目的
+  `provenance`/`routeId`/`expiresAt`。D 不应新建第二个 timer，也不应复制
+  正文或另造关系/资源权威。
+- D 的睡眠周期/晚安仍待做；C 只复用 `rhythm` 的现有作息门，没有新增
   `sleepCycleId`、偏好三态或跨平台预占。
 - 任何新主动场景必须复用 Hub 父槽、actions 唯一键、source/access/版本门与
   gateway 的 `sent` 单元引用；不得新增平行正文/预算/资源权威。

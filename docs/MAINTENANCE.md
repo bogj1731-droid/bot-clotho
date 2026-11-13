@@ -109,8 +109,9 @@ src/memory.js                AI 长期记忆判断、明确请求保存、JSON �
 src/user-understanding.js    私聊每日理解、7 日汇总、可信身份共享画像与定时调度
 src/conversation-state.js    安全跨场景画像、ACL 上下文、事项/情绪/共同梗、全局拟人情绪、TTL
 src/conversation-style.js    无原文的跨轮回复习惯统计
-src/chat-exit.js             私聊结束判断、终止/回访状态、v1→v2 迁移
-src/follow-up.js             可见上下文回访、到期检查、夜间顺延、重试
+src/chat-exit.js             私聊结束判断、固定回访窗口/来源快照状态、v1→v2 迁移
+src/follow-up.js             可见上下文回访、固定窗口到期检查、本地恢复与取消
+src/hub/scenarios/scenario-scheduler.js  生产唯一 60 秒场景 tick owner（回访/idle/群参与）
 src/gateway/delivery.js    唯一发送实现：打字延迟、分段计划、可取消队列、表达计划逐单元发送（src/delivery.js 仅兼容 re-export）
 src/message-batcher.js       语义等待、ACK 补充、连续消息合并、打断与批次状态
 src/search.js                关键词搜索、中文二元组匹配、打分与排序
@@ -269,9 +270,10 @@ releases/                    历史发布包
 | `followUp.enabled` | `true` | 是否安排终止后的 OneBot 私聊回访。 |
 | `followUp.minMinutes` | `5` | 回访最短分钟数，不能小于 5。 |
 | `followUp.maxMinutes` | `1440` | 回访最长分钟数。 |
-| `followUp.quietHours` | `23..8` | 安静时段，期间不主动发，顺延到结束。 |
+| `followUp.quietHours` | `23..8` | 安静时段；只在创建窗口时顺延一次，执行时不续命。 |
 | `followUp.timezone` | `Asia/Shanghai` | 安静时段和当前时间使用的时区。 |
-| `followUp.retryDelayMinutes` | `5` | 回访生成/发送失败后的重试间隔。 |
+| `followUp.retryDelayMinutes` | `5` | 固定窗口内发送失败后的重试间隔。 |
+| `followUp.expiresMinutes` | `30` | 窗口有效期：`expiresAt = dueAt + expiresMinutes`，1..1440。 |
 | `persona.name` | `Alice` | 未选包时的人格名；选中包后由包的 `name` 提供。 |
 | `persona.preferences` | 默认数组 | 未选包时 Alice 自己的稳定喜好，最多 8 条、每条 1..120 字，写入静态 system；选中包后不合并。 |
 | `persona.opinions` | 默认数组 | 未选包时 Alice 自己的稳定观点，最多 8 条、每条 1..120 字，写入静态 system；选中包后不合并。 |
@@ -361,7 +363,7 @@ releases/                    历史发布包
 
 1. 加载配置。
 2. 初始化 `Store`、`ConversationState`、`UserUnderstanding`、`ChatExitManager` 和 `StickerLibrary`。
-3. 构造 `QQAdapter`、`OneBotAdapter`、`QzonePublisher`、`MemoryManager`、`FollowUpScheduler`、`Engine`、`Autonomy`。
+3. 构造 `QQAdapter`、`OneBotAdapter`、`QzonePublisher`、`MemoryManager`、`FollowUpScheduler`、`Engine`、`Autonomy`，并在 `start()` 前把回访/idle/群参与注册到 `ScenarioScheduler`。
 4. 把 `ConversationState` / `UserUnderstanding` 注入 Engine 和 HTTP 服务；导入成功后由服务调用各自的 `resetAll()`。
 5. 启动适配器和自主调度器。
 6. 处理 SIGINT/SIGTERM：先停消息源和调度器，再 flush 记忆、`ConversationState` 与 `UserUnderstanding`，最后完成退出。
@@ -554,26 +556,19 @@ DeepSeek 思考模式默认开启，默认 effort 为 `high`；思考模式下 `
 
 ### 主动回访
 
-- 判断器先说明为什么适合回访；只有显式 `should_follow_up:false` 且 `followup_minutes:null` 才取消。普通正文、缺失 `should_follow_up` 的旧格式不会取消。
-- 判断器返回 `followup_minutes`；有效范围是 `followUp.minMinutes..maxMinutes`，默认 `5..1440`。
-- 新格式 `should_follow_up:true` 带有效理由和合法分钟数才直接写入 `chat-state.json`；合法分钟数但缺理由时不使用该时间，标记为 `needs_time`。
+- 结束判断仍由 `chatExit` 在 Engine 内完成；判断器先说明为什么适合回访，只有显式 `should_follow_up:false` 且 `followup_minutes:null` 才取消。
+- 合法 `followup_minutes` 必须落在 `followUp.minMinutes..maxMinutes`（默认 `5..1440`）且有明确理由，才会在终止时一次性写入 `chat-state.json` 的固定 `followUpAt` 与 `expiresAt`。
+- 没有合法分钟数/理由（例如空闲终止、旧格式、歧义文本）时本地标记 `skipped`，不再调用第二个 AI 角色重选时间；不会每 5 分钟无限重试。
 - 仅 OneBot 私聊安排回访；官方 QQ 终止时 `followUpAt = null`。
-- 空闲终止同样标记 `needs_time`，复用同一套 AI 时间选择流程。
-- 连续空闲终止次数 `idleCount` 会传给时间提示词；第二次及以后提示 AI 可适当延长，具体由模型决定，不设固定倍数。
-- 终止和收尾表情先完成；`needs_time` 在后台立即连续请求 AI 重选时间。
-- 设置时间时使用最近 20 条上下文（含当前消息）和空闲次数；每次不合法都把上次返回值作为反馈再次请求，最多 3 次，仍不合法则标记 `skipped`。
-- 时间选择、到期检查和生成还读取 `ConversationState.visibleContext(private caller)` 的目标用户视图：共享画像、本人私聊/群自有上下文、结构化未完成事项、用户情绪和共同梗；不使用全局情绪作为理由。
-- 时间选择 system 内容固定，范围、历史和当前时间放在 user；使用 200 tokens、10 秒超时、关闭思考。AI 请求本身失败时直接 `skipped`，本次不安排回访。
-- `src/follow-up.js` 每 60 秒扫描 `scheduled` 到期条目，启动时立即扫描一次，并恢复残留的 `needs_time`。
-- 到期时检查 `followUp.enabled`、暂停、演示模式、AI Key、允许名单、OneBot ready 和安静时段。
-- 23:00–08:00 顺延到安静时段结束；离线、暂停或发送失败保留 `scheduled`，按 `retryDelayMinutes` 重试，最多 3 次，之后标记 `skipped`。
-- 到期后先做一次独立低成本检查：false、理由不足或事件已过时则不发；检查使用 80 tokens、8 秒超时、关闭思考。普通正文不会被当作取消，异常按重试处理。
-- 检查通过后才生成；生成使用人格、`STYLE_CONTRACT`、最近 8 条对话、目标用户可见状态和当前时间，只输出一条短消息；不提交互终止。
-- 时间解析与发送都会比较 `terminatedAt`；用户回来后清除并重新终止时，旧请求结果不能改写新条目或发送到新会话。
-- 发送通过 `deliverReply()` 并显式 `segmentation:false`，与正常回复共用按会话队列和打字延迟；这样部分分段后重试不会重复首段。
-- 发送成功后写入 assistant 历史，标记 `sent`；每次终止只回访一次，连续空闲终止会分别安排。
-- 用户新消息进入 Engine 时会 `chatExit.clear(event)`，删除条目并取消时间解析和回访。
-- 修改回访时机、提示词或重试逻辑后，更新 `test/follow-up.test.js` 并重启 Alice。
+- 创建时若 `followUpAt` 落在 `quietHours`，只顺延一次到安静时段结束；`expiresAt = dueAt + followUp.expiresMinutes`（默认 30 分钟）。执行阶段不再顺延或滑动续命。
+- `src/hub/scenarios/scenario-scheduler.js` 是生产环境唯一的 60 秒 tick owner，注册 `follow-up`、`idle-exit`、`group-participation`；`src/follow-up.js` 自身不再创建 interval，`start()` 只做一次本地过期恢复。
+- 到期时按顺序检查固定窗口、睡眠/安静时段、`followUp.enabled`、暂停、演示模式、AI Key、允许名单、OneBot ready、route、takeover/care 和来源/access；任一不合格本地 `skipped`/`expired`，不补发。
+- 生成前先持久 `claimFollowUp` 写入 `sending`（重启只会恢复为 `unknown`）；通过后才做一次正常预算内的短消息生成，发送前再次核验窗口、live 状态、`readGate.access` 和持久化来源快照版本。
+- 发送仍经 `Stage3Hub`/actions/唯一 gateway，只有 `sent`（或 `partial` 且拿到最近 `unitId`）才写 assistant-only 历史并 `activity.noteBot`；`unknown` 不写历史、不 noteBot、不自动重发，`failed` 只在固定窗口内按 `retryDelayMinutes` 重试。
+- 启动/读取状态时旧 `sending`/`resolving` 一律归一为 `unknown`，旧 `needs_time` 本地过期；没有可信 `dueAt` 的旧记录不从 `now` 续命。
+- 用户新消息进入 Engine 时仍由 `chatExit.clear(event)` 删除条目并取消 pending；来源撤回、debug 失效、takeover 分别调用 `cancelForSource`/`cancelForRoute`/`cancelAll`，只取消未开始候选，在途传输继续真实 settle。
+- 调度器与状态接口：`scenarioScheduler.register(id,{tick,stop})`、`followUp.inspect(routeId)`、`followUp.cancelForRoute/cancelForSource/cancelAll`；新增主动场景在调度器 `start()` 前注册，不新建第二个 interval。
+- 修改回访时机、窗口或恢复逻辑后，更新 `test/follow-up.test.js`、`test/follow-up-window.test.js` 并重启 Alice。
 
 ### 打字延迟
 
@@ -593,7 +588,7 @@ DeepSeek 思考模式默认开启，默认 effort 为 `high`；思考模式下 `
 - 生产接线：`src/index.js` 的 `createReplyFlow().deliverReply/processEvent`；历史提交在 `src/gateway/commit.js`；旧 `src/delivery.js` 仅兼容 re-export，测试直接复用生产工厂。
 - 只允许 QQ/OneBot 长纯文本，最多两段，总字符不超过 180、单段不超过 120；代码、URL、列表/表格、结构化内容、图片、表情、动作结果和 `actionExecuted:true` 不分段。
 - 后续段在发送前按该段文字重新计算 `replyDelay`；不再叠加固定 gap，段间等待同样遵守长度、慢节奏、`jitter` 和 `maxMs`。`delayOverride` 仍只覆盖首段等待。`replyDelay.enabled:false` 禁用分段和等待。
-- 首段前调用提交边界；每段成功后才写对应 assistant 文本。partial/fail 只保留已成功段；主动回访显式关分段以免 scheduler 重试造成重复。
+- 首段前调用提交边界；每段成功后才写对应 assistant 文本。partial/fail 只保留已成功段；主动回访走 `deliverPreparedPlan` 的单单元计划，不再按普通回复分段，避免重试重复。
 - 修改后运行 `test/delivery.test.js`、`test/reply-flow.test.js`、`test/message-batcher.test.js`，并用 OneBot 纯文本回复检查两段顺序和中途打断。
 
 ## 10. 表情库
@@ -713,8 +708,9 @@ node --check public/app.js
 - `test/read-chain.test.js`：真实 SQLite 来源/历史/记忆读链、私聊→群隔离、撤回与独立证据、删除投影清理/墓碑、生成前快照 stale、感知已见/过期。
 - `test/read-engine.test.js`：假模型捕获实际 messages，验证群聊不含私聊历史/记忆、群 recall 不返回私聊记忆。
 - `test/chat-exit.test.js`：私聊结束判断、表情包晚安终止、状态隔离/恢复、v1→v2 迁移、群聊/本机跳过、终止后下一条恢复。
-- `test/chat-activity.test.js`：用户/Alice 活动时间、10 分钟空闲截止、连续未回复计数、空闲终止与回访时间请求。
-- `test/follow-up.test.js`：合法/非法时间、可见上下文与 ACL、无全局情绪、20 条上下文重选、发送前过期取消、请求失败跳过、重启恢复、只发一次、提前取消、夜间顺延、暂停/离线重试和官方 QQ 跳过。
+- `test/chat-activity.test.js`：用户/Alice 活动时间、10 分钟空闲截止、连续未回复计数、空闲终止只标记本地跳过、不请求回访时间。
+- `test/follow-up.test.js`：保留的本地回访契约（取消、链路、提示词边界）；已删除的时间解析/发送前 check AI 旧用例显式 skip。
+- `test/follow-up-window.test.js`：创建时安静顺延一次、固定窗口过期不续命、旧 needs_time/sending 本地恢复、sent 才写 assistant-only/noteBot、unknown 不重发、来源撤回取消、ScenarioScheduler 唯一 tick owner 与失败隔离。
 - `test/delivery.test.js`：延迟公式、简单/慢节奏、纯文本两段计划、代码/URL/动作排除、可取消队列等待、partial 提交和失败恢复。
 - `test/message-batcher.test.js`：语义等待、输入硬上限、ACK 补充、abort 后顺序、未提交补充清理、连续消息合并、重复 ID、生成中打断、发送边界和停止清理。
 - `test/reply-flow.test.js`：生产合并器取消队列 delay、新输入重新生成、分段成功后提交、partial 失败边界、禁用延迟关闭分段。
@@ -1087,7 +1083,8 @@ robocopy "C:\Projects\alice-qqbot" "C:\Backups\alice-qqbot-YYYYMMDD-HHMMSS" /E /
 - [ ] 改了用户理解时，验证了仅收成功提交的私聊、画像位于静态 system 后/历史前、同可信用户跨场景共享枚举、群只取当前发送者、清空/导入阻止 in-flight 结果复活、`/profile reset` 本身不重建画像。
 - [ ] 改了记忆注入时，验证了超限时按重要度降序注入。
 - [ ] 改了回忆搜索时，验证了记忆命中、本地记录回退、OneBot 7 天拉取和全部未命中时承认忘记。
-- [ ] 改了打字延迟或分段时，验证了不同私聊互不阻塞、同会话顺序、取消等待、纯表情/图片/动作不分段、partial 历史边界和主动回访禁分段。
+- [ ] 改了打字延迟或分段时，验证了不同私聊互不阻塞、同会话顺序、取消等待、纯表情/图片/动作不分段、partial 历史边界和主动回访单单元计划。
+- [ ] 改了回访/收尾时，验证了固定窗口、旧 sending 恢复 unknown、sent 才写 assistant-only/noteBot、取消失效，以及 ScenarioScheduler 是唯一 tick owner。
 - [ ] 改了“正在输入”时，验证了两个 OneBot 私聊互不串台、群聊/官方 QQ 无调用、暂停和发送失败会停止。
 - [ ] 改了主动离开聊天时，验证了收尾跳过、下一条恢复、群聊跳过和两个私聊状态隔离。
 - [ ] 改了主动回访时，验证了目标用户可见画像/ACL 上下文、不读全局理由、发送前过期取消、只发一次、提前取消、夜间顺延和离线重试。

@@ -10,9 +10,12 @@ import {
   routeForEvent,
   routeFromConversationKey,
 } from "./core/conversation.js";
+import { routeKey } from "./core/keys.js";
+import { deferFollowUpAt } from "./follow-up.js";
 
 const STATE_VERSION = 2;
 const STATE_FILE = path.join("data", "chat-state.json");
+const PENDING_STATUSES = new Set(["scheduled", "needs_time", "resolving", "sending"]);
 const FOLLOW_UP_STATUSES = new Set([
   "scheduled",
   "needs_time",
@@ -21,6 +24,9 @@ const FOLLOW_UP_STATUSES = new Set([
   "sent",
   "skipped",
   "disabled",
+  "unknown",
+  "expired",
+  "cancelled",
 ]);
 
 function isPlainObject(value) {
@@ -77,6 +83,98 @@ function parseKeyParts(key) {
   };
 }
 
+function normalizeProvenance(raw) {
+  if (!isPlainObject(raw)) return null;
+  const eventId = typeof raw.eventId === "string" && raw.eventId ? raw.eventId : null;
+  const eventAt = optionalTime(raw.eventAt);
+  const sourceEventIds = Array.isArray(raw.sourceEventIds)
+    ? raw.sourceEventIds
+        .filter((id) => typeof id === "string" && id)
+        .slice(0, 64)
+    : [];
+  const sourceKeys = Array.isArray(raw.sourceKeys)
+    ? raw.sourceKeys
+        .filter((key) => typeof key === "string" && key)
+        .slice(0, 64)
+    : [];
+  const inputVersion =
+    Number.isSafeInteger(raw.inputVersion) && raw.inputVersion > 0
+      ? raw.inputVersion
+      : 1;
+  const accessVersion =
+    Number.isSafeInteger(raw.accessVersion) && raw.accessVersion >= 0
+      ? raw.accessVersion
+      : 0;
+  if (!eventId && !eventAt && !sourceEventIds.length && !sourceKeys.length) {
+    return null;
+  }
+  return { eventId, eventAt, sourceEventIds, sourceKeys, inputVersion, accessVersion };
+}
+
+function routeIdOf(route) {
+  if (!isPlainObject(route)) return null;
+  try {
+    return routeKey(route);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 终止时保存最小的来源足迹，供重启/后台重新核对 Hub 使用。
+ * 只复制 ID/版本，不复制正文；没有可核对来源时返回 null，不拿 timer 或默认值冒充。
+ */
+function provenanceForTermination(event, scope, at) {
+  const origin = scope?.origin ?? null;
+  const access = origin?.access ?? scope?.access ?? null;
+  const snapshot = origin?.sourceSnapshot ?? scope?.sourceSnapshot ?? null;
+  const sourceEventIds = [];
+  const addId = (id) => {
+    if (typeof id === "string" && id && !sourceEventIds.includes(id)) {
+      if (sourceEventIds.length < 64) sourceEventIds.push(id);
+    }
+  };
+  for (const id of origin?.sourceEventIds ?? []) addId(id);
+  for (const id of event?.sourceEventIds ?? []) addId(id);
+  addId(event?.ledgerEventId);
+  addId(event?.platformEventId);
+  const sourceKeys = [];
+  const addKey = (key) => {
+    if (typeof key === "string" && key && !sourceKeys.includes(key)) {
+      if (sourceKeys.length < 64) sourceKeys.push(key);
+    }
+  };
+  for (const key of snapshot?.keys ?? []) addKey(key);
+  for (const source of snapshot?.sources ?? []) addKey(source?.key ?? source);
+  const eventId =
+    typeof event?.platformEventId === "string" && event.platformEventId
+      ? event.platformEventId
+      : typeof event?.ledgerEventId === "string" && event.ledgerEventId
+        ? event.ledgerEventId
+        : null;
+  const rawTimestamp = event?.timestamp;
+  const eventAt = Number.isFinite(rawTimestamp)
+    ? new Date(rawTimestamp).toISOString()
+    : typeof rawTimestamp === "string" && Number.isFinite(Date.parse(rawTimestamp))
+      ? new Date(rawTimestamp).toISOString()
+      : at;
+  if (!eventId && !sourceEventIds.length && !sourceKeys.length) return null;
+  return {
+    eventId,
+    eventAt,
+    sourceEventIds,
+    sourceKeys,
+    inputVersion:
+      Number.isSafeInteger(origin?.inputVersion) && origin.inputVersion > 0
+        ? origin.inputVersion
+        : 1,
+    accessVersion:
+      Number.isSafeInteger(access?.version) && access.version >= 0
+        ? access.version
+        : 0,
+  };
+}
+
 function normalizeEntry(key, raw) {
   const parts = parseKeyParts(key);
   if (!parts || !isPlainObject(raw)) {
@@ -84,6 +182,7 @@ function normalizeEntry(key, raw) {
   }
   const terminatedAt = normalizeTime(raw.terminatedAt ?? raw.at);
   const followUpAt = optionalTime(raw.followUpAt);
+  const expiresAt = optionalTime(raw.expiresAt);
   const followUpMinutes =
     Number.isInteger(raw.followUpMinutes) && raw.followUpMinutes >= 0
       ? raw.followUpMinutes
@@ -93,8 +192,11 @@ function normalizeEntry(key, raw) {
     : followUpAt
       ? "scheduled"
       : "disabled";
-  if (followUpStatus === "sending") followUpStatus = "scheduled";
-  if (followUpStatus === "resolving") followUpStatus = "needs_time";
+  // 旧实现把“已开始模型/时间解析”的中间态读回为可重试状态，重启会再次付费。
+  // 结果未知的中间态一律恢复为 unknown：不重发、不重新解析、不改从 now 续命。
+  if (followUpStatus === "sending" || followUpStatus === "resolving") {
+    followUpStatus = "unknown";
+  }
   const channel = typeof raw.channel === "string" && raw.channel ? raw.channel : parts.channel;
   const conversationId =
     typeof raw.conversationId === "string" && raw.conversationId
@@ -125,11 +227,14 @@ function normalizeEntry(key, raw) {
     userId,
     conversationId,
     route,
+    routeId: routeIdOf(route),
     followUpAt,
+    expiresAt,
     followUpMinutes,
     followUpStatus,
     followupReason,
     followupShouldFollowUp,
+    provenance: normalizeProvenance(raw.provenance),
     followUpAttempts:
       Number.isInteger(raw.followUpAttempts) && raw.followUpAttempts >= 0
         ? raw.followUpAttempts
@@ -314,6 +419,7 @@ export class ChatExitState {
       const settings = typeof options === "string" ? { at: options } : options;
       const at = normalizeTime(settings.at ?? new Date().toISOString());
       const followUpAt = optionalTime(settings.followUpAt);
+      const expiresAt = optionalTime(settings.expiresAt);
       const followUpMinutes =
         Number.isInteger(settings.followUpMinutes) && settings.followUpMinutes >= 0
           ? settings.followUpMinutes
@@ -329,16 +435,18 @@ export class ChatExitState {
           : requestedStatus;
       const next = structuredClone(this.data);
       const conversationKey = conversationKeyFor(event);
+      const route = routeForEvent(event) ?? routeFromConversationKey(conversationKey);
       next.conversations[key] = {
         terminatedAt: at,
         conversationKey,
-        route:
-          routeForEvent(event) ?? routeFromConversationKey(conversationKey),
+        route,
+        routeId: routeIdOf(route),
         channel: event.channel,
         scope: "private",
         userId: String(event.userId),
         conversationId: String(event.conversationId),
         followUpAt: followUpStatus === "scheduled" ? followUpAt : null,
+        expiresAt: followUpStatus === "scheduled" ? expiresAt : null,
         followUpMinutes,
         followUpStatus,
         followupReason:
@@ -349,6 +457,7 @@ export class ChatExitState {
           typeof settings.followupShouldFollowUp === "boolean"
             ? settings.followupShouldFollowUp
             : null,
+        provenance: normalizeProvenance(settings.provenance),
         followUpAttempts: 0,
         lastAttemptAt: null,
         nextAttemptAt: null,
@@ -383,7 +492,7 @@ export class ChatExitState {
 
   async setFollowUpTime(
     key,
-    { minutes, at, reason = null, expectedTerminatedAt = null },
+    { minutes, at, expiresAt = null, reason = null, expectedTerminatedAt = null },
   ) {
     return this._locked(async () => {
       const entry = this.data.conversations[key];
@@ -402,6 +511,7 @@ export class ChatExitState {
       next.conversations[key] = {
         ...entry,
         followUpAt,
+        expiresAt: optionalTime(expiresAt),
         followUpMinutes: minutes,
         followUpStatus: "scheduled",
         followupReason:
@@ -581,6 +691,134 @@ export class ChatExitState {
       nextAttemptAt: null,
       lastError,
     }, expectedTerminatedAt);
+  }
+
+  async markFollowUpUnknown(key, lastError = null, expectedTerminatedAt = null) {
+    return this.completeFollowUp(key, {
+      status: "unknown",
+      nextAttemptAt: null,
+      lastError,
+    }, expectedTerminatedAt);
+  }
+
+  async markFollowUpExpired(key, lastError = null, expectedTerminatedAt = null) {
+    return this.completeFollowUp(key, {
+      status: "expired",
+      nextAttemptAt: null,
+      lastError,
+    }, expectedTerminatedAt);
+  }
+
+  /** 旧无本地时间的 needs_time/resolving：本地过期，不进入任何模型解析。 */
+  async expireNeedsTime(reason = "legacy_needs_time_no_local_time") {
+    return this._locked(async () => {
+      const next = structuredClone(this.data);
+      let count = 0;
+      for (const [key, entry] of Object.entries(next.conversations)) {
+        if (entry.followUpStatus !== "needs_time" && entry.followUpStatus !== "resolving") {
+          continue;
+        }
+        next.conversations[key] = {
+          ...entry,
+          followUpStatus: "expired",
+          followUpAt: null,
+          expiresAt: null,
+          nextAttemptAt: null,
+          lastError: reason.slice(0, 300),
+        };
+        count += 1;
+      }
+      if (count > 0) {
+        this.data = next;
+        await this._write();
+      }
+      return count;
+    });
+  }
+
+  async pendingEntriesForRoute(routeId) {
+    return this._locked(async () => {
+      if (typeof routeId !== "string" || !routeId) return [];
+      return Object.entries(this.data.conversations)
+        .filter(
+          ([, entry]) =>
+            PENDING_STATUSES.has(entry.followUpStatus) &&
+            (entry.routeId ?? routeIdOf(entry.route)) === routeId,
+        )
+        .map(([key, entry]) => ({ key, ...structuredClone(entry) }));
+    });
+  }
+
+  _cancelWhere(predicate, reason) {
+    return this._locked(async () => {
+      const next = structuredClone(this.data);
+      let count = 0;
+      for (const [key, entry] of Object.entries(next.conversations)) {
+        if (!PENDING_STATUSES.has(entry.followUpStatus)) continue;
+        if (!predicate(entry, key)) continue;
+        next.conversations[key] = {
+          ...entry,
+          followUpStatus: "cancelled",
+          nextAttemptAt: null,
+          lastError: String(reason ?? "cancelled").slice(0, 300),
+        };
+        count += 1;
+      }
+      if (count > 0) {
+        this.data = next;
+        await this._write();
+      }
+      return count;
+    });
+  }
+
+  /** 新输入/接管/关闭场景时按路由取消尚未交付的候选。 */
+  async cancelPendingForRoute(routeId, reason = "cancelled") {
+    if (typeof routeId !== "string" || !routeId) return 0;
+    return this._cancelWhere(
+      (entry) => (entry.routeId ?? routeIdOf(entry.route)) === routeId,
+      reason,
+    );
+  }
+
+  /** 撤回/纠正来源：只取消 provenance 明确引用了这些事件的候选。 */
+  async cancelPendingForSource({ routeId = null, eventIds = [], reason = "source_withdrawn" } = {}) {
+    const ids = new Set(
+      (Array.isArray(eventIds) ? eventIds : [eventIds]).filter(
+        (id) => typeof id === "string" && id,
+      ),
+    );
+    if (ids.size === 0) return 0;
+    return this._cancelWhere((entry) => {
+      if (routeId && (entry.routeId ?? routeIdOf(entry.route)) !== routeId) {
+        return false;
+      }
+      const provenance = entry.provenance;
+      if (!provenance) return false;
+      if (typeof provenance.eventId === "string" && ids.has(provenance.eventId)) {
+        return true;
+      }
+      return Array.isArray(provenance.sourceEventIds)
+        ? provenance.sourceEventIds.some((id) => ids.has(id))
+        : false;
+    }, reason);
+  }
+
+  /** 关闭 debug/场景时按路由列表（或全部）取消候选。 */
+  async cancelAllPending(reason = "cancelled", { routeIds = null } = {}) {
+    const ids =
+      routeIds === null
+        ? null
+        : new Set(
+            (Array.isArray(routeIds) ? routeIds : [routeIds]).filter(
+              (id) => typeof id === "string" && id,
+            ),
+          );
+    if (ids && ids.size === 0) return 0;
+    return this._cancelWhere((entry) => {
+      if (!ids) return true;
+      return ids.has(entry.routeId ?? routeIdOf(entry.route));
+    }, reason);
   }
 
   async snapshot() {
@@ -777,6 +1015,19 @@ export class ChatExitManager {
       this._warn("清除聊天终止状态失败", error);
       return false;
     }
+  }
+
+  /** 接管/暂停/关闭场景：只取消未交付候选，已提交的传输保持真实结果。 */
+  async cancelForRoute(routeId, reason = "cancelled") {
+    return this.state.cancelPendingForRoute(routeId, reason);
+  }
+
+  async cancelForSource({ routeId = null, eventIds = [], reason = "source_withdrawn" } = {}) {
+    return this.state.cancelPendingForSource({ routeId, eventIds, reason });
+  }
+
+  async cancelAll(reason = "cancelled", { routeIds = null } = {}) {
+    return this.state.cancelAllPending(reason, { routeIds });
   }
 
   _warn(message, error) {
@@ -1002,9 +1253,11 @@ export class ChatExitManager {
       },
     };
     const at = this.now().toISOString();
+    const atMs = Date.parse(at);
     let followUpStatus = "disabled";
     let followUpMinutes = null;
     let followUpAt = null;
+    let expiresAt = null;
     let lastError = null;
     const declined = decision.shouldFollowUp === false;
     if (followUp.enabled && event.channel === "onebot") {
@@ -1016,17 +1269,17 @@ export class ChatExitManager {
       if (declined) {
         followUpStatus = "skipped";
         lastError = "followup_declined";
-      } else if (valid && decision.shouldFollowUp !== true) {
-        // Missing should_follow_up is the legacy time-only contract.
+      } else if (valid && (decision.shouldFollowUp !== true || decision.followupReason)) {
+        // 时间在这里一次定死：作息顺延只发生在创建时，dueAt/expiresAt 之后不滑动。
+        const deferred = deferFollowUpAt(atMs + requested * 60_000, followUp);
+        const dueMs = deferred.getTime();
         followUpStatus = "scheduled";
         followUpMinutes = requested;
-        followUpAt = new Date(Date.parse(at) + requested * 60_000).toISOString();
-      } else if (valid && decision.followupReason) {
-        followUpStatus = "scheduled";
-        followUpMinutes = requested;
-        followUpAt = new Date(Date.parse(at) + requested * 60_000).toISOString();
+        followUpAt = new Date(dueMs).toISOString();
+        expiresAt = new Date(dueMs + followUp.expiresMinutes * 60_000).toISOString();
       } else {
-        followUpStatus = "needs_time";
+        // 无本地可确定时间：本地放弃，不再发起单独的时间解析模型。
+        followUpStatus = "skipped";
         lastError = `invalid_followup_minutes: ${
           requested === null ? "missing" : requested
         }`;
@@ -1038,27 +1291,16 @@ export class ChatExitManager {
       entry = await this.state.markTerminated(event, {
         at,
         followUpAt,
+        expiresAt,
         followUpMinutes,
         followUpStatus,
         followupReason: decision.followupReason,
         followupShouldFollowUp: declined ? false : decision.shouldFollowUp,
         lastError,
+        provenance: provenanceForTermination(event, scope, at),
       });
     } catch (error) {
       this._warn("记录聊天终止时间失败", error);
-    }
-    if (entry && followUpStatus === "needs_time") {
-      try {
-        this.onNeedsTime?.({
-          event,
-          history,
-          text,
-          config,
-          key: chatExitKey(event),
-        });
-      } catch (error) {
-        this._warn("触发回访时间解析失败", error);
-      }
     }
     return {
       terminate: true,
@@ -1069,7 +1311,7 @@ export class ChatExitManager {
       followUpStatus,
       followupReason: decision.followupReason,
       shouldFollowUp: decision.shouldFollowUp,
-      needsTime: Boolean(entry && followUpStatus === "needs_time"),
+      needsTime: false,
     };
   }
 }

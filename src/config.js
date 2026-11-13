@@ -76,6 +76,8 @@ export const followUpDefaults = Object.freeze({
   quietHours: Object.freeze({ start: 23, end: 8 }),
   timezone: "Asia/Shanghai",
   retryDelayMinutes: 5,
+  // 创建时固定执行窗口：dueAt 之后最多再等这么久，过期不补发、不滑动续命。
+  expiresMinutes: 30,
 });
 
 /**
@@ -1066,6 +1068,13 @@ function validateConfig(config) {
     followUp.retryDelayMinutes > 60
   ) {
     throw new TypeError("followUp.retryDelayMinutes 必须是 1..60 的整数");
+  }
+  if (
+    !Number.isInteger(followUp.expiresMinutes) ||
+    followUp.expiresMinutes < 1 ||
+    followUp.expiresMinutes > 1440
+  ) {
+    throw new TypeError("followUp.expiresMinutes 必须是 1..1440 的整数");
   }
   if (!isPlainObject(config.firstContact)) {
     throw new TypeError("firstContact 必须是对象");

@@ -1,40 +1,12 @@
 import { chat as defaultChat } from "./ai.js";
 import { followUpDefaults } from "./config.js";
 import { conversationStateKey } from "./conversation-state.js";
-import { extractJson } from "./memory.js";
 import { STYLE_CONTRACT } from "./style.js";
 import { conversationKeyFor, routeFromConversationKey } from "./core/conversation.js";
 import { routeKey } from "./core/keys.js";
 import { buildExpressionPlan } from "./gateway/expression-plan.js";
 
-const TICK_MS = 60_000;
-const QUIET_JITTER_MINUTES = 15;
 const MAX_FOLLOW_UP_ATTEMPTS = 3;
-
-export const FOLLOW_UP_TIME_SYSTEM_PROMPT = `你是 Alice 的回访时间选择器。根据 user 消息里的最近对话、话题依据、当前时间和允许范围，判断 Alice 之后是否适合主动联系，以及何时联系。
-
-先判断 should_follow_up：
-- 有未完成话题、明确事件或自然关心由头时才为 true。
-- 对方明确说不想联系、不要找、需要独处，或上下文已经收尾且没有合适由头时，必须为 false。
-- 用户连续多次未回复时可以延长或取消，不能机械固定延长。
-
-如果应该回访，followup_reason 写一句简短依据，说明接续哪个未完成话题或明确事件。不要写“主动问候”“关心一下”这种空泛理由，不要复述敏感信息。
-如果 followup_minutes 是合法整数，可以沿用；非法值必须重新选择。
-如果不应回访，followup_reason 为空字符串，followup_minutes 为 null。
-
-只输出合法 JSON，不要 Markdown，不要解释：
-{"should_follow_up": true, "followup_reason": "接续考试结果的话题", "followup_minutes": 60}`;
-
-export const FOLLOW_UP_CHECK_SYSTEM_PROMPT = `你是 Alice 主动回访前的独立检查器。判断现在是否仍然值得发送一条主动私聊。
-
-只在有清晰、未过期的未完成话题、明确事件或自然关心由头时返回 should_send_now=true。
-如果事件已经过去、话题不再适合接续、对方明确不想联系、上下文已经自然结束，或现在发送像机械问候，返回 false。
-如果结构化短期状态与最近对话冲突，以最近对话为准；已经完成或撤销的事项不能继续当作回访理由。
-不要因为到了预定时间就默认发送。对不确定或过时的内容采取保守策略。
-reason 只写一句简短依据，不复述敏感信息。
-
-只输出合法 JSON，不要 Markdown，不要解释：
-{"should_send_now": true, "reason": "对方说晚点会告知考试结果"}`;
 
 function settingsFor(config) {
   return {
@@ -202,78 +174,6 @@ function visibleContextText(visibleState) {
   )}`;
 }
 
-export function buildFollowUpTimeMessages({
-  history = [],
-  text,
-  minMinutes,
-  maxMinutes,
-  feedback,
-  idleCount = 0,
-  followupReason = "",
-  visibleState = null,
-  now = null,
-  timeZone = "Asia/Shanghai",
-}) {
-  const content = [
-    `允许的回访范围：${minMinutes}–${maxMinutes} 分钟；followup_minutes 必须是该范围内的整数。`,
-    now
-      ? `当前时间：${formatLocalTime(now, timeZone)}`
-      : "",
-    `最近对话：\n${contextText(history, text)}`,
-    visibleContextText(visibleState),
-    followupReason ? `已有的回访理由：${followupReason}` : "",
-    idleCount > 0
-      ? `本次是用户连续第 ${idleCount} 次因超时未回复而结束。请根据上下文决定是否延长回访时间；可以适当延长，但不要机械固定。`
-      : "",
-    feedback ? `上次输出不合法：${feedback}\n请重新按规则选择一个合法整数。` : "",
-    "请只输出 JSON。",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-  return [
-    { role: "system", content: FOLLOW_UP_TIME_SYSTEM_PROMPT },
-    { role: "user", content },
-  ];
-}
-
-export function parseFollowUpDecision(text) {
-  const parsed = extractJson(text);
-  if (!parsed) {
-    const legacy = String(text ?? "").trim();
-    if (/^-?\d+$/u.test(legacy)) {
-      return {
-        shouldFollowUp: null,
-        reason: "",
-        minutes: Number(legacy),
-      };
-    }
-    return null;
-  }
-  if (typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const raw =
-    parsed?.followup_minutes ??
-    parsed?.followUpMinutes ??
-    parsed?.followupMinutes ??
-    parsed?.minutes;
-  const numeric = raw === null ? null : Number(raw);
-  const minutes = numeric !== null && Number.isInteger(numeric) ? numeric : null;
-  const rawShould =
-    parsed.should_follow_up ?? parsed.shouldFollowUp ?? parsed.followup_should;
-  const shouldFollowUp =
-    typeof rawShould === "boolean" ? rawShould : null;
-  const rawReason =
-    parsed.followup_reason ?? parsed.followUpReason ?? parsed.followupReason;
-  const reason =
-    typeof rawReason === "string"
-      ? rawReason.trim().replace(/\s+/gu, " ").slice(0, 200)
-      : "";
-  return { shouldFollowUp, reason, minutes };
-}
-
-export function parseFollowUpMinutes(text) {
-  return parseFollowUpDecision(text)?.minutes ?? null;
-}
-
 function localParts(date, timeZone) {
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -315,6 +215,18 @@ function nextQuietEnd(date, quietHours, timeZone) {
     candidate.setMinutes(candidate.getMinutes() + 1);
   }
   return new Date(date.getTime() + 60 * 60 * 1000);
+}
+
+/**
+ * 创建回访时的唯一一次作息顺延：落在安静时段内则推到安静结束整点，
+ * 不在这里重试、不滑动；之后 dueAt 固定不变。
+ */
+export function deferFollowUpAt(at, { quietHours, timezone } = {}) {
+  if (!quietHours) return new Date(at);
+  const date = new Date(at);
+  const parts = localParts(date, timezone || "Asia/Shanghai");
+  if (!isQuietHour(parts.hour, quietHours)) return date;
+  return nextQuietEnd(date, quietHours, timezone || "Asia/Shanghai");
 }
 
 function formatLocalTime(date, timeZone) {
@@ -369,60 +281,6 @@ export function buildFollowUpMessages({
   ];
 }
 
-export function buildFollowUpCheckMessages({
-  config,
-  history = [],
-  entry,
-  now,
-  timeZone = "Asia/Shanghai",
-  visibleState = null,
-}) {
-  const terminatedAt = Date.parse(entry?.terminatedAt ?? "");
-  const nowAt = Date.parse(now);
-  const elapsedMinutes =
-    Number.isFinite(terminatedAt) && Number.isFinite(nowAt)
-      ? Math.max(0, Math.round((nowAt - terminatedAt) / 60_000))
-      : null;
-  const content = [
-    `当前时间：${formatLocalTime(now, timeZone)}`,
-    entry?.terminatedAt
-      ? `该会话结束时间：${formatLocalTime(new Date(entry.terminatedAt), timeZone)}`
-      : "",
-    elapsedMinutes === null ? "" : `距结束已过：${elapsedMinutes} 分钟`,
-    entry?.followUpAt
-      ? `原计划回访时间：${formatLocalTime(new Date(entry.followUpAt), timeZone)}`
-      : "",
-    `本次是第 ${Number(entry?.followUpAttempts) || 1} 次发送前检查。`,
-    `预定回访理由：${entry?.followupReason || "（未提供）"}`,
-    visibleContextText(visibleState),
-    `最近对话：\n${contextText(history)}`,
-    "请判断此刻是否仍值得联系。只输出 JSON。",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-  return [
-    { role: "system", content: FOLLOW_UP_CHECK_SYSTEM_PROMPT },
-    {
-      role: "user",
-      content: `${config?.persona?.name ? `人格：${config.persona.name}\n\n` : ""}${content}`,
-    },
-  ];
-}
-
-export function parseFollowUpCheckDecision(text) {
-  const parsed = extractJson(text);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const rawShould =
-    parsed.should_send_now ?? parsed.shouldSendNow ?? parsed.should_follow_up;
-  if (typeof rawShould !== "boolean") return null;
-  const reason =
-    typeof parsed.reason === "string"
-      ? parsed.reason.trim().replace(/\s+/gu, " ").slice(0, 200)
-      : "";
-  if (rawShould && !reason) return null;
-  return { shouldSendNow: rawShould, reason };
-}
-
 export class FollowUpScheduler {
   constructor({
     getConfig,
@@ -435,11 +293,10 @@ export class FollowUpScheduler {
     requireRoute = false,
     logger = console,
     now = () => new Date(),
-    setIntervalImpl = globalThis.setInterval,
-    clearIntervalImpl = globalThis.clearInterval,
     fetchImpl,
     random = Math.random,
-    onTick = null,
+    readGate = null,
+    activity = null,
     stage3 = null,
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
@@ -459,8 +316,19 @@ export class FollowUpScheduler {
         "conversationState.visibleContext/context 必须提供函数或未提供",
       );
     }
-    if (onTick !== null && typeof onTick !== "function") {
-      throw new TypeError("onTick 必须是函数或 null");
+    if (
+      readGate !== null &&
+      (typeof readGate?.access !== "function" ||
+        typeof readGate?.captureSnapshot !== "function" ||
+        typeof readGate?.snapshotIsCurrent !== "function")
+    ) {
+      throw new TypeError("readGate 必须提供 access/captureSnapshot/snapshotIsCurrent");
+    }
+    if (
+      activity !== null &&
+      typeof activity?.noteBot !== "function"
+    ) {
+      throw new TypeError("activity 必须提供 noteBot 或未提供");
     }
     if (
       stage3 !== null &&
@@ -481,36 +349,30 @@ export class FollowUpScheduler {
     this.requireRoute = requireRoute;
     this.logger = logger;
     this.now = now;
-    this.setIntervalImpl = setIntervalImpl;
-    this.clearIntervalImpl = clearIntervalImpl;
     this.fetchImpl = fetchImpl;
     this.random = random;
-    this.onTick = onTick;
-    this.timer = null;
+    this.readGate = readGate;
+    this.activity = activity;
     this.started = false;
     this.stopped = true;
     this.queue = Promise.resolve();
     this.inflight = null;
-    this._timeTasks = new Map();
   }
 
   async init() {
     return this;
   }
 
+  /**
+   * 兼容旧调用：不再创建自己的永久 interval。生产 tick 由统一场景调度驱动；
+   * start() 只标记启用并立即做一次本地恢复（不发起任何模型调用）。
+   */
   async start() {
     if (this.started && !this.stopped) return this;
     this.started = true;
     this.stopped = false;
-    if (!this.timer) {
-      this.timer = this.setIntervalImpl(() => {
-        this.tick().catch((error) => this._warn("主动回访 tick 失败", error));
-      }, TICK_MS);
-      this.timer?.unref?.();
-    }
-    this.tick().catch((error) => this._warn("主动回访启动检查失败", error));
-    this.resolvePendingTimes().catch((error) =>
-      this._warn("回访时间恢复解析失败", error),
+    this.notifyNeedsTime().catch((error) =>
+      this._warn("回访恢复失败", error),
     );
     return this;
   }
@@ -518,10 +380,6 @@ export class FollowUpScheduler {
   async stop() {
     this.stopped = true;
     this.started = false;
-    if (this.timer) {
-      this.clearIntervalImpl(this.timer);
-      this.timer = null;
-    }
     await this.queue.catch(() => {});
     return { stopped: true };
   }
@@ -536,218 +394,40 @@ export class FollowUpScheduler {
     }
   }
 
-  async notifyNeedsTime(context = {}) {
-    return this.resolvePendingTimes(context);
-  }
-
-  async resolvePendingTimes(context = {}) {
-    if (context?.key) {
-      return this._startTimeResolution(context);
-    }
-    const pending = await this.state.needsTimeFollowUps();
-    const tasks = pending.map((entry) =>
-      this._startTimeResolution({ key: entry.key }),
+  /**
+   * 兼容旧调用（chat-exit onNeedsTime）：不再解析时间，直接本地过期。
+   * 缺少本地可确定时间的记录不进入模型，也不会从 now 续命。
+   */
+  async notifyNeedsTime() {
+    const expired = await this.state.expireNeedsTime(
+      "legacy_needs_time_no_local_time",
     );
-    return Promise.allSettled(tasks);
+    return { expired };
   }
 
-  _startTimeResolution(context) {
-    const key = context?.key;
-    if (typeof key !== "string" || !key) return Promise.resolve(null);
-    if (this._timeTasks.has(key)) return this._timeTasks.get(key);
-    const task = this._resolveTimeLoop(context)
-      .catch((error) => {
-        this._warn("回访时间解析失败", error);
-        return null;
-      })
-      .finally(() => {
-        this._timeTasks.delete(key);
-      });
-    this._timeTasks.set(key, task);
-    return task;
+  async resolvePendingTimes() {
+    return this.notifyNeedsTime();
   }
 
-  async _resolveTimeLoop({
-    key,
-    history,
-    text,
-    config,
-    idleCount = 0,
-    sourceEventIds = [],
-    sourceSnapshot,
-    access,
-  }) {
-    const currentConfig = config ?? (await this.getConfig());
-    const settings = settingsFor(currentConfig);
-    if (!settings.enabled) return { key, status: "disabled" };
-    let entry = await this.state.getEntryByKey(key);
-    if (!entry) return { key, status: "cancelled", reason: "missing" };
-    const expectedTerminatedAt = entry.terminatedAt;
-    if (entry.followUpStatus === "needs_time") {
-      const claimed = await this.state.claimTimeResolution(
-        key,
-        this._now().toISOString(),
-      );
-      if (!claimed) {
-        entry = await this.state.getEntryByKey(key);
-        if (!entry || entry.followUpStatus !== "resolving") {
-          return { key, status: "cancelled", reason: "busy" };
-        }
-      }
-    } else if (entry.followUpStatus !== "resolving") {
-      return { key, status: "cancelled", reason: entry.followUpStatus };
-    }
-
-    let currentHistory = history;
-    if (!currentHistory) {
-      try {
-        currentHistory = await this.store.history(entry.conversationKey);
-      } catch (error) {
-        await this.state.markFollowUpSkipped(
-          key,
-          `history_failed: ${error?.message ?? error}`,
-          expectedTerminatedAt,
-        );
-        return { key, status: "skipped", reason: "history_failed" };
-      }
-    }
-    const currentVisibleState = await this._visibleContext(
-      entry,
-      currentConfig,
-      this._now(),
-    );
-    const route = entry.route ?? routeFromConversationKey(entry.conversationKey);
-    const ids = this._mergeSourceIds(
-      sourceEventIds,
-      this._sourceIdsFromHistory(currentHistory),
-      await this._sourceIdsFromStore(entry),
-    );
-
-    if (this.stage3 && !route) {
-      await this.state.markFollowUpSkipped(
-        key,
-        "missing_route",
-        expectedTerminatedAt,
-      );
-      return { key, status: "skipped", reason: "missing_route" };
-    }
-    if (this.stage3 && ids.length === 0) {
-      await this.state.markFollowUpSkipped(
-        key,
-        "missing_source",
-        expectedTerminatedAt,
-      );
-      return { key, status: "skipped", reason: "missing_source" };
-    }
-
-    const execute = async (scope = null) => {
-      const effectiveConfig = scope?.config ?? currentConfig;
-      const requestNow = this._now();
-      let reply;
-      try {
-        reply = await (scope ? scope.chat : this.chat)({
-          config: {
-            ...effectiveConfig.ai,
-            temperature: 0,
-          },
-          messages: buildFollowUpTimeMessages({
-            history: currentHistory,
-            text,
-            minMinutes: settings.minMinutes,
-            maxMinutes: settings.maxMinutes,
-            idleCount,
-            followupReason: entry.followupReason,
-            visibleState: currentVisibleState,
-            now: requestNow,
-            timeZone: settings.timezone,
-          }),
-          timeoutMs: 10_000,
-          maxTokens: 200,
-          thinking: "disabled",
-          fetchImpl: this.fetchImpl,
-        });
-      } catch (error) {
-        if (this.stage3 && this._isStage3Error(error)) {
-          return this._stage3Skip(key, expectedTerminatedAt, error);
-        }
-        await this.state.markFollowUpSkipped(
-          key,
-          `time_request_failed: ${String(error?.message ?? error).slice(0, 200)}`,
-          expectedTerminatedAt,
-        );
-        return { key, status: "skipped", reason: "time_request_failed" };
-      }
-
-      const liveEntry = await this.state.getEntryByKey(key);
-      if (
-        !liveEntry ||
-        liveEntry.terminatedAt !== expectedTerminatedAt ||
-        !["resolving", "needs_time"].includes(liveEntry.followUpStatus)
-      ) {
-        return { key, status: "cancelled", reason: "state_changed" };
-      }
-      const decision = parseFollowUpDecision(reply?.content);
-      if (!decision) {
-        await this.state.markFollowUpSkipped(
-          key,
-          "invalid_time_decision",
-          expectedTerminatedAt,
-        );
-        return { key, status: "skipped", reason: "invalid_time_decision" };
-      }
-      if (decision.shouldFollowUp === false) {
-        await this.state.markFollowUpSkipped(
-          key,
-          "followup_declined",
-          expectedTerminatedAt,
-        );
-        return { key, status: "skipped", reason: "followup_declined" };
-      }
-      const minutes = decision.minutes;
-      if (
-        Number.isInteger(minutes) &&
-        minutes >= settings.minMinutes &&
-        minutes <= settings.maxMinutes &&
-        (decision.shouldFollowUp !== true || decision.reason)
-      ) {
-        const dueAt = new Date(
-          Date.parse(liveEntry.terminatedAt) + minutes * 60_000,
-        ).toISOString();
-        await this.state.setFollowUpTime(key, {
-          minutes,
-          at: dueAt,
-          reason: decision.reason || liveEntry.followupReason,
-          expectedTerminatedAt,
-        });
-        return { key, status: "scheduled", minutes };
-      }
-
-      await this.state.markFollowUpSkipped(
-        key,
-        "invalid_time_decision",
-        expectedTerminatedAt,
-      );
-      return { key, status: "skipped", reason: "invalid_time_decision" };
-    };
-
-    if (!this.stage3) return execute(null);
-    try {
-      return await this.stage3.runWork(
-        {
-          type: "followup",
-          route,
-          sourceEventIds: ids,
-          ...(sourceSnapshot ? { sourceSnapshot } : {}),
-          ...(access ? { access } : {}),
-          dedupeKey: `followup:time:${routeKey(route)}:${expectedTerminatedAt}`,
-          joinExisting: false,
-        },
-        execute,
-      );
-    } catch (error) {
-      return this._stage3Skip(key, expectedTerminatedAt, error);
-    }
+  /** 只读：给统一调度/D 场景查看某 route 的待执行回访。 */
+  inspect(routeId) {
+    return { routeId, entries: this.state.pendingEntriesForRoute(routeId) };
   }
+
+  async cancelForRoute(routeId, reason = "cancelled") {
+    return this.state.cancelPendingForRoute(routeId, reason);
+  }
+
+  async cancelForSource({ routeId, eventIds, reason = "source_withdrawn" }) {
+    return this.state.cancelPendingForSource({ routeId, eventIds, reason });
+  }
+
+  async cancelAll(reason = "cancelled", { routeIds = null } = {}) {
+    return this.state.cancelAllPending(reason, { routeIds });
+  }
+
+
+
 
   _sourceIdsFromHistory(history) {
     const ids = [];
@@ -938,24 +618,28 @@ export class FollowUpScheduler {
   }
 
   async _tickNow() {
-    if (this.onTick) {
-      try {
-        Promise.resolve(this.onTick()).catch((error) => {
-          this._warn("定时空间检查失败", error);
-        });
-      } catch (error) {
-        this._warn("定时空间检查失败", error);
-      }
-    }
     const config = await this.getConfig();
     const settings = settingsFor(config);
     if (!settings.enabled) return { processed: 0, skipped: "disabled" };
+    // 旧 needs_time/resolving 没有本地明确时间：本地过期，绝不进入模型。
+    await this.state.expireNeedsTime("legacy_needs_time_no_local_time");
     const entries = await this.state.dueFollowUps(this._now());
     const results = [];
     for (const entry of entries) {
       results.push(await this._process(entry, config, settings));
     }
     return { processed: results.length, results };
+  }
+
+  /** 创建时固定的执行窗口；旧记录从可信 followUpAt 推导，绝不从 now 续命。 */
+  _expiryFor(entry, settings) {
+    const explicit = Date.parse(entry.expiresAt ?? "");
+    if (Number.isFinite(explicit)) return explicit;
+    const due = Date.parse(entry.followUpAt ?? "");
+    if (Number.isFinite(due)) {
+      return due + Math.max(1, settings.expiresMinutes ?? 30) * 60_000;
+    }
+    return null;
   }
 
   async _process(entry, config, settings) {
@@ -980,37 +664,35 @@ export class FollowUpScheduler {
     }
 
     const now = this._now();
+    const expiry = this._expiryFor(entry, settings);
+    if (expiry !== null && now.getTime() > expiry) {
+      await this.state.markFollowUpExpired(
+        entry.key,
+        "expired_window",
+        entry.terminatedAt,
+      );
+      return { key: entry.key, status: "expired", reason: "expired_window" };
+    }
+    // 作息与安静时段在创建时已经顺延过一次；执行时不合格就本地跳过，不再顺延。
     const rhythm = await this._rhythmState(settings, now);
     if (rhythm.available) {
       if (rhythm.sleeping) {
-        const next =
-          this._parseClock(rhythm.nextChangeAt) ??
-          nextQuietEnd(now, settings.quietHours, settings.timezone);
-        next.setMinutes(
-          next.getMinutes() + Math.floor(this.random() * QUIET_JITTER_MINUTES),
-        );
-        await this.state.rescheduleFollowUp(
+        await this.state.markFollowUpSkipped(
           entry.key,
-          next.toISOString(),
           "rhythm_sleep",
           entry.terminatedAt,
         );
-        return { key: entry.key, status: "deferred", reason: "rhythm_sleep" };
+        return { key: entry.key, status: "skipped", reason: "rhythm_sleep" };
       }
     } else {
       const current = localParts(now, settings.timezone);
       if (isQuietHour(current.hour, settings.quietHours)) {
-        const next = nextQuietEnd(now, settings.quietHours, settings.timezone);
-        next.setMinutes(
-          next.getMinutes() + Math.floor(this.random() * QUIET_JITTER_MINUTES),
-        );
-        await this.state.rescheduleFollowUp(
+        await this.state.markFollowUpSkipped(
           entry.key,
-          next.toISOString(),
           "quiet_hours",
           entry.terminatedAt,
         );
-        return { key: entry.key, status: "deferred", reason: "quiet_hours" };
+        return { key: entry.key, status: "skipped", reason: "quiet_hours" };
       }
     }
 
@@ -1020,26 +702,10 @@ export class FollowUpScheduler {
       config.policy?.paused ||
       config.policy?.autoActions === false
     ) {
-      await this._retry(
-        entry.key,
-        now,
-        settings,
-        "not_ready",
-        null,
-        entry.terminatedAt,
-      );
-      return { key: entry.key, status: "deferred", reason: "not_ready" };
+      return this._retryBeforeExpiry(entry, now, settings, "not_ready");
     }
     if (!this.isReady(entry)) {
-      await this._retry(
-        entry.key,
-        now,
-        settings,
-        "onebot_not_ready",
-        null,
-        entry.terminatedAt,
-      );
-      return { key: entry.key, status: "deferred", reason: "onebot_not_ready" };
+      return this._retryBeforeExpiry(entry, now, settings, "onebot_not_ready");
     }
 
     const route = entry.route ?? routeFromConversationKey(entry.conversationKey);
@@ -1092,17 +758,12 @@ export class FollowUpScheduler {
           this._visibleContext(entry, config, now),
         ]);
       } catch (error) {
-        await this._retry(
-          entry.key,
-          now,
-          settings,
-          "history_failed",
-          error,
-          entry.terminatedAt,
-        );
-        return { key: entry.key, status: "deferred", reason: "history_failed" };
+        return this._retryBeforeExpiry(entry, now, settings, "history_failed", error);
       }
       const sourceIds = this._mergeSourceIds(
+        Array.isArray(entry.provenance?.sourceEventIds)
+          ? entry.provenance.sourceEventIds
+          : [],
         this._sourceIdsFromHistory(history),
         await this._sourceIdsFromStore(entry),
       );
@@ -1189,7 +850,13 @@ export class FollowUpScheduler {
       route,
       now,
       null,
-      this._sourceIdsFromHistory(history),
+      this._mergeSourceIds(
+        Array.isArray(entry.provenance?.sourceEventIds)
+          ? entry.provenance.sourceEventIds
+          : [],
+        this._sourceIdsFromHistory(history),
+        await this._sourceIdsFromStore(entry),
+      ),
     );
   }
 
@@ -1206,61 +873,6 @@ export class FollowUpScheduler {
     sourceIds,
   ) {
     const chat = scope ? (options) => scope.chat(options) : this.chat;
-    let checkReply;
-    try {
-      checkReply = await chat({
-        config: {
-          ...config.ai,
-          model: config.chatExit?.judgeModel?.trim?.() || config.ai.model,
-          temperature: 0,
-        },
-        messages: buildFollowUpCheckMessages({
-          config,
-          history,
-          entry: claimed,
-          now,
-          timeZone: settings.timezone,
-          visibleState,
-        }),
-        timeoutMs: 8_000,
-        maxTokens: 80,
-        thinking: "disabled",
-        fetchImpl: this.fetchImpl,
-      });
-    } catch (error) {
-      if (scope && this._isStage3Error(error)) {
-        return this._stage3Skip(entry.key, claimed.terminatedAt, error);
-      }
-      return this._retryOrSkip(
-        claimed,
-        now,
-        settings,
-        "followup_check_failed",
-        error,
-      );
-    }
-
-    const check = parseFollowUpCheckDecision(checkReply?.content);
-    if (!check) {
-      return this._retryOrSkip(
-        claimed,
-        now,
-        settings,
-        "invalid_followup_check",
-      );
-    }
-    if (!check.shouldSendNow) {
-      await this.state.markFollowUpSkipped(
-        entry.key,
-        "not_worth_or_stale",
-        claimed.terminatedAt,
-      );
-      return {
-        key: entry.key,
-        status: "skipped",
-        reason: "not_worth_or_stale",
-      };
-    }
 
     let live = await this.state.getEntryByKey(entry.key);
     if (!live || live.followUpStatus !== "sending") {
@@ -1268,6 +880,15 @@ export class FollowUpScheduler {
     }
     if (live.terminatedAt !== claimed.terminatedAt) {
       return { key: entry.key, status: "cancelled", reason: "state_changed" };
+    }
+    const claimExpiry = this._expiryFor(entry, settings);
+    if (claimExpiry !== null && this._now().getTime() > claimExpiry) {
+      await this.state.markFollowUpExpired(
+        entry.key,
+        "expired_window",
+        claimed.terminatedAt,
+      );
+      return { key: entry.key, status: "expired", reason: "expired_window" };
     }
 
     let care = null;
@@ -1419,7 +1040,38 @@ export class FollowUpScheduler {
       ...(route ? { fact: { route } } : {}),
     };
     const origin = scope?.origin ?? null;
-    const planAccess = origin?.access ?? null;
+    // 发送前重新取当前 access 并复核持久化来源版本；固定窗口不豁免。
+    const access = await this.readGate.access({ event, purpose: "chat" });
+    if (!access) {
+      await this.state.markFollowUpSkipped(
+        entry.key,
+        "access_unavailable",
+        claimed.terminatedAt,
+      );
+      return {
+        key: entry.key,
+        status: "skipped",
+        reason: "access_unavailable",
+      };
+    }
+    const provenanceIds = Array.isArray(entry.provenance?.sourceEventIds)
+      ? entry.provenance.sourceEventIds
+      : [];
+    let sourceSnapshot = origin?.sourceSnapshot ?? null;
+    if (provenanceIds.length > 0) {
+      sourceSnapshot = await this.readGate.captureSnapshot({
+        eventIds: provenanceIds,
+      });
+      if (!(await this.readGate.snapshotIsCurrent(sourceSnapshot))) {
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          "source_stale",
+          claimed.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason: "source_stale" };
+      }
+    }
+    const planAccess = origin?.access ?? access;
     // 主动回访也是一次真实的逐单元外发：正文、来源与 access 版本进入同一
     // 可信计划；unknown 由 gateway 保持为未知事实，绝不补发。
     const plan = buildExpressionPlan({
@@ -1427,7 +1079,7 @@ export class FollowUpScheduler {
       conversationKey: conversationKeyFor(event),
       route,
       access: planAccess,
-      sourceSnapshot: origin?.sourceSnapshot ?? null,
+      sourceSnapshot,
       sourceEventIds: sourceIds,
       inputVersion: Number.isSafeInteger(origin?.inputVersion)
         ? origin.inputVersion
@@ -1454,12 +1106,13 @@ export class FollowUpScheduler {
       return this._retryOrSkip(claimed, now, settings, "send_failed", error);
     }
     if (outcome?.status === "unknown") {
-      await this.state.markFollowUpSkipped(
+      // 传输结果未知：既不算失败也不补发，固定窗口结束后自然失效。
+      await this.state.markFollowUpUnknown(
         entry.key,
         "send_unknown",
         claimed.terminatedAt,
       );
-      return { key: entry.key, status: "skipped", reason: "send_unknown" };
+      return { key: entry.key, status: "unknown", reason: "send_unknown" };
     }
     if (outcome?.status !== "sent") {
       return this._retryOrSkip(
@@ -1491,6 +1144,16 @@ export class FollowUpScheduler {
     } else {
       this._warn("主动回访缺少投递单元，跳过历史写入");
     }
+    if (typeof assistantUnitId === "string" && assistantUnitId && route) {
+      try {
+        await this.activity.noteBot({
+          routeId: routeKey(route),
+          unitId: assistantUnitId,
+        });
+      } catch (error) {
+        this._warn("记录主动回访活动失败", error);
+      }
+    }
     await this.state.markFollowUpSent(
       entry.key,
       now.toISOString(),
@@ -1499,7 +1162,49 @@ export class FollowUpScheduler {
     return { key: entry.key, status: "sent", text };
   }
 
+  async _retryBeforeExpiry(entry, now, settings, reason, error = null) {
+    const expiry = this._expiryFor(entry, settings);
+    const retryAt =
+      now.getTime() + Math.max(1, settings.retryDelayMinutes) * 60_000;
+    if (expiry !== null && retryAt > expiry) {
+      await this.state.markFollowUpExpired(
+        entry.key,
+        "expired_window",
+        entry.terminatedAt,
+      );
+      return { key: entry.key, status: "expired", reason: "expired_window" };
+    }
+    await this._retry(
+      entry.key,
+      now,
+      settings,
+      reason,
+      error,
+      entry.terminatedAt,
+    );
+    return { key: entry.key, status: "deferred", reason };
+  }
+
   async _retryOrSkip(entry, now, settings, reason, error = null) {
+    const expiry = this._expiryFor(entry, settings);
+    if (expiry !== null && now.getTime() > expiry) {
+      await this.state.markFollowUpExpired(
+        entry.key,
+        "expired_window",
+        entry.terminatedAt,
+      );
+      return { key: entry.key, status: "expired", reason: "expired_window" };
+    }
+    const retryAt =
+      now.getTime() + Math.max(1, settings.retryDelayMinutes) * 60_000;
+    if (expiry !== null && retryAt > expiry) {
+      await this.state.markFollowUpExpired(
+        entry.key,
+        "expired_window",
+        entry.terminatedAt,
+      );
+      return { key: entry.key, status: "expired", reason: "expired_window" };
+    }
     if (entry.followUpAttempts >= MAX_FOLLOW_UP_ATTEMPTS) {
       await this.state.markFollowUpSkipped(
         entry.key,

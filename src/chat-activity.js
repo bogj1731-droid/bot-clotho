@@ -373,10 +373,6 @@ export class IdleExitScheduler {
         ...(config.followUp?.quietHours ?? {}),
       },
     };
-    if (followUp.enabled && !config?.ai?.apiKey) {
-      return { processed: 0, skipped: "ai_unavailable" };
-    }
-
     const due = await this.activity.due(this._now());
     const results = [];
     for (const entry of due) {
@@ -410,10 +406,11 @@ export class IdleExitScheduler {
       }
       const canFollowUp = followUp.enabled && entry.channel === "onebot";
       try {
+        // 空闲收尾没有可核验的用户时间建议；按新契约本地放弃，不再发起时间解析 AI。
         await this.chatExit.state.markTerminated(event, {
           at,
-          followUpStatus: canFollowUp ? "needs_time" : "disabled",
-          lastError: canFollowUp ? "idle_timeout" : null,
+          followUpStatus: canFollowUp ? "skipped" : "disabled",
+          lastError: canFollowUp ? "idle_timeout_no_local_follow_up_time" : null,
         });
       } catch (error) {
         this._warn("记录空闲终止失败", error);
@@ -422,31 +419,10 @@ export class IdleExitScheduler {
 
       const updated = await this.activity.completeIdle(entry.key, at);
       const idleCount = updated?.idleCount ?? entry.idleCount + 1;
-      if (canFollowUp && this.onNeedsTime) {
-        let history = [];
-        try {
-          history = await this.store.history(entry.conversationKey);
-        } catch (error) {
-          this._warn("读取空闲终止历史失败", error);
-        }
-        try {
-          await this.onNeedsTime({
-            key: entry.key,
-            event,
-            history,
-            text: "",
-            config,
-            idleCount,
-            idleTerminatedAt: at,
-          });
-        } catch (error) {
-          this._warn("触发空闲回访时间解析失败", error);
-        }
-      }
       results.push({
         key: entry.key,
         idleCount,
-        status: canFollowUp ? "scheduled" : "disabled",
+        status: canFollowUp ? "skipped" : "disabled",
       });
     }
     return { processed: results.length, results };

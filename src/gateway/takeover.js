@@ -40,6 +40,7 @@ export function createRouteTakeoverService({
   queue = null,
   batcher = null,
   cancelCorrections = null,
+  cancelPending = null,
   getConfig,
   now = Date.now,
   logger = console,
@@ -120,6 +121,13 @@ export function createRouteTakeoverService({
         });
       } catch (error) {
         failures.push(error?.code ?? "CORRECTION_CANCEL_FAILED");
+      }
+    }
+    if (typeof cancelPending === "function") {
+      try {
+        cancelled.followUps = await cancelPending(routeId, reason);
+      } catch (error) {
+        failures.push(error?.code ?? "FOLLOWUP_CANCEL_FAILED");
       }
     }
     if (failures.length) {
