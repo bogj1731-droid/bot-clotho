@@ -1746,9 +1746,14 @@ export class Engine {
       sourceSnapshot,
       generation: this.generation,
       sourceKeys: evidenceKeys.length ? evidenceKeys : mediaSourceKeys,
+      weakMedia,
       limits: { maxToolCalls, maxWebCalls },
       execution,
       hooks: {
+        turnId:
+          typeof event.ledgerEventId === "string" && event.ledgerEventId
+            ? event.ledgerEventId
+            : null,
         recall: (args) =>
           this._recall({
             event,

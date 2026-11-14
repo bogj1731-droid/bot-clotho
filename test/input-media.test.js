@@ -796,6 +796,199 @@ test("engine consumes weak media and commit still records sent history", async (
   assert.equal(memoryCalls, 0);
 });
 
+test("unconfirmed weak media hard-blocks generation tools end to end", async (t) => {
+  const config = enabledConfig();
+  const run = async (weak) => {
+    let generationCalls = 0;
+    let round = 0;
+    const generation = {
+      capabilities() {
+        return {
+          image: { available: true },
+          audio: { available: true },
+        };
+      },
+      async generateImage() {
+        generationCalls += 1;
+        return { ok: true, resource: { id: "res_generated", kind: "image" } };
+      },
+      async synthesizeSpeech() {
+        generationCalls += 1;
+        return { ok: true, resource: { id: "res_voice", kind: "audio" } };
+      },
+    };
+    const chat = async () => {
+      round += 1;
+      if (round === 1) {
+        return {
+          content: "",
+          rawMessage: { role: "assistant", content: "" },
+          toolCalls: [
+            { id: "call-1", name: "generate_image", arguments: { prompt: "画一只猫" } },
+          ],
+        };
+      }
+      return { content: "收到", rawMessage: { role: "assistant", content: "收到" }, toolCalls: [] };
+    };
+    const readGate = {
+      async access() {
+        return access({ purpose: "chat" });
+      },
+      async captureSnapshot() {
+        return { sources: [], keys: [] };
+      },
+      mergeSnapshots() {
+        return { sources: [], keys: [] };
+      },
+      async snapshotIsCurrent() {
+        return true;
+      },
+      sourceKeysForEventIds() {
+        return ["input:m1"];
+      },
+    };
+    const engine = new Engine({
+      getConfig: () => config,
+      store: {
+        async history() {
+          return [];
+        },
+        async memories() {
+          return [];
+        },
+        async append() {
+          throw new Error("unused in _runAI");
+        },
+      },
+      services: {
+        chat,
+        generation,
+        personaLoader: async () => ({
+          name: "Alice",
+          systemPrompt: "你是 Alice。",
+          preferences: [],
+          opinions: [],
+        }),
+        readGate,
+        inputMedia: {
+          async prepare() {
+            return {
+              sections: [
+                weak
+                  ? { text: "[语音转写｜未确认｜语音转写]\n我明天到", weak: true }
+                  : { text: "[语音转写｜已确认｜语音转写]\n我明天到", weak: false },
+              ],
+              artifactIds: ["imd_x"],
+              imageResourceIds: [],
+              weak,
+            };
+          },
+          async resolveImages() {
+            return [];
+          },
+        },
+      },
+    });
+    const result = await engine._runAI(event({ text: "生成一张图" }), config, []);
+    return { result, generationCalls };
+  };
+
+  const weak = await run(true);
+  assert.equal(weak.generationCalls, 0);
+
+  const confirmed = await run(false);
+  assert.equal(confirmed.generationCalls, 1);
+});
+
+test("in-flight ASR typed correction forms a new revision before the late result", async (t) => {
+  const setup = await createCase(t);
+  const key = await observe(setup.sources, "m-asr");
+  let release;
+  let startedResolve;
+  const started = new Promise((resolve) => {
+    startedResolve = resolve;
+  });
+  const provider = {
+    calls: [],
+    async transcribe() {
+      this.calls.push("asr");
+      startedResolve();
+      return new Promise((resolve) => {
+        release = () => resolve({ ok: true, text: "迟到的旧转写", usage: null });
+      });
+    },
+    async extractImage() {
+      throw new Error("unexpected vision call");
+    },
+  };
+  const requests = [];
+  const budget = {
+    async run(request, call, { settlement }) {
+      requests.push(request);
+      const value = await call();
+      requests[0].settlement = settlement(value);
+      return value;
+    },
+  };
+  const media = new InputMediaService({
+    resources: setup.resources,
+    sources: setup.sources,
+    store: setup.store,
+    provider,
+    budget,
+    logger,
+  });
+  const config = enabledConfig();
+  const pending = media.prepare({
+    event: event({
+      id: "evt-asr",
+      fact: { ...event().fact, platformEventId: "m-asr" },
+      inputMedia: [{ type: "record", url: "https://example.com/a.wav" }],
+    }),
+    access: access(),
+    sourceKeys: [key],
+    config,
+  });
+  await started;
+  const [target] = setup.store.listByMedia({
+    routeId: ROUTE_ID,
+    platformMessageId: "m-asr",
+  });
+  assert.ok(target);
+  assert.equal(target.status, "unconfirmed");
+  assert.equal(target.text, null);
+
+  const corrected = await media.handleCommand({
+    event: event({
+      id: "evt-correct",
+      fact: { ...event().fact, platformEventId: "m-correct", replyToKey: "m-asr" },
+      text: "更正：换成新说法",
+    }),
+    access: access(),
+    sourceKeys: [key],
+    config,
+    text: "更正：换成新说法",
+  });
+  assert.equal(corrected.command, true);
+  assert.equal(corrected.weakMedia, false);
+  const latest = setup.store.latestForBase(target.base_id);
+  assert.equal(latest.status, "confirmed");
+  assert.equal(latest.provenance, "typed_correction");
+  assert.equal(latest.text, "换成新说法");
+  assert.equal(setup.store.get(target.id).status, "invalidated");
+
+  release();
+  const late = await pending;
+  assert.equal(late.weak, false);
+  assert.notEqual(setup.store.latestForBase(target.base_id).text, "迟到的旧转写");
+  assert.equal(setup.store.latestForBase(target.base_id).text, "换成新说法");
+  const jobs = setup.store.listJobsForDerivation(target.id);
+  assert.equal(jobs[0].state, "late");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].settlement.actualMicros, 5);
+  assert.equal(provider.calls.length, 1);
+});
+
 test("typed command parser rejects ambiguous natural language", () => {
   assert.deepEqual(parseInputMediaCommand("确认"), { kind: "confirm", explicitId: null, text: "确认" });
   assert.deepEqual(parseInputMediaCommand("#imd_abc12345 更正：换一种说法"), {

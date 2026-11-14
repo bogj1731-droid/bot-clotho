@@ -80,6 +80,15 @@ function fakeMentionAuthority() {
       intent.state = status;
       return { ok: true, dedupeKey, intent };
     },
+    advanceExplicitMention({ dedupeKey, from, to }) {
+      const intent = intents.get(dedupeKey);
+      if (!intent) return { ok: false, code: "not_found" };
+      if (intent.state !== from) {
+        return { ok: false, code: "state_conflict", intent };
+      }
+      intent.state = to;
+      return { ok: true, dedupeKey, intent };
+    },
   };
 }
 

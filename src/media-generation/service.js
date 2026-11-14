@@ -210,13 +210,47 @@ export class MediaGenerationService {
     const resourceTtlMs = Number.isSafeInteger(config.mediaGeneration.resourceTtlMs)
       ? config.mediaGeneration.resourceTtlMs
       : DEFAULT_RESOURCE_TTL_MS;
+    // 同一真实互动轮（宿主 ledger event）内，同类生成一旦已开始/受理/回执未知，
+    // 就不能再创建新的付费 attempt；turnId 只取宿主事实，模型不能伪造。
+    const trustedTurnId =
+      typeof turnId === "string" && turnId.trim()
+        ? turnId.trim()
+        : typeof event.ledgerEventId === "string" && event.ledgerEventId.trim()
+          ? event.ledgerEventId.trim()
+          : null;
+    if (trustedTurnId) {
+      const existing = this.#store.findByTurn({ routeId, turnId: trustedTurnId, kind });
+      if (
+        existing &&
+        ["pending", "accepted", "unknown", "succeeded"].includes(existing.status)
+      ) {
+        return {
+          ok: false,
+          code: existing.status === "succeeded" ? "generated" : "unknown",
+          accepted: true,
+          duplicate: true,
+          taskId: existing.taskId,
+          ...(existing.resourceId
+            ? {
+                resource: {
+                  id: existing.resourceId,
+                  kind,
+                  visibility: "route",
+                  routeId,
+                },
+              }
+            : {}),
+          error: "同一轮已发起过同类生成，本次不重复付费。",
+        };
+      }
+    }
 
     this.#store.createTask({
       taskId,
       routeId,
       botAccountId,
       conversationKey,
-      turnId: typeof turnId === "string" ? turnId : null,
+      turnId: trustedTurnId,
       kind,
       provider: "openai-compatible",
       model: providerConfig.model,
@@ -246,7 +280,7 @@ export class MediaGenerationService {
           requestId,
           bucket: "media",
           routeId,
-          turnId: typeof turnId === "string" ? turnId : undefined,
+          turnId: trustedTurnId ?? undefined,
           currency: config.budget.currency,
           reservedMicros: price,
           reservedTokens: null,
@@ -284,7 +318,18 @@ export class MediaGenerationService {
           settlement: (result) => {
             if (!result.ok) {
               const error = result.error;
-              if (!error.retryable) return { confirmedNotAccepted: true };
+              if (error.definitelyNotAccepted === true) return { confirmedNotAccepted: true };
+              if (error.code === "late") {
+                return {
+                  usage: {
+                    kind,
+                    outcome: "unknown",
+                    providerStatus: error.status ?? null,
+                  },
+                  actualTokens: null,
+                  actualMicros: price,
+                };
+              }
               return {
                 usage: {
                   kind,
@@ -324,7 +369,31 @@ export class MediaGenerationService {
 
     if (!outcome.ok) {
       const error = outcome.error;
-      if (!error.retryable) {
+      if (error.code === "late") {
+        this.#store.markUnknown(taskId, attemptId, { errorCode: "late_after_abort" });
+        this.#store.recordUsage({
+          usageId: idFor("mgu"),
+          taskId,
+          attemptId,
+          kind,
+          currency: config.budget.currency,
+          inputChars: kind === "audio" ? textLength(text) : null,
+          outputBytes: null,
+          estimated: true,
+          priceMicros: price,
+          actualMicros: price,
+          providerUsage: null,
+        });
+        return {
+          ok: false,
+          code: "late",
+          accepted: true,
+          taskId,
+          providerStatus: error.status ?? null,
+          error: "生成结果晚于本轮取消，已保留真实费用，不能附到本条回复。",
+        };
+      }
+      if (error.definitelyNotAccepted === true) {
         this.#store.markFailed(taskId, attemptId, {
           httpStatus: error.status,
           errorCode: error.code,

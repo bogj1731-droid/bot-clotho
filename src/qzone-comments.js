@@ -541,6 +541,18 @@ export class QzoneCommentsManager {
         return { ok: false, reason: "dry_run", owner: post.owner, tid: post.tid };
       }
 
+      if (typeof this.owner.advanceExplicitMention !== "function") {
+        return { ok: false, reason: "authority_unavailable" };
+      }
+      // 在开始生成评论前先落 generating；若进程在模型/发送期间崩溃，
+      // 恢复会把 generating 收敛为 unknown，不会重新付费或重复评论。
+      const begun = this.owner.advanceExplicitMention({
+        dedupeKey,
+        from: "pending",
+        to: "generating",
+      });
+      if (!begun.ok) return { ok: false, reason: begun.code ?? "state_conflict" };
+
       const run = await this.#executeCommentWork({
         event,
         dedupeKey: `qzone_comment:${key}:mention:${String(
@@ -571,6 +583,12 @@ export class QzoneCommentsManager {
             await scope.beforeSideEffect();
             await scope.beforeSend();
           }
+          const sending = this.owner.advanceExplicitMention({
+            dedupeKey,
+            from: "generating",
+            to: "sending",
+          });
+          if (!sending.ok) return { status: "state_conflict" };
           attempted = true;
           attemptedText = text;
           const sent = await this.edge.addComment({
@@ -592,6 +610,10 @@ export class QzoneCommentsManager {
       if (run.value.status === "permission_changed") {
         finish("skipped", "permission_changed");
         return { ok: false, reason: "permission_changed" };
+      }
+      if (run.value.status === "state_conflict") {
+        finish("skipped", "state_conflict");
+        return { ok: false, reason: "state_conflict" };
       }
       if (run.value.status === "expired") {
         finish("skipped", "expired");

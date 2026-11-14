@@ -22,17 +22,67 @@ function errorResult(code, { status = null, retryable = false } = {}) {
   return { ok: false, code, status, retryable };
 }
 
-async function readBoundedText(response) {
+async function readBoundedText(response, signal) {
   const declared = Number(response.headers?.get?.("content-length"));
-  if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) return null;
-  let text;
-  try {
-    text = await response.text();
-  } catch {
-    return null;
+  if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+    return { ok: false, reason: "too_large" };
   }
-  if (typeof text !== "string" || text.length > MAX_RESPONSE_BYTES) return null;
-  return text;
+  const abortError = () => {
+    const error = new Error("输入媒体响应读取已取消");
+    error.name = "AbortError";
+    return error;
+  };
+  const hasReader = response?.body && typeof response.body.getReader === "function";
+  if (!hasReader) {
+    try {
+      const text = await response.text();
+      if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) {
+        return { ok: false, reason: "too_large" };
+      }
+      return { ok: true, text };
+    } catch {
+      return { ok: false, reason: "read_error" };
+    }
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let text = "";
+  let total = 0;
+  let aborted = signal?.aborted === true;
+  const onAbort = () => {
+    aborted = true;
+    reader.cancel().catch(() => {});
+  };
+  if (aborted) {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock?.();
+    throw abortError();
+  }
+  signal?.addEventListener?.("abort", onAbort, { once: true });
+  try {
+    while (true) {
+      if (aborted) throw abortError();
+      const { done, value } = await reader.read();
+      if (aborted) throw abortError();
+      if (done) break;
+      if (!(value instanceof Uint8Array)) {
+        return { ok: false, reason: "read_error" };
+      }
+      total += value.byteLength;
+      if (total > MAX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: "too_large" };
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    if (aborted) throw abortError();
+    return { ok: true, text };
+  } finally {
+    signal?.removeEventListener?.("abort", onAbort);
+    reader.releaseLock?.();
+  }
 }
 
 function parseJson(text) {
@@ -95,21 +145,24 @@ export function createInputMediaProvider({
   async function request(url, options, signal) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const requestSignal = combineSignal(signal, controller);
     try {
       const response = await fetchImpl(url, {
         ...options,
         redirect: "error",
-        signal: combineSignal(signal, controller),
+        signal: requestSignal,
       });
-      const text = await readBoundedText(response);
-      if (text === null) return errorResult("response_too_large");
       if (!response.ok) {
         return errorResult("http_error", {
           status: response.status,
           retryable: response.status === 429 || response.status >= 500,
         });
       }
-      return { ok: true, text, status: response.status };
+      const read = await readBoundedText(response, requestSignal);
+      if (!read.ok) {
+        return errorResult(read.reason === "too_large" ? "response_too_large" : "network_error");
+      }
+      return { ok: true, text: read.text, status: response.status };
     } catch (error) {
       if (error?.name === "AbortError") {
         return errorResult(signal?.aborted ? "cancelled" : "timeout");

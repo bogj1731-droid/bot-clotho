@@ -125,6 +125,15 @@ function attachMentionAuthority(manager, account = ACCOUNT) {
       intent.state = status;
       return { ok: true, dedupeKey, intent };
     },
+    advanceExplicitMention({ dedupeKey, from, to }) {
+      const intent = intents.get(dedupeKey);
+      if (!intent) return { ok: false, code: "not_found" };
+      if (intent.state !== from) {
+        return { ok: false, code: "state_conflict", intent };
+      }
+      intent.state = to;
+      return { ok: true, dedupeKey, intent };
+    },
   };
   return manager.owner;
 }
@@ -600,6 +609,47 @@ test("重启时 generating/sending 变 unknown 且不重放", async (t) => {
   const row = harness.coordinator.store.get(dedupeKey);
   assert.equal(row.state, "unknown");
   assert.equal(row.reason, "restart_interrupted");
+});
+
+test("显式@在发送阶段恢复为 unknown 后不重新评估或重复评论", async (t) => {
+  const harness = await makeHarness(t);
+  const coordinator = harness.coordinator;
+  const claimed = coordinator.claimExplicitMention({
+    account: ACCOUNT,
+    owner: "20002",
+    tid: "mention-recover",
+    requester: "20002",
+  });
+  assert.equal(claimed.ok, true);
+  assert.equal(claimed.created, true);
+  const begun = coordinator.advanceExplicitMention({
+    dedupeKey: claimed.dedupeKey,
+    from: "pending",
+    to: "generating",
+  });
+  assert.equal(begun.ok, true);
+  const sending = coordinator.advanceExplicitMention({
+    dedupeKey: claimed.dedupeKey,
+    from: "generating",
+    to: "sending",
+  });
+  assert.equal(sending.ok, true);
+  const recovered = coordinator.store.recover(BASE_MS + 1);
+  assert.ok(recovered.unknown >= 1);
+  const intent = coordinator.store.get(claimed.dedupeKey);
+  assert.equal(intent.state, "unknown");
+
+  const again = coordinator.claimExplicitMention({
+    account: ACCOUNT,
+    owner: "20002",
+    tid: "mention-recover",
+    requester: "20003",
+  });
+  assert.equal(again.ok, false);
+  assert.equal(again.code, "duplicate");
+  assert.equal(again.intent.state, "unknown");
+  assert.equal(harness.calls.chats, 0);
+  assert.equal(harness.calls.replies, 0);
 });
 
 test("sleep/disabled/paused/restore 门均 0 平台与 0 模型调用", async (t) => {

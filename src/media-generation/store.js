@@ -189,6 +189,18 @@ export class MediaGenerationStore {
     return toTask(row);
   }
 
+  findByTurn({ routeId, turnId, kind }) {
+    if (!routeId || !turnId) return null;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM media_generation_tasks
+          WHERE route_id = ? AND turn_id = ? AND kind = ?
+          ORDER BY created_at DESC, task_id DESC LIMIT 1`,
+      )
+      .get(String(routeId), String(turnId), String(kind));
+    return toTask(row);
+  }
+
   getAttempt(attemptId) {
     const row = this.db
       .prepare("SELECT * FROM media_generation_attempts WHERE attempt_id = ?")

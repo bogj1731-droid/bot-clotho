@@ -642,11 +642,19 @@ export class InputMediaService {
         error.providerCode = providerResult.code ?? "provider_failed";
         error.status = providerResult.status ?? null;
         error.retryable = providerResult.retryable === true;
-        error.code = [400, 401, 403, 404, 408, 413, 415, 422, 429].includes(
-          Number(providerResult.status),
-        )
-          ? "INVALID_INPUT"
-          : "PROVIDER_FAILED";
+        // 只有 provider 明确 4xx 拒绝（408/429 除外）或请求前就失败，才能确认
+        // 没有受理/没有产生费用；超时、取消、网络、解析与响应过大都可能是已受理。
+        const status = Number(providerResult.status);
+        const preCall = ["not_configured", "invalid_audio", "invalid_image"].includes(
+          providerResult.code,
+        );
+        const explicitReject =
+          Number.isInteger(status) &&
+          status >= 400 &&
+          status < 500 &&
+          status !== 408 &&
+          status !== 429;
+        error.code = preCall || explicitReject ? "INVALID_INPUT" : "PROVIDER_FAILED";
         throw error;
       }
       return providerResult;
@@ -846,9 +854,6 @@ export class InputMediaService {
 
     if (target.status === "invalidated" || target.status === "stale") {
       return this.#commandError("这条媒体派生已失效，不能再更正。");
-    }
-    if (!cleanText(target.text)) {
-      return this.#commandError("这条媒体还没有可更正的文字，请先等提取完成。");
     }
     const correction = cleanText(parsed.text, 1000);
     if (!correction) return this.#commandError("更正内容为空，本次未修改。");

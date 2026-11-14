@@ -470,6 +470,7 @@ export function createToolRuntime({
   sourceSnapshot = null,
   generation = null,
   sourceKeys = [],
+  weakMedia = false,
   hooks = {},
 }) {
   if (!isPlainObject(event) || !isPlainObject(config)) {
@@ -593,6 +594,16 @@ export function createToolRuntime({
     }
     if (name === "generate_image" || name === "send_voice") {
       const kind = name === "generate_image" ? "image" : "audio";
+      // 未确认的 ASR/视觉提取是弱上下文，不能因为模型“看到”它就直接付费
+      // 生成或外发媒体；确认后同一来源才恢复。
+      if (weakMedia === true) {
+        return {
+          ok: false,
+          appliedToReply: false,
+          reason: "weak_media",
+          error: "本轮含未确认的媒体派生，不能生成或外发媒体。",
+        };
+      }
       if (!generation || typeof generation.capabilities !== "function") {
         throw new Error("生成媒体能力未配置");
       }

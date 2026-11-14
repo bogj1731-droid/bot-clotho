@@ -599,3 +599,199 @@ test("restart recovery turns accepted tasks into unknown without a new attempt",
   assert.equal(after.errorCode, "restart_unknown");
   assert.equal(setup.store.getAttempt("mga_restart").status, "unknown");
 });
+
+test("HTTP 5xx is treated as accepted-unknown instead of released", async (t) => {
+  const setup = await createCase(t);
+  const key = await sourceKeys(setup.sources, "m7");
+  const budget = fakeBudget();
+  const provider = createMediaGenerationProvider({
+    fetchImpl: async () =>
+      new Response("upstream unavailable", {
+        status: 500,
+        headers: { "content-type": "text/plain" },
+      }),
+  });
+  const service = new MediaGenerationService({
+    resources: setup.resources,
+    store: setup.store,
+    provider,
+    budget,
+    logger,
+  });
+  const result = await service.generateImage({
+    event: event({ ledgerEventId: "turn-500" }),
+    access: access(),
+    prompt: "服务端故障",
+    config: enabledConfig(),
+    sourceKeys: [key],
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.accepted, true);
+  assert.equal(result.code, "unknown");
+  assert.equal(budget.requests.length, 1);
+  assert.equal(budget.requests[0].settlement.confirmedNotAccepted, undefined);
+  assert.equal(budget.requests[0].settlement.usage.outcome, "unknown");
+  assert.equal(budget.requests[0].settlement.actualMicros, null);
+  const task = setup.store.getTask(result.taskId);
+  assert.equal(task.status, "unknown");
+  assert.equal(task.errorCode, "http_error");
+});
+
+test("post-header cancellation aborts the body and keeps the late fee", async (t) => {
+  const setup = await createCase(t);
+  const key = await sourceKeys(setup.sources, "m8");
+  const budget = fakeBudget();
+  let canceled = false;
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('{"data":[{"b64_json":"'));
+    },
+    cancel() {
+      canceled = true;
+    },
+  });
+  const controller = new AbortController();
+  const provider = createMediaGenerationProvider({
+    fetchImpl: async () => {
+      setTimeout(() => controller.abort(), 5);
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const service = new MediaGenerationService({
+    resources: setup.resources,
+    store: setup.store,
+    provider,
+    budget,
+    logger,
+  });
+  const result = await service.generateImage({
+    event: event({ ledgerEventId: "turn-delayed-body" }),
+    access: access(),
+    prompt: "响应头先到，正文取消",
+    config: enabledConfig(),
+    sourceKeys: [key],
+    signal: controller.signal,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.accepted, true);
+  assert.equal(result.code, "late");
+  assert.equal(canceled, true);
+  assert.equal(budget.requests[0].settlement.actualMicros, 7);
+  const task = setup.store.getTask(result.taskId);
+  assert.equal(task.status, "unknown");
+  assert.equal(task.errorCode, "late_after_abort");
+  const usage = setup.store.listUsage(result.taskId);
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0].actualMicros, 7);
+  assert.equal(
+    setup.storage.main.prepare("SELECT COUNT(*) AS total FROM resources").get().total,
+    0,
+  );
+});
+
+test("oversized stream is bounded before resource registration", async (t) => {
+  const setup = await createCase(t);
+  const key = await sourceKeys(setup.sources, "m9");
+  const budget = fakeBudget();
+  const chunk = new Uint8Array(8192);
+  let sent = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      if (sent >= 1025) {
+        controller.close();
+        return;
+      }
+      sent += 1;
+      controller.enqueue(chunk);
+    },
+  });
+  const provider = createMediaGenerationProvider({
+    fetchImpl: async () =>
+      new Response(stream, { status: 200, headers: { "content-type": "audio/wav" } }),
+  });
+  const service = new MediaGenerationService({
+    resources: setup.resources,
+    store: setup.store,
+    provider,
+    budget,
+    logger,
+  });
+  const result = await service.synthesizeSpeech({
+    event: event({ ledgerEventId: "turn-oversize" }),
+    access: access(),
+    text: "超限语音",
+    config: enabledConfig(),
+    sourceKeys: [key],
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.accepted, true);
+  assert.equal(result.code, "unknown");
+  assert.equal(budget.requests[0].settlement.actualMicros, null);
+  const task = setup.store.getTask(result.taskId);
+  assert.equal(task.status, "unknown");
+  assert.equal(task.errorCode, "response_too_large");
+  assert.equal(setup.store.listUsage(result.taskId).length, 0);
+  assert.equal(
+    setup.storage.main.prepare("SELECT COUNT(*) AS total FROM resources").get().total,
+    0,
+  );
+});
+
+test("same trusted turn cannot pay twice for an accepted-unknown generation", async (t) => {
+  const setup = await createCase(t);
+  const key = await sourceKeys(setup.sources, "m10");
+  const budget = fakeBudget();
+  let providerCalls = 0;
+  const provider = createMediaGenerationProvider({
+    fetchImpl: async () => {
+      providerCalls += 1;
+      throw new TypeError("network unreachable");
+    },
+  });
+  const service = new MediaGenerationService({
+    resources: setup.resources,
+    store: setup.store,
+    provider,
+    budget,
+    logger,
+  });
+  const request = {
+    access: access(),
+    prompt: "同一轮只付一次",
+    config: enabledConfig(),
+    sourceKeys: [key],
+  };
+  const first = await service.generateImage({
+    ...request,
+    event: event({ ledgerEventId: "turn-same" }),
+  });
+  assert.equal(first.ok, false);
+  assert.equal(first.accepted, true);
+  assert.equal(first.code, "unknown");
+  assert.equal(providerCalls, 1);
+  assert.equal(budget.requests.length, 1);
+
+  const repeated = await service.generateImage({
+    ...request,
+    event: event({ ledgerEventId: "turn-same" }),
+  });
+  assert.equal(repeated.ok, false);
+  assert.equal(repeated.duplicate, true);
+  assert.equal(repeated.taskId, first.taskId);
+  assert.equal(providerCalls, 1);
+  assert.equal(budget.requests.length, 1);
+
+  const nextTurn = await service.generateImage({
+    ...request,
+    event: event({ ledgerEventId: "turn-next" }),
+  });
+  assert.equal(nextTurn.ok, false);
+  assert.equal(nextTurn.accepted, true);
+  assert.equal(providerCalls, 2);
+  assert.equal(budget.requests.length, 2);
+  assert.notEqual(nextTurn.taskId, first.taskId);
+});

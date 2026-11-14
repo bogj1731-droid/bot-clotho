@@ -1,6 +1,6 @@
 # 阶段 7：空间、授权资源、输入媒体与生成媒体
 
-**阶段末状态：尚未完成验收。** 一次全量为777项/755通过/6失败/16跳过，check退出0；六个失败为旧迁移期望，唯一新增边界核对另确认费用不确定性、正文超时/上界、弱输入生成门、同轮未知结果重付、显式@阶段恢复及在途文字纠正缺口（F1–F7）。用户已批准额外1次Flash max定向修复（总预算7），只跑必要相关子集，不再全量或第二review。以下为历史批次合成检查点，不代表这些缺口已解决。
+**阶段末状态：尚未完成最终验收。** 修复前一次全量为777项/755通过/6失败/16跳过，check退出0；六个失败为旧迁移期望，唯一新增边界核对另确认费用不确定性、正文超时/上界、弱输入生成门、同轮未知结果重付、显式@阶段恢复及在途文字纠正缺口（F1–F7）。用户已批准额外1次Flash max定向修复（总预算7），只跑必要相关子集，不再全量或第二review。FINAL-FIXES 的100项相关子集通过，但父定向抽验发现F7仅服务级样本通过，真实接收钩子仍只取消旧ASR，不能证明旧槽结束前保存typed修订；F7仍partial。用户已再次批准额外1次、总预算8，仅补真实入口与一个假provider接收链样本；不再全量/第二review。未验证真实平台。以下为历史批次合成检查点，不代表修复前缺口仍存在。
 
 本文件记录阶段7的Edge、场景、恢复原PRD的资源只读桥、INPUT与GENERATION五个检查点；原错误旧库迁移没有提交，过程历史保留。A1已交付；A2的协调器/SQL轮询交接已接线，S7C 已把显式@去重从旧JSON收敛为 `qzone_intents` 单权威并保留旧状态导入，A2 代码与合成验证通过，但真实空间回执仍未验证。S7B 原实现按父任务要求把旧表情一次性迁入新资源库并改为新库唯一新写，与 PRD A3“保留旧 StickerLibrary 独立权威、只读桥接、不批量迁移”冲突；用户已选择恢复原 PRD，RESTORE 批已回退该迁移并接线只读桥。S7B-INPUT 已实现 A3 的入站媒体事实、按需 ASR/视觉提取、typed 确认/纠正与弱输入门；S7C-GENERATION 已实现默认关闭、显式配置的 OpenAI 兼容图像/TTS 生成任务、受控资源与聊天语音单元。RESTORE 只运行恢复后的资源4、旧表情23、表达11合计38项相关样本及7文件语法检查；INPUT 只运行本批 input-media 9项与语法检查；GENERATION 运行本批10项与受影响子集，不与前批重叠结果相加。过程偏差有一次只打印固定字符串的node-e、一次tail读取自有语法日志和ls/wc元数据盘点；无命令源码写入、访问拒绝或真实数据操作，不作为后续例外。
 
@@ -138,3 +138,17 @@ createQzoneEdge({ onebot, fetchImpl, logger, timeoutMs, now, webClient })
 - Comments 的显式 @ 去重已由协调器迁入 SQL `qzone_intents`；`qzone-comments.json` 的 `externalPosts`/`seenComments` 不再是去重权威，旧 `seenComments` 仅由协调器一次性导入，`externalPosts` 只在真实发送/未知后作为跟踪缓存更新。
 - 未实现/未验证：真实安装版 NapCat/QQ 空间验证、native feed/帖子 like/空间视频、真实 generation provider/计费/语音发送/平台回执，以及 `qzone.scenario` 的 Web 表单（与 `qzoneComments` 一样直接改配置后重启）。A3 的“旧表情独立权威 + 只读桥”、新资源库、发送前 hydrate、S7B-INPUT 的入站媒体/按需派生/typed 确认纠正、S7C 的图像/TTS 生成任务/聊天语音单元/A2 SQL 权威均已在代码与合成测试中就绪。
 - 本批未联网核实新协议，也未修改 PRD、根地图、state 或测试脚本。
+
+## FINAL-FIXES 定向修复（F1–F7）
+
+- **修复范围与基线**：只改 F1–F7 及最小直接边界，不重跑阶段末全量/`npm run check`/第二review。修复前证据仍保留：777项/755通过/6失败/16跳过（16个为既有AI跳过）、check退出0、test_exit=1；真实provider/QQ/NapCat/空间仍未验证。上游三个任务产物未修改。
+- **F1 旧迁移断言**：真实注册表为001–016（13 qzoneScenario、14 resources、15 inputMedia、16 mediaGeneration）。只把四个旧测试的期望/标题/计数同步到1–16：`test/access-lists.test.js`、`test/backup-restore.test.js`、`test/sqlite-storage.test.js`（主库与年库schema、重复打开计数）、`test/stage3-runtime-migrations.test.js`（标题恢复006–016全段）。保留空库建schema、重复打开幂等、备份恢复和迁移内容断言，无跳过或弱化；未新增017。
+- **F2 受理/费用分类**：生成与输入provider不再用`retryable=false`等同“未受理”。新增显式`definitelyNotAccepted`：仅配置在调用前缺失、以及明确4xx（不含408/429）可释放预算；超时、取消、网络、5xx、200后正文解析/格式/超限失败都保持accepted-unknown，`actualMicros:null`，不伪造0。输入侧408/429改为`PROVIDER_FAILED`（accepted），调用前本地校验失败才释放。`BudgetService`原有确认未受理/不确定语义复用，未另建预算框架。
+- **F3 全响应期限与有界正文**：生成provider的controller+timer+caller abort现在覆盖fetch头、状态检查和正文读取；输入provider同样覆盖正文。图片/语音JSON/媒体和输入文本改为流式累积，先按content-length再按累计字节设上界（生成16MiB/8MiB，输入512KiB），超限主动cancel reader；取消/超时会终止reader。生成响应已到头但正文被取消时归为`late`，仍按配置价记账、不登记资源；晚到真实结果不假放槽。
+- **F4 弱输入生成硬门**：Engine把`inputMedia.prepare`的`weakMedia`传入`createToolRuntime`；`generate_image`/`send_voice`在能力、预算、provider调用前直接拒绝未确认ASR/视觉/转发派生，错误码`weak_media`。不是只靠提示词或只拦remember/planAction；已确认媒体与普通文本仍可生成。
+- **F5 同轮未知不重复付费**：以宿主可信`turnId`（工具/Engine传入，或event.ledgerEventId兜底）为键；生成服务在创建task/预留预算/调用provider前查`media_generation_tasks`同route+turn+kind记录，pending/accepted/unknown/succeeded直接返回duplicate，不产生第二次付费尝试；新用户轮次可用新turnId重新申请。重启后accepted仍变unknown且保留turn_id，恢复不会自动重付。复用现有016表，无新迁移。
+- **F6 显式@持久阶段**：`qzone_intents`新增`advanceExplicitMention`，在模型生成前持久`pending→generating`、在真实`addComment`前持久`generating→sending`；进程若在生成或发送阶段中断，恢复为unknown，不再评估/重付/重评；不同requester复用同一account+owner+post键，返回duplicate。旧sent/unknown/legacy导入、单一SQL权威、原受众与现有发送路径不变；状态冲突落skipped，不伪造成sent。
+- **F7 服务级修正通过、真实入口仍partial**：`handleCommand`已不因旧转写为空拒绝明确更正，直接调用服务时可在旧ASR未settle前创建typed_correction。父抽验发现真实接收钩子`noteInbound`仍仅取消pending，测试直接调用`handleCommand`，未证明真实队列会提前保存新修订。因此不能宣称真实接收入口“无需等旧槽”；用户批准FINAL-F7-INGRESS补此接线，旧100项通过不等于此项已验收。晚到结果及费用、原source保留等既有约束不变。
+- **修复后证据（只跑直接受影响子集）**：`node --test` 8文件（access-lists、backup-restore、sqlite-storage、stage3-runtime-migrations、media-generation、input-media、qzone-comments、qzone-scenario）→100 tests/100 pass/0 fail/0 skip，EXIT=0（`FINAL-FIXES/final-subset.log:618–625`）。新增样本覆盖5xx accepted-unknown、头后取消保费用、超限流有界、同轮duplicate、弱输入Engine零生成+确认对照、显式@恢复unknown不重评、在途ASR纠正先建修订且晚到不回写。9个改动源码`node --check` EXIT=0；修复过程首败与修复见`FINAL-FIXES/self-test.md`。
+- **仍未验证/限制**：真实OpenAI兼容provider、真实计费/发票、真实QQ/NapCat语音发送、真实Qzone回执均未验证；测试全为假fetch/合成PNG-WAV/内存流。未跑全量777项与`npm run check`，未做第二review；真实进程崩溃恢复、真实网络中断和真实平台可见性仍属real-unverified。未新增依赖/公开fileserver/Web表单。
+- **过程偏差（如实记录，不作为例外）**：本批使用过1次`wc -l`盘点四个测试行数、1次仅打印固定字符串的`node -e`、1次bash `grep`读自有测试日志；均未写项目源码、未读取真实data/密钥、未联网。所有命令cwd为FINAL-FIXES、TMPDIR/TMP/TEMP为其tmp、日志绝对路径。无访问/安全/权限拒绝。

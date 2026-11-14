@@ -659,6 +659,23 @@ export class QzoneScenarioCoordinator {
       : { ok: false, code: "state_conflict", intent: transitioned.intent };
   }
 
+  /**
+   * 显式 @ 的持久阶段推进。必须在“开始调模型”前落 generating、在“实际发送”前
+   * 落 sending；崩溃恢复时这两态都收敛为 unknown，既不重付费也不重发。
+   */
+  advanceExplicitMention({ dedupeKey, from, to } = {}) {
+    const key = String(dedupeKey ?? "").trim();
+    if (!key) return { ok: false, code: "invalid_mention" };
+    const allowed =
+      (from === "pending" && to === "generating") ||
+      (from === "generating" && to === "sending");
+    if (!allowed) return { ok: false, code: "invalid_transition" };
+    const transitioned = this.store.transition(key, { from, to });
+    return transitioned.ok
+      ? { ok: true, dedupeKey: key, intent: transitioned.intent }
+      : { ok: false, code: "state_conflict", intent: transitioned.intent };
+  }
+
   status() {
     const account = this.#account();
     return {
