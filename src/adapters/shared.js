@@ -104,6 +104,7 @@ export function normalizeReply(reply = {}) {
     text: typeof reply?.text === "string" ? reply.text : "",
     faces: Array.isArray(reply?.faces) ? reply.faces : [],
     images: Array.isArray(reply?.images) ? reply.images : [],
+    audios: Array.isArray(reply?.audios) ? reply.audios : [],
   };
 }
 
@@ -236,10 +237,23 @@ export function bodyFromOneBotReply(reply) {
     const file = String(image ?? "").trim();
     if (file) segments.push({ type: "image", data: { file } });
   }
+  for (const audio of normalized.audios) {
+    const file = oneBotRecordFile(audio);
+    if (file) segments.push({ type: "record", data: { file } });
+  }
   if (segments.length === 0) {
     throw new AdapterError("OneBot reply is empty", "EMPTY_REPLY", { category: "validation" });
   }
   return segments;
+}
+
+function oneBotRecordFile(value) {
+  // 只接受宿主发送前 hydrate 出的内联音频；不接受任意 URL/文件路径，
+  // 也不把凭据或本地路径交给平台。
+  const text = String(value ?? "").trim();
+  const match = /^data:audio\/[a-z0-9.+-]+;base64,([A-Za-z0-9+/=]+)$/iu.exec(text);
+  if (!match) return "";
+  return `base64://${match[1]}`;
 }
 
 export function normalizeOneBotId(value) {

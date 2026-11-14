@@ -57,6 +57,8 @@ import { ResourceRepository } from "./resources/repository.js";
 import { createResourceAuthority } from "./resources/authority.js";
 import { InputMediaStore } from "./input-media/store.js";
 import { createInputMediaService } from "./input-media/service.js";
+import { MediaGenerationStore } from "./media-generation/store.js";
+import { createMediaGenerationService } from "./media-generation/service.js";
 import { Store } from "./store.js";
 import {
   eventSourceIds,
@@ -1057,6 +1059,27 @@ async function main() {
     budget,
     logger,
   });
+  // 生成媒体：默认关闭；任务/尝试/usage 持久化，资源仍只进 ResourceRepository。
+  const mediaGenerationStore = new MediaGenerationStore(storage);
+  const generation = createMediaGenerationService({
+    resources,
+    sources,
+    store: mediaGenerationStore,
+    budget,
+    logger,
+  });
+  try {
+    const recovered = await generation.recover();
+    if (recovered?.tasks > 0 || recovered?.attempts > 0) {
+      safeLog(
+        logger,
+        "info",
+        `生成媒体恢复：任务 ${recovered.tasks}，尝试 ${recovered.attempts}`,
+      );
+    }
+  } catch (error) {
+    safeLog(logger, "warn", `生成媒体恢复失败：${error?.message ?? error}`);
+  }
   const lists = new ListService(storage);
   const hub = new GovernanceHub({
     storage,
@@ -1782,6 +1805,7 @@ async function main() {
       perception,
       sources,
       inputMedia,
+      generation,
       fetchHistory: async (event, options) => {
         if (!gate.isBusinessReadEnabled()) {
           const error = new Error("恢复治理未完成，禁止读取远端历史");

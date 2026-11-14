@@ -164,6 +164,8 @@ export class Engine {
     this.sources = services.sources ?? null;
     // 输入媒体（按需 ASR/视觉提取/typed 确认纠正）默认不注入；未注入时旧直传路径不变。
     this.inputMedia = services.inputMedia ?? null;
+    // 生成媒体（图片/语音）默认不注入；只有宿主显式配置并注入时才广告工具。
+    this.generation = services.generation ?? null;
     // 阶段3执行面（运行时/预算/支持/debug）。未注入时下面所有旁路都不启用。
     this.stage3 = services.stage3 ?? null;
     this._stage3Turns = new Map();
@@ -1257,6 +1259,7 @@ export class Engine {
       scope,
       stickers: this.stickers,
       webSearch: scope?.webSearch ?? this.webSearch,
+      generation: this.generation,
     });
   }
 
@@ -1284,13 +1287,15 @@ export class Engine {
       };
     }
     let inputMediaContext = null;
+    // 本轮输入来源键既供 INPUT 使用，也供生成媒体继承同一来源授权；
+    // 未接 readGate 时不伪造来源，生成工具会因空来源明确拒绝。
+    let mediaSourceKeys = [];
+    if (this.readGate && access) {
+      mediaSourceKeys =
+        this.readGate.sourceKeysForEventIds(eventSourceIds(event)) ?? [];
+    }
     if (this.inputMedia && access) {
       try {
-        let mediaSourceKeys = [];
-        if (this.readGate) {
-          mediaSourceKeys =
-            this.readGate.sourceKeysForEventIds(eventSourceIds(event)) ?? [];
-        }
         inputMediaContext = await this.inputMedia.prepare({
           event,
           access,
@@ -1739,6 +1744,8 @@ export class Engine {
       incomingSticker,
       explicitSticker,
       sourceSnapshot,
+      generation: this.generation,
+      sourceKeys: evidenceKeys.length ? evidenceKeys : mediaSourceKeys,
       limits: { maxToolCalls, maxWebCalls },
       execution,
       hooks: {
@@ -2002,7 +2009,8 @@ export class Engine {
         rememberedThisTurn ||
         Boolean(event.qzoneCommentResult) ||
         faces.length > 0 ||
-        replyImages.length > 0;
+        replyImages.length > 0 ||
+        replyMedia.length > 0;
       const pacing = this._pacingFor(event, {
         toolUsed: toolCalls > 0,
         webUsed,
@@ -2103,7 +2111,8 @@ export class Engine {
       rememberedThisTurn ||
       Boolean(event.qzoneCommentResult) ||
       faces.length > 0 ||
-      replyImages.length > 0;
+      replyImages.length > 0 ||
+      replyMedia.length > 0;
     return {
       text,
       faces: finalFaces,

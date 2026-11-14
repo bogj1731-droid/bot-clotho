@@ -21,7 +21,7 @@ export const DEFAULT_PLAN_TTL_MS = 5 * 60_000;
 export const MIN_PLAN_TTL_MS = 1_000;
 export const MAX_PLAN_TTL_MS = 60 * 60_000;
 export const EXPRESSION_ENVELOPE_PREFIX = "[[alice-units]]";
-export const UNIT_KINDS = Object.freeze(["text", "face", "image"]);
+export const UNIT_KINDS = Object.freeze(["text", "face", "image", "audio"]);
 
 const MAX_FACE_ID = 5000;
 const TEXT_MERGE_UNSAFE_BOUNDARY = /[A-Za-z0-9]/;
@@ -242,7 +242,8 @@ function sourceSnapshot(snapshot, inputVersion) {
   };
 }
 
-const TRUSTED_MEDIA_KINDS = new Set(["sticker", "image"]);
+const TRUSTED_MEDIA_KINDS = new Set(["sticker", "image", "audio"]);
+const RESOURCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 
 function normalizeMediaResource(resource, access) {
   const id = typeof resource.id === "string" ? resource.id.trim() : "";
@@ -335,17 +336,57 @@ function normalizeLegacyImage(image, access, warnings) {
   throw new ExpressionPlanError("UNTRUSTED_MEDIA", "无法识别的回复图片");
 }
 
-function collectImages({ media, images }, access, warnings) {
+function normalizeResourceOnlyUnit(resource, access) {
+  const trusted = normalizeMediaResource(resource, access);
+  if (trusted.kind === "sticker") {
+    throw new ExpressionPlanError(
+      "UNTRUSTED_MEDIA",
+      "表情资源必须通过表情库 claim 携带本地数据",
+      { resourceId: trusted.id },
+    );
+  }
+  if (!RESOURCE_ID_PATTERN.test(trusted.id)) {
+    throw new ExpressionPlanError("UNTRUSTED_MEDIA", "媒体资源 ID 格式非法", {
+      resourceId: trusted.id,
+    });
+  }
+  if (trusted.kind === "audio") {
+    return {
+      kind: "audio",
+      payload: { resourceId: trusted.id },
+      resource: trusted,
+      provenance: "tool",
+    };
+  }
+  return {
+    kind: "image",
+    payload: { resourceId: trusted.id },
+    resource: trusted,
+    provenance: "tool",
+  };
+}
+
+function collectMedia({ media, images }, access, warnings) {
   const entries = [];
   const seen = new Set();
   if (Array.isArray(media)) {
     for (const item of media) {
-      if (!isPlainObject(item) || typeof item.dataUrl !== "string") {
+      if (!isPlainObject(item)) {
         throw new ExpressionPlanError("UNTRUSTED_MEDIA", "媒体条目格式不正确");
       }
-      if (seen.has(item.dataUrl)) continue;
-      seen.add(item.dataUrl);
-      entries.push(normalizeMediaUnit(item, access, warnings));
+      if (typeof item.dataUrl === "string") {
+        if (seen.has(item.dataUrl)) continue;
+        seen.add(item.dataUrl);
+        entries.push(normalizeMediaUnit(item, access, warnings));
+        continue;
+      }
+      if (!isPlainObject(item.resource)) {
+        throw new ExpressionPlanError("UNTRUSTED_MEDIA", "媒体条目缺少资源引用");
+      }
+      const key = `res:${item.resource.id ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push(normalizeResourceOnlyUnit(item.resource, access));
     }
   }
   if (Array.isArray(images)) {
@@ -436,7 +477,8 @@ function normalizeTypoOption(typo) {
  * @param {string} input.text 模型最终文本（可含可选信封）
  * @param {number[]} [input.faces] 已通过工具加入的基本表情编号
  * @param {string[]} [input.images] 旧版回复图片（只允许 data:image）
- * @param {{dataUrl:string,resource?:object}[]} [input.media] 工具登记过的媒体
+ * @param {{dataUrl?:string,resource?:object}[]} [input.media] 工具登记过的媒体：
+ *   dataUrl 只用于旧表情；新生成/下载资源只带 resource 引用，发送时再 hydrate
  * @param {string|null} [input.conversationKey]
  * @param {object|null} [input.route]
  * @param {object|null} [input.access] 当前 AccessContext
@@ -512,7 +554,7 @@ export function buildExpressionPlan({
   for (const faceId of faces) {
     units.push({ kind: "face", payload: { faceId }, provenance: "tool" });
   }
-  units.push(...collectImages({ media, images }, access, warnings));
+  units.push(...collectMedia({ media, images }, access, warnings));
   enforceMaxUnits(units, maxUnits, warnings);
   const typoOption = normalizeTypoOption(typo);
   let typoCorrection = null;
@@ -590,7 +632,7 @@ export function buildExpressionPlan({
     .filter((unit) => unit.kind === "face")
     .map((unit) => unit.payload.faceId);
   const legacyImages = planUnits
-    .filter((unit) => unit.kind === "image")
+    .filter((unit) => unit.kind === "image" && typeof unit.payload.dataUrl === "string")
     .map((unit) => unit.payload.dataUrl);
 
   return deepFreeze({

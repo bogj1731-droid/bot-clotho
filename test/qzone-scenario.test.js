@@ -106,6 +106,29 @@ function writeJson(file, value) {
   writeFileSync(file, JSON.stringify(value, null, 2));
 }
 
+function attachMentionAuthority(manager, account = ACCOUNT) {
+  const intents = new Map();
+  manager.owner = {
+    claimExplicitMention({ owner, tid }) {
+      const dedupeKey = `qzone_comment:${account}:${owner}:${tid}:external`;
+      const existing = intents.get(dedupeKey);
+      if (existing) {
+        return { ok: false, code: "duplicate", dedupeKey, intent: existing };
+      }
+      const intent = { dedupeKey, state: "pending" };
+      intents.set(dedupeKey, intent);
+      return { ok: true, created: true, dedupeKey, intent };
+    },
+    finishExplicitMention({ dedupeKey, status }) {
+      const intent = intents.get(dedupeKey);
+      if (!intent) return { ok: false, code: "not_found" };
+      intent.state = status;
+      return { ok: true, dedupeKey, intent };
+    },
+  };
+  return manager.owner;
+}
+
 async function makeHarness(t, options = {}) {
   const clock = { now: options.nowMs ?? BASE_MS };
   const config = options.config ?? makeConfig();
@@ -749,6 +772,7 @@ test("显式 @ 在父工作内 join 同 route，不再独立自等", async (t) =
       },
     },
   });
+  attachMentionAuthority(manager);
   const result = await manager.handleMention({
     event: {
       channel: "local",

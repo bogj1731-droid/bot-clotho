@@ -286,6 +286,30 @@ export const defaultConfig = deepFreeze({
       priceMicrosPerRequest: null,
     },
   },
+  mediaGeneration: {
+    enabled: false,
+    resourceTtlMs: 60 * 60 * 1000,
+    image: {
+      enabled: false,
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-image-1",
+      apiKey: "",
+      size: "1024x1024",
+      timeoutMs: 60000,
+      priceMicrosPerRequest: null,
+    },
+    audio: {
+      enabled: false,
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o-mini-tts",
+      apiKey: "",
+      voice: "alloy",
+      format: "wav",
+      maxChars: 500,
+      timeoutMs: 60000,
+      priceMicrosPerRequest: null,
+    },
+  },
   followUp: {
     ...followUpDefaults,
     quietHours: { ...followUpDefaults.quietHours },
@@ -916,6 +940,85 @@ function validateInputMedia(config) {
   return media;
 }
 
+function validateMediaGeneration(config) {
+  const media = config.mediaGeneration;
+  if (!isPlainObject(media)) throw new TypeError("mediaGeneration 必须是对象");
+  const allowed = new Set(["enabled", "resourceTtlMs", "image", "audio"]);
+  for (const key of Object.keys(media)) {
+    if (!allowed.has(key)) throw new TypeError(`mediaGeneration 不支持字段 ${key}`);
+  }
+  if (typeof media.enabled !== "boolean") {
+    throw new TypeError("mediaGeneration.enabled 必须是布尔值");
+  }
+  if (
+    !Number.isInteger(media.resourceTtlMs) ||
+    media.resourceTtlMs < 60_000 ||
+    media.resourceTtlMs > 24 * 60 * 60 * 1000
+  ) {
+    throw new TypeError("mediaGeneration.resourceTtlMs 必须是 1 分钟..24 小时的整数");
+  }
+  validateInputMediaProvider(media.image, "mediaGeneration.image", config, [
+    "size",
+    "timeoutMs",
+  ]);
+  validateInputMediaProvider(media.audio, "mediaGeneration.audio", config, [
+    "voice",
+    "format",
+    "maxChars",
+    "timeoutMs",
+  ]);
+  if (
+    typeof media.image.size !== "string" ||
+    !/^\d{2,5}x\d{2,5}$/u.test(media.image.size)
+  ) {
+    throw new TypeError("mediaGeneration.image.size 必须形如 1024x1024");
+  }
+  if (
+    !Number.isInteger(media.image.timeoutMs) ||
+    media.image.timeoutMs < 1000 ||
+    media.image.timeoutMs > 120000
+  ) {
+    throw new TypeError("mediaGeneration.image.timeoutMs 必须是 1000..120000 的整数");
+  }
+  if (
+    typeof media.audio.voice !== "string" ||
+    !media.audio.voice.trim() ||
+    media.audio.voice.length > 80
+  ) {
+    throw new TypeError("mediaGeneration.audio.voice 必须为 1..80 字符");
+  }
+  if (media.audio.format !== "wav") {
+    throw new TypeError("mediaGeneration.audio.format 当前只支持 wav");
+  }
+  if (
+    !Number.isInteger(media.audio.maxChars) ||
+    media.audio.maxChars < 1 ||
+    media.audio.maxChars > 2000
+  ) {
+    throw new TypeError("mediaGeneration.audio.maxChars 必须是 1..2000 的整数");
+  }
+  if (
+    !Number.isInteger(media.audio.timeoutMs) ||
+    media.audio.timeoutMs < 1000 ||
+    media.audio.timeoutMs > 120000
+  ) {
+    throw new TypeError("mediaGeneration.audio.timeoutMs 必须是 1000..120000 的整数");
+  }
+  if (media.enabled && !media.image.enabled && !media.audio.enabled) {
+    throw new TypeError(
+      "mediaGeneration.enabled 为 true 时至少启用 image 或 audio，不能空开",
+    );
+  }
+  if (
+    media.enabled &&
+    config.budget.currency === null &&
+    (media.image.enabled || media.audio.enabled)
+  ) {
+    throw new TypeError("启用生成媒体时必须配置 budget.currency");
+  }
+  return media;
+}
+
 function validateConfig(config) {
   for (const key of [
     "port",
@@ -937,6 +1040,7 @@ function validateConfig(config) {
     "chatExit",
     "webSearch",
     "inputMedia",
+    "mediaGeneration",
     "followUp",
     "firstContact",
     "goodnight",
@@ -1513,6 +1617,7 @@ function validateConfig(config) {
   }
   validateGenerationAndBudget(config);
   validateInputMedia(config);
+  validateMediaGeneration(config);
   if (typeof config.demo !== "boolean") {
     throw new TypeError("demo 必须是布尔值");
   }
@@ -1531,6 +1636,14 @@ function preserveBlankSecrets(next, previous) {
   }
   if (!next.inputMedia.vision.apiKey.trim()) {
     next.inputMedia.vision.apiKey = previous.inputMedia?.vision?.apiKey ?? "";
+  }
+  if (!next.mediaGeneration.image.apiKey.trim()) {
+    next.mediaGeneration.image.apiKey =
+      previous.mediaGeneration?.image?.apiKey ?? "";
+  }
+  if (!next.mediaGeneration.audio.apiKey.trim()) {
+    next.mediaGeneration.audio.apiKey =
+      previous.mediaGeneration?.audio?.apiKey ?? "";
   }
   return next;
 }

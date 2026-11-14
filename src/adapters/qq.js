@@ -139,9 +139,13 @@ export class QQAdapter {
     }
 
     const normalized = normalizeReply(reply);
-    if (normalized.images.length > 0 || normalized.faces.length > 0) {
+    if (
+      normalized.images.length > 0 ||
+      normalized.faces.length > 0 ||
+      normalized.audios.length > 0
+    ) {
       throw new AdapterError(
-        "QQ official adapter currently supports text replies only; faces/images were not sent",
+        "QQ official adapter currently supports text replies only; faces/images/audio were not sent",
         "QQ_RICH_MEDIA_UNSUPPORTED",
         { category: "unsupported", fatal: false },
       );

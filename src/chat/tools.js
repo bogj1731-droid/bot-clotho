@@ -107,6 +107,38 @@ const TOOL_DEFINITIONS = [
   {
     type: "function",
     function: {
+      name: "generate_image",
+      description:
+        "按用户明确要求生成一张图片并加入本轮回复。只有宿主显式启用生成能力、且当前是 local/OneBot 会话时可用；不要用它发送任意图片链接或绕过已有表情资源。生成成功不等于平台已送达。",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          prompt: { type: "string", minLength: 1, maxLength: 1000 },
+        },
+        required: ["prompt"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "send_voice",
+      description:
+        "按用户明确要求，把一段简短文字合成为语音并加入本轮回复。只有宿主显式启用语音合成、且当前是 local/OneBot 会话时可用；文字必须保持用户要说的原意，不要加戏。生成成功不等于平台已送达。",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          text: { type: "string", minLength: 1, maxLength: 2000 },
+        },
+        required: ["text"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "like",
       description: "通过 OneBot 点赞指定 QQ 用户。仅 onebot 通道可用。",
       parameters: {
@@ -294,6 +326,26 @@ export function validateToolArguments(name, args) {
     }
     return { url: args.url };
   }
+  if (name === "generate_image") {
+    if (
+      typeof args.prompt !== "string" ||
+      !args.prompt.trim() ||
+      args.prompt.length > 1000
+    ) {
+      throw new TypeError("generate_image.prompt 必须为 1..1000 字符");
+    }
+    return { prompt: args.prompt.trim() };
+  }
+  if (name === "send_voice") {
+    if (
+      typeof args.text !== "string" ||
+      !args.text.trim() ||
+      args.text.length > 2000
+    ) {
+      throw new TypeError("send_voice.text 必须为 1..2000 字符");
+    }
+    return { text: args.text.trim() };
+  }
   if (name === "sticker_catalog") {
     return {};
   }
@@ -340,13 +392,31 @@ export function validateToolArguments(name, args) {
 }
 
 // 角色可见的工具清单由通道/配置决定；scope?.webSearch 为 Hub 预算内实现。
-export function resolveTools({ event, config, scope = null, stickers = null, webSearch = null }) {
+export function resolveTools({
+  event,
+  config,
+  scope = null,
+  stickers = null,
+  webSearch = null,
+  generation = null,
+}) {
   if (!isPlainObject(event) || !isPlainObject(config)) {
     throw new TypeError("resolveTools 需要合法的 event 与 config");
   }
   const webSearchProvider = scope?.webSearch ?? webSearch;
   const webSearchEnabled =
     Boolean(webSearchProvider) && config?.webSearch?.enabled !== false;
+  let generationCapabilities = null;
+  if (generation && typeof generation.capabilities === "function") {
+    try {
+      generationCapabilities = generation.capabilities({
+        config,
+        channel: event.channel,
+      });
+    } catch {
+      generationCapabilities = null;
+    }
+  }
   const tools = TOOL_DEFINITIONS.filter((tool) => {
     if (tool.function.name === "send_face") {
       return event.channel === "local" || event.channel === "onebot";
@@ -354,6 +424,13 @@ export function resolveTools({ event, config, scope = null, stickers = null, web
     // 阶段 5 A5：send_image 只接受模型给的任意 HTTPS URL，当前没有可信的
     // 资源解析/登记边界能证明它属于本会话；先不再广告，运行时也明确拒绝。
     if (tool.function.name === "send_image") return false;
+    // 生成工具只在宿主显式配置了对应能力且当前通道可送达时广告。
+    if (tool.function.name === "generate_image") {
+      return generationCapabilities?.image?.available === true;
+    }
+    if (tool.function.name === "send_voice") {
+      return generationCapabilities?.audio?.available === true;
+    }
     if (tool.function.name === "like") return event.channel === "onebot";
     if (tool.function.name === "publish_qzone") return event.channel !== "qq";
     if (tool.function.name === "web_search") {
@@ -391,6 +468,8 @@ export function createToolRuntime({
   limits = {},
   execution = { attempted: false, succeeded: false },
   sourceSnapshot = null,
+  generation = null,
+  sourceKeys = [],
   hooks = {},
 }) {
   if (!isPlainObject(event) || !isPlainObject(config)) {
@@ -413,6 +492,7 @@ export function createToolRuntime({
     // media 与 images 平行：只有经过授权入口（表情库 claim）的图片才带
     // resource 引用；旧发送器继续读 images，表达计划优先读 media。
     media: [],
+    generatedMedia: { image: 0, audio: 0 },
     actionResults: [],
     sourceSnapshot,
     execution,
@@ -509,6 +589,100 @@ export function createToolRuntime({
         appliedToReply: false,
         reason: "untrusted_media_url",
         error: "当前只能发送已授权的本地表情资源，不能发送任意图片链接。",
+      };
+    }
+    if (name === "generate_image" || name === "send_voice") {
+      const kind = name === "generate_image" ? "image" : "audio";
+      if (!generation || typeof generation.capabilities !== "function") {
+        throw new Error("生成媒体能力未配置");
+      }
+      const capabilities = generation.capabilities({
+        config,
+        channel: event.channel,
+      });
+      const capability = capabilities?.[kind];
+      if (capability?.available !== true) {
+        return {
+          ok: false,
+          appliedToReply: false,
+          reason: capability?.reason ?? "generation_unavailable",
+          error: capability?.message ?? "当前不能生成这类媒体。",
+        };
+      }
+      if (state.generatedMedia[kind] >= 1) {
+        return {
+          ok: false,
+          appliedToReply: false,
+          reason: "turn_limit",
+          error:
+            kind === "image"
+              ? "本次回复已经生成过一张图片，不能重复生成。"
+              : "本次回复已经生成过一段语音，不能重复生成。",
+        };
+      }
+      if (!access) throw new Error("当前缺少会话授权，不能生成媒体");
+      const keys = Array.isArray(sourceKeys)
+        ? sourceKeys.filter((key) => typeof key === "string" && key.trim() !== "")
+        : [];
+      if (keys.length === 0) {
+        return {
+          ok: false,
+          appliedToReply: false,
+          reason: "no_source_keys",
+          error: "当前轮没有可继承的来源授权，不能生成或发送媒体。",
+        };
+      }
+      const result =
+        kind === "image"
+          ? await generation.generateImage({
+              event,
+              access,
+              prompt: args.prompt,
+              config,
+              signal,
+              sourceKeys: keys,
+              turnId: hooks.turnId ?? null,
+            })
+          : await generation.synthesizeSpeech({
+              event,
+              access,
+              text: args.text,
+              config,
+              signal,
+              sourceKeys: keys,
+              turnId: hooks.turnId ?? null,
+            });
+      if (!result?.ok) {
+        const reason = result?.code ?? "generation_failed";
+        const message =
+          reason === "unknown"
+            ? "生成请求结果未知，已保留真实费用记录；不能自动重试。"
+            : reason === "late"
+              ? "生成结果晚于本轮取消，已保留真实费用，不能附到本条回复。"
+              : "媒体生成没有成功。";
+        state.actionResults.push(message);
+        return {
+          ok: false,
+          appliedToReply: false,
+          reason,
+          accepted: result?.accepted === true,
+          error: message,
+        };
+      }
+      state.generatedMedia[kind] += 1;
+      state.media.push({ resource: result.resource });
+      state.actionResults.push(
+        kind === "image"
+          ? "已生成一张图片，将随本条回复发送。"
+          : "已生成一段语音，将随本条回复发送。",
+      );
+      return {
+        ok: true,
+        appliedToReply: true,
+        kind,
+        resourceId: result.resource?.id ?? null,
+        taskStatus: "generated",
+        hint: "生成成功不等于平台已送达；不要重复调用同一生成工具。",
       };
     }
     if (name === "sticker_catalog") {

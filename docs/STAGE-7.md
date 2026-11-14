@@ -1,6 +1,8 @@
-# 阶段 7：空间、授权资源与输入媒体（生成待实现）
+# 阶段 7：空间、授权资源、输入媒体与生成媒体
 
-本文件记录阶段7的Edge、场景、恢复原PRD的资源只读桥及INPUT四个检查点；原错误旧库迁移没有提交，过程历史保留。A1已交付；A2的协调器/SQL轮询交接已接线，但显式@仍写旧JSON去重，旧状态单权威验收尚未完整达成，暂保留partial并传给后续/阶段末定向收敛，不把105/105当全阶段通过。S7B 原实现按父任务要求把旧表情一次性迁入新资源库并改为新库唯一新写，与 PRD A3“保留旧 StickerLibrary 独立权威、只读桥接、不批量迁移”冲突；用户已选择恢复原 PRD，RESTORE 批已回退该迁移并接线只读桥。S7B-INPUT 已实现 A3 的入站媒体事实、按需 ASR/视觉提取、typed 确认/纠正与弱输入门；A4 生成（图像/TTS/生成任务）仍未实现。RESTORE 只运行恢复后的资源4、旧表情23、表达11合计38项相关样本及7文件语法检查，未重跑原资源48项或阶段末全量，不把两次重叠结果相加；INPUT 只运行本批 input-media 9项与语法检查。过程偏差有一次只打印固定字符串的node-e、一次tail读取自有语法日志和ls/wc元数据盘点；无命令源码写入、访问拒绝或真实数据操作，不作为后续例外。
+**阶段末状态：尚未完成验收。** 一次全量为777项/755通过/6失败/16跳过，check退出0；六个失败为旧迁移期望，唯一新增边界核对另确认费用不确定性、正文超时/上界、弱输入生成门、同轮未知结果重付、显式@阶段恢复及在途文字纠正缺口（F1–F7）。用户已批准额外1次Flash max定向修复（总预算7），只跑必要相关子集，不再全量或第二review。以下为历史批次合成检查点，不代表这些缺口已解决。
+
+本文件记录阶段7的Edge、场景、恢复原PRD的资源只读桥、INPUT与GENERATION五个检查点；原错误旧库迁移没有提交，过程历史保留。A1已交付；A2的协调器/SQL轮询交接已接线，S7C 已把显式@去重从旧JSON收敛为 `qzone_intents` 单权威并保留旧状态导入，A2 代码与合成验证通过，但真实空间回执仍未验证。S7B 原实现按父任务要求把旧表情一次性迁入新资源库并改为新库唯一新写，与 PRD A3“保留旧 StickerLibrary 独立权威、只读桥接、不批量迁移”冲突；用户已选择恢复原 PRD，RESTORE 批已回退该迁移并接线只读桥。S7B-INPUT 已实现 A3 的入站媒体事实、按需 ASR/视觉提取、typed 确认/纠正与弱输入门；S7C-GENERATION 已实现默认关闭、显式配置的 OpenAI 兼容图像/TTS 生成任务、受控资源与聊天语音单元。RESTORE 只运行恢复后的资源4、旧表情23、表达11合计38项相关样本及7文件语法检查；INPUT 只运行本批 input-media 9项与语法检查；GENERATION 运行本批10项与受影响子集，不与前批重叠结果相加。过程偏差有一次只打印固定字符串的node-e、一次tail读取自有语法日志和ls/wc元数据盘点；无命令源码写入、访问拒绝或真实数据操作，不作为后续例外。
 
 A2相关子集105/105（17新增+88既有），8源文件语法通过；无阶段末全量/真实账号或provider调用。过程偏差为只读shell tail/grep与一次node-e方法名诊断，违反工具读取约束但无项目命令写入、权限拒绝或绕权；不把它作为后续例外。状态分三层：
 
@@ -8,7 +10,7 @@ A2相关子集105/105（17新增+88既有），8源文件语法通过；无阶�
 - **合成验证（synthetic）**：仅用假 OneBot / 假 fetch 的 `node:test` 样本验证，未连接 QQ、NapCat、空间或任何 provider。
 - **真实未验证（real-unverified）**：没有在安装版 NapCat 或真实 QQ 空间上发过帖子、评论，也没有验证真实 `get_cookies`、网络回执或账号可见范围。能力矩阵中的 `installedVerified` 固定为 `false`。
 
-INPUT检查点证据：仅本批9项合成测试/9通过、15个文件语法退出0，没有额外既有子集或全量，不与RESTORE的38项叠加。读取工具偏差为只读shell grep/sed/tail；未命令写源码、未遇宿主权限拒绝。首轮夹具未注入DNS lookup，example.com被应用SSRF私网检查拒绝，后改为注入公共地址+假fetch，未放松生产门；因此“未联网”不应解读为完全没有触发过系统DNS查找，未连接真实provider/QQ平台HTTP。当前A4未实现、A2仍partial，真实媒体下载/费用/平台回执未验证。
+INPUT检查点证据：仅本批9项合成测试/9通过、15个文件语法退出0，没有额外既有子集或全量，不与RESTORE的38项叠加。读取工具偏差为只读shell grep/sed/tail；未命令写源码、未遇宿主权限拒绝。首轮夹具未注入DNS lookup，example.com被应用SSRF私网检查拒绝，后改为注入公共地址+假fetch，未放松生产门；因此“未联网”不应解读为完全没有触发过系统DNS查找，未连接真实provider/QQ平台HTTP。S7C 已补齐 A4 生成与 A2 显式@SQL权威，代码与合成测试通过；真实 provider、真实费用、真实 QQ/NapCat/空间回执仍未验证。
 
 ## 能力矩阵
 
@@ -94,7 +96,7 @@ createQzoneEdge({ onebot, fetchImpl, logger, timeoutMs, now, webClient })
 - **统一只读桥**：新增 `src/resources/authority.js` 的 `createResourceAuthority({stickers,resources})`，按单元 `resource.kind` 的受信枚举（sticker|image）分派：sticker 走 `StickerLibrary.verifyResource/hydrateResource`，image 走 `ResourceRepository.verifyResource/hydrate`；未知 kind、缺 id 或 hydrate 结果非 `data:image` 一律拒绝。`src/gateway/expression-plan.js` 的 `normalizeMediaResource` 保留 host kind 并只接受该白名单；模型不能自选类型升级。
 - **Gateway 只存引用**：`deliverExpressionPlan` 在注入 hydrateResource 时把 image 单元描述符收窄为 `{kind:"image",payload:{resourceId}}`；`deliverUnitPlan` 每单元先 verifyResource、再对 image hydrate，失败即 `untrusted_media` 并取消剩余单元；`replyForUnit` 只用本次 hydrated，永不写回计划/账本/历史。旧 inline `data:image` 与旧合法 public/route 表情仍可走兼容路径；无 id 的 `inline_compat` 仍拒绝。
 - **真实接线**：`src/index.js` 构造 `ResourceRepository` 后单独构造 `StickerLibrary`（不再注入 resources）；在 `createReplyFlow` 前构造 `resourceAuthority` 并注入 verifyResource/hydrateResource；删除投影两类对象各自清理（`resources.deleteBySourceKeys` 与 `stickerLibrary.removeBySourceKeys`），新库清理只扫 `data/resources/files`。
-- **兼容/限制**：旧管理/展示列表 `listPublic()` 仍含 route/unknown，这只是管理视图，不是发送授权；发送仍由 claim/verifyResource 的当前 access 与来源决定。未实现 ASR/OCR/视觉纠正/图像/TTS provider/生成任务，未接真实 QQ/NapCat/空间/网络；`data/resources` 只是运行期状态根，本批未触碰真实 `data`。A4 仍未实现。
+- **兼容/限制**：旧管理/展示列表 `listPublic()` 仍含 route/unknown，这只是管理视图，不是发送授权；发送仍由 claim/verifyResource 的当前 access 与来源决定。RESTORE 当时未实现 ASR/OCR/视觉纠正/图像/TTS provider/生成任务，也未接真实 QQ/NapCat/空间/网络；这些后续由 INPUT（ASR/视觉）与 GENERATION（图像/TTS/生成任务）补齐，见后两节。`data/resources` 只是运行期状态根，本批未触碰真实 `data`。
 
 ### 测试与证据
 
@@ -111,16 +113,28 @@ createQzoneEdge({ onebot, fetchImpl, logger, timeoutMs, now, webClient })
 - **typed 确认/纠正入口**：Engine 在真实互动轮次、demo/无 AI key 早退之前识别以下 typed 命令（必须由原 route 的原 actor 发送）：`确认`/`确认这条`/`确认以上` 等，或 `#<派生ID> 确认`；纠正为 `更正：<新文本>`、`纠正：<新文本>`、`修正为 <新文本>`，也可前置 `#<派生ID>`。未带 ID 时必须回复原媒体消息（`replyToKey`），或在 `confirmWindowMs`（默认 30 分钟）内只有唯一候选；多条候选会列出 `#ID` 并拒绝猜测。跨 actor/跨 route 的显式 ID 一律当作找不到。
 - **修订与失效**：确认只把该派生置 `confirmed` 并并集登记来源；纠正先递增 `revision`、使旧派生 `invalidated`、取消 pending job，再登记新的 `typed_correction` 修订（`status=confirmed`）；不会删除或改写原平台 typed 正文/附件 source。新修订继续受原媒体与纠正来源的受众/来源版本约束。来源失效/撤源/版本变化通过 `markStale` 置 stale 并取消 pending job，Engine 的来源快照不稳时仍走既有 `stale_sources`。
 - **弱输入门**：未确认 ASR/视觉派生只进入本轮动态上下文（带“未确认/来源”标签），`turn.weakMedia=true`；工具 `remember` 与外发动作直接拒绝，`commitTurn`/`commitDeliveredTurn` 仍写真实 user/assistant 历史与已 sent unit、照常结算真实费用，但跳过 understanding、关系、conversationState 与自动记忆，避免沿 assistant 转述把未确认 ASR 洗成稳定证据。
-- **兼容/限制**：未安装 decoder/新依赖，未新增 Web 表单；video 无协议不猜，仍只给占位。`src/storage/migrations/015-input-media.js` 新表 `input_media_derivations`/`input_media_jobs` 是独立 version 15，不改已提交的 014。真实 OpenAI/兼容 provider、真实 QQ/NapCat 媒体下载与时间轴、真实平台发送回执均未验证；测试为合成 WAV/PNG 与假 fetch/provider。A2 显式 @ 旧 JSON 去重仍 partial，本批未抢修。输入属 A3；A4 生成才要求真实输出。
+- **兼容/限制**：未安装 decoder/新依赖，未新增 Web 表单；video 无协议不猜，仍只给占位。`src/storage/migrations/015-input-media.js` 新表 `input_media_derivations`/`input_media_jobs` 是独立 version 15，不改已提交的 014。真实 OpenAI/兼容 provider、真实 QQ/NapCat 媒体下载与时间轴、真实平台发送回执均未验证；测试为合成 WAV/PNG 与假 fetch/provider。A2 显式@去重已由 S7C 收敛到 SQL，但真实空间回执仍未验证。输入属 A3；A4 生成见下一节。
 
 ### 测试与证据
 
 - `test/input-media.test.js` 9 个样本（全部通过）：配置默认关/显式价格与 key 校验；WAV 解析与 OneBot `media` additive/有界；provider multipart 与 `image_url` wire；受控 ASR 资源 weak→`#ID 确认`→`#ID 更正` 新修订与跨 actor 拒绝；未知音频/超 60s/晚到 accepted 不写 text；每轮 2 图上限且文本上限不关闭；预算 media 桶一次、usage null 不伪造、明确价格；真实 `commitTurn` 下弱媒体仍写 user+assistant 但 understanding/memory 为 0；typed 命令解析拒绝含糊自然语言。
 - 实际运行（cwd 与 TMPDIR/TMP/TEMP 均为任务目录，日志绝对路径）：`node --test /home/kerze/bot/qqbot_kerzeftu/test/input-media.test.js` 9 pass/0 fail；新文件与 `src/engine.js`/`src/gateway/commit.js`/`src/index.js`/`src/config.js` 等 `node --check` exit 0。未跑全量 `npm test`/`npm run check`、未连真实 provider/QQ/NapCat/空间、未触碰真实 `data`。首轮失败与修复（DNS 私网拒绝后注入固定公网 lookup、store 事务同步、`#syncDerived` 解包 `{ok,value}`）见同批 `self-test.md`；接口、行号与 GENERATION 接线见 `handoff.md`。
 
+## S7C-GENERATION：图像/TTS 生成、受控资源与聊天语音（A2/A4/A5）
+
+- **默认关闭与显式配置**：新增顶层 `mediaGeneration`，`enabled`、`image.enabled`、`audio.enabled` 默认均为 `false`；`image`/`audio` 分别有 `baseUrl/model/apiKey/priceMicrosPerRequest/timeoutMs`，图像另有 `size`，语音另有 `voice/format/maxChars`。启用必须显式给出 `baseUrl`、`model`、非空 `apiKey`、非空单价，且 `budget.currency` 已配置；不复用 `ai.apiKey`、`inputMedia.*.apiKey` 或平台 Cookie。`publicConfig` 遮盖嵌套 key；保存其它配置时 `preserveBlankSecrets` 保留已存生成 key。当前只接 OneBot 渠道；官方 QQ 仍 textonly。
+- **真实协议**：图像 `POST {baseUrl}/images/generations`，JSON `{model,prompt,size,response_format:"b64_json",n:1}`；只接受 `data[0].b64_json`，拒绝 URL 结果与重定向（`redirect:"error"`），单 JSON ≤16MiB、媒体 ≤8MiB。TTS `POST {baseUrl}/audio/speech`，JSON `{model,input,voice,response_format:"wav"}`；只接受 RIFF/WAVE PCM 字节，当前格式仅 `wav`，不装解码器、不接受 mp3/opus。provider 错误分类为 `not_configured/invalid_input/http_error/network_error/timeout/cancelled/invalid_response/response_too_large`。
+- **最小持久任务**：`src/storage/migrations/016-media-generation.js`（version 16，不改 014/015）新增 `media_generation_tasks/media_generation_attempts/media_generation_usage`。任务在 provider 调用前创建并记 attempt；`requestId` 同一 task/attempt 唯一，重启只把 accepted 标 `unknown`，不会自动重发。4xx 明确未接受才失败/释放；网络、超时、5xx 保持 `unknown` 与真实费用语义，不伪造 usage/token；取消/晚到结果只记账，不登记资源、不进入后续回复。
+- **预算一次**：每次真实尝试只经 `BudgetService.run({bucket:"media"})` 一次，显式 `priceMicrosPerRequest` 预留；成功按配置单价记 estimated 与实际金额；未知回执 `actualMicros:null`，不写 0。生成成功仍不等于平台 sent；发送回执只由 Delivery journal 在 adapter 成功返回后写。
+- **资源与语音单元**：生成字节经既有 `ResourceRepository.register` 校验（PNG 图像或 PCM WAV 音频、route 可见性、当前 sourceKeys、TTL、受控文件），队列/历史/账本只保存 `resourceId`，发送前逐单元 `verifyResource` 再临时 hydrate；`ExpressionPlan` 新增 `audio` 单元、`image/audio` 的 resourceId-only 媒体条目，Delivery 对 image/audio 分别要求 `data:image/`、`data:audio/` 前缀；OneBot 新增 `record` 消息段（`base64://…`），官方 QQ 明确拒绝音频且仍只发文本。`delivery_units` 聊天 kind 加入 `audio`，self-message 回显仍按 route+bot+platform message id 关联，禁止把 poke/like/生成成功当聊天消息。
+- **工具边界**：仅 OneBot、显式配置可用时向模型暴露 `generate_image` 与 `send_voice`；每次工具结果只回 `resourceId/kind/status`，不把二进制或 provider 账单塞回模型；用户未明确要求时不主动生成，生成成功只表示“将随本条回复发送”。
+- **A2 显式@单权威**：`QzoneIntentStore` 的 `qzone_intents` 成为显式@去重唯一新写权威。协调器 `claimExplicitMention` 用 `qzone_comment:<account>:<owner>:<tid>:external` claim，旧 sent/unknown/legacy 行幂等阻断；`finishExplicitMention` 以 CAS 落 sent/unknown/failed/skipped/dry_run。`qzone-comments.handleMention` 不再读/写 `externalPosts` 作为去重前置，也不再写 `seenComments[_external]`；旧 JSON 只在真实发送后作为跟踪缓存更新，旧 `seenComments` 仍由协调器一次性导入 SQL。相同 route 的显式@仍复用父 work，避免父等子/子等父自锁。
+- **测试与证据**：`test/media-generation.test.js` 新增 10 个样本全部通过（10/10，0 skip）：默认关 0 调用、缺 key/价格/币种拒绝、图像 wire+resourceId+单价一次+hydrate、TTS wav wire+PCM 元数据、400 释放、网络 unknown 不重启、取消晚到保费用不登记资源、预算拒绝 0 调用、坏字节 resource_rejected 保费用、accepted 重启变 unknown。受影响子集：A 105/105（gateway-delivery/delivery/persistent-delivery/stage5-expression/adapters/onebot-normalize/input-media/resources/stage4-generate/integration-wiring）；B 91/91（qzone-edge/qzone/qzone-comments/resource-closure/qzone-scenario/stage3-resource-producers，已含 A2 的 62 项，不另行相加）；C 107/107（core/read-engine/stage3-assembly/reply-flow/budget；其中 `test/budget.test.js` 的迁移版本断言同步为 1–16，不改 006 幂等语义）。相关源文件 `node --check` 均 exit 0。日志见同批 `self-test.md`。
+- **限制与未验证**：真实 OpenAI/兼容 provider、真实计费与发票、真实 QQ/NapCat 语音发送、真实 Qzone 回执均未验证；测试为假 fetch、合成 PNG/WAV。当前图像只接受 provider 回传 PNG（声明的 `image/png`），JPEG/WebP 未验证；TTS 只接受 PCM WAV，`mp3/opus` 不猜。无真实异步 job 协议，因此不实现假轮询（同步任务只有 accepted/unknown，无 `poll` 假接口）；video 仍 unavailable。没有新增公开 fileserver、Web 表单或第二阶段许可/推送。
+
 ## 交接与剩余未做
 
 - Publisher 的 outbox 仍是正文/发布状态的唯一权威；SQL intent 只保存 locator 与 attempt 元数据。协调器通过同一个 `qzone.publish` 写入，不复制第二套正文或发布状态。
-- Comments 的显式 @ 路径仍使用旧 JSON 去重，未迁入 SQL；自帖轮询已停用旧 timer。旧 `qzone-comments.json` 仍可能由 @ 路径与 activity 更新，但不再作为自帖评论的生产去重来源。
-- 未实现：真实安装版 NapCat/QQ 空间验证、native feed/帖子 like/空间视频、A4 生成（图像/TTS/生成任务与真实输出）与 `qzone.scenario` 的 Web 表单（与 `qzoneComments` 一样直接改配置后重启）。A3 的“旧表情独立权威 + 只读桥”、新资源库、发送前 hydrate 与 S7B-INPUT 的入站媒体/按需派生/typed 确认纠正已在代码就绪，但真实媒体链路、真实 provider 与平台回执仍未验证。
+- Comments 的显式 @ 去重已由协调器迁入 SQL `qzone_intents`；`qzone-comments.json` 的 `externalPosts`/`seenComments` 不再是去重权威，旧 `seenComments` 仅由协调器一次性导入，`externalPosts` 只在真实发送/未知后作为跟踪缓存更新。
+- 未实现/未验证：真实安装版 NapCat/QQ 空间验证、native feed/帖子 like/空间视频、真实 generation provider/计费/语音发送/平台回执，以及 `qzone.scenario` 的 Web 表单（与 `qzoneComments` 一样直接改配置后重启）。A3 的“旧表情独立权威 + 只读桥”、新资源库、发送前 hydrate、S7B-INPUT 的入站媒体/按需派生/typed 确认纠正、S7C 的图像/TTS 生成任务/聊天语音单元/A2 SQL 权威均已在代码与合成测试中就绪。
 - 本批未联网核实新协议，也未修改 PRD、根地图、state 或测试脚本。

@@ -204,6 +204,7 @@ test("qzone comment rechecks policy after the AI delay and does not send", async
   let sent = 0;
   const manager = new QzoneCommentsManager({
     root,
+    route: { botAccountId: "123456" },
     getConfig: () => current,
     onebot: { call: async () => ({}) },
     logger,
@@ -214,6 +215,24 @@ test("qzone comment rechecks policy after the AI delay and does not send", async
     },
   });
   await manager.init();
+  const intents = new Map();
+  manager.owner = {
+    claimExplicitMention({ account, owner, tid }) {
+      const dedupeKey = `qzone_comment:${account}:${owner}:${tid}:external`;
+      if (intents.has(dedupeKey)) {
+        return { ok: false, code: "duplicate", dedupeKey, intent: intents.get(dedupeKey) };
+      }
+      const intent = { dedupeKey, state: "pending" };
+      intents.set(dedupeKey, intent);
+      return { ok: true, created: true, dedupeKey, intent };
+    },
+    finishExplicitMention({ dedupeKey, status }) {
+      const intent = intents.get(dedupeKey);
+      if (!intent) return { ok: false, code: "not_found" };
+      intent.state = status;
+      return { ok: true, dedupeKey, intent };
+    },
+  };
   manager.web = {
     async fetchPost() {
       return { content: "好友的说说" };

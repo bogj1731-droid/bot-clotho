@@ -17,10 +17,10 @@ import { routeFromConversationKey } from "../core/conversation.js";
 import { routeKey } from "../core/keys.js";
 
 const AUDIT_JOB_KIND = "delivery_audit";
-// 已知聊天消息单元：text/face/image 是阶段5表达计划；sticker 是阶段5之前
-// 旧表情消费者留下、仍以文本主体记账的聊天发送。poke/reaction 是轻互动，
-// 不产生平台聊天消息 ID，因此不能参与自消息回声判定。
-const CHAT_MESSAGE_KINDS_SQL = "'text', 'face', 'image', 'sticker'";
+// 已知聊天消息单元：text/face/image/audio 是阶段5/7表达计划；sticker 是
+// 阶段5之前旧表情消费者留下、仍以文本主体记账的聊天发送。poke/reaction 是
+// 轻互动，不产生平台聊天消息 ID，因此不能参与自消息回声判定。
+const CHAT_MESSAGE_KINDS_SQL = "'text', 'face', 'image', 'audio', 'sticker'";
 const AUDIT_STATUSES = new Set(["sent", "failed", "unknown"]);
 const AUDIT_KINDS = Object.freeze({
   sent: "delivery_sent",
@@ -163,6 +163,18 @@ function normalizeCreatePlanInput(input) {
         return fail(
           "INVALID_UNIT_PAYLOAD",
           `units[${ordinal}].payload 需要 data:image/ 或可信 resourceId`,
+        );
+      }
+    } else if (unit.kind === "audio") {
+      // 语音只持久化可信 resourceId；真实字节发送前才由宿主 hydrate，
+      // 计划/账本里不保存 data:audio 正文。生成成功也不等于平台已发送。
+      if (
+        !isNonEmptyString(unit.payload.resourceId) ||
+        !/^[A-Za-z0-9_-]{1,80}$/u.test(unit.payload.resourceId)
+      ) {
+        return fail(
+          "INVALID_UNIT_PAYLOAD",
+          `units[${ordinal}].payload 需要可信 resourceId`,
         );
       }
     } else if (unit.kind === "poke") {

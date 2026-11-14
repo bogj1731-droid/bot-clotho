@@ -42,8 +42,8 @@ function defaultSleep(ms, signal) {
 }
 
 /**
- * 平台实际支持的送达能力。只声明真实实现：OneBot 支持文字/基本表情/图片；
- * 官方 QQ 适配器目前只发文字，typing 只有 OneBot 私聊。
+ * 平台实际支持的送达能力。只声明真实实现：OneBot 支持文字/基本表情/图片/
+ * 语音（record 段）；官方 QQ 适配器目前只发文字，typing 只有 OneBot 私聊。
  */
 export function deliveryCapabilities(channel) {
   const onebot = channel === "onebot";
@@ -51,6 +51,7 @@ export function deliveryCapabilities(channel) {
     text: true,
     face: onebot,
     image: onebot,
+    audio: onebot,
     typing: channel === "onebot",
   };
 }
@@ -446,6 +447,15 @@ export function validateExpressionPlan(plan, { event = null, capabilities = null
     ) {
       return { ok: false, reason: "invalid_image_unit" };
     }
+    if (
+      unit.kind === "audio" &&
+      !(
+        typeof unit.payload?.resourceId === "string" &&
+        /^[A-Za-z0-9_-]{1,80}$/u.test(unit.payload.resourceId.trim())
+      )
+    ) {
+      return { ok: false, reason: "invalid_audio_unit" };
+    }
     if (capabilities && capabilities[unit.kind] === false) {
       skipped.push({ kind: unit.kind, ordinal: unit.ordinal, reason: "unsupported_by_adapter" });
       continue;
@@ -464,6 +474,7 @@ export function replyForUnit(reply, unit, hydrated = null) {
     ...(reply ?? {}),
     faces: [],
     images: [],
+    audios: [],
     media: [],
     stickerOnly: false,
     expressionUnit: {
@@ -479,13 +490,31 @@ export function replyForUnit(reply, unit, hydrated = null) {
   if (unit.kind === "face") {
     return { ...base, text: "", faces: [unit.payload.faceId] };
   }
+  if (unit.kind === "audio") {
+    const audioUrl =
+      typeof hydrated?.dataUrl === "string" && hydrated.dataUrl.startsWith("data:audio/")
+        ? hydrated.dataUrl
+        : null;
+    // 语音只认发送前宿主 hydrate；计划/账本里不存任何二进制正文。
+    return {
+      ...base,
+      text: "",
+      audios: audioUrl ? [audioUrl] : [],
+      stickerOnly: true,
+    };
+  }
   // 资源单元只持久化 resourceId；这次发送的短期 hydrate 结果来自发送前
   // 宿主复核，绝不回写计划/账本。旧内联单元仍只在本次调用内使用 dataUrl。
   const dataUrl =
     typeof hydrated?.dataUrl === "string" && hydrated.dataUrl.startsWith("data:image/")
       ? hydrated.dataUrl
       : unit.payload.dataUrl;
-  return { ...base, text: "", images: [dataUrl], stickerOnly: true };
+  return {
+    ...base,
+    text: "",
+    images: dataUrl ? [dataUrl] : [],
+    stickerOnly: true,
+  };
 }
 
 function normalizeSegmentUnits(segments) {
@@ -702,7 +731,9 @@ async function deliverUnitPlan({
             }
           }
           let hydrated = null;
-          if (unit.kind === "image" && hydrateResource) {
+          if ((unit.kind === "image" || unit.kind === "audio") && hydrateResource) {
+            const expectedPrefix =
+              unit.kind === "image" ? "data:image/" : "data:audio/";
             try {
               hydrated = await hydrateResource(unit, index);
             } catch {
@@ -711,7 +742,7 @@ async function deliverUnitPlan({
             if (
               !hydrated ||
               typeof hydrated.dataUrl !== "string" ||
-              !hydrated.dataUrl.startsWith("data:image/")
+              !hydrated.dataUrl.startsWith(expectedPrefix)
             ) {
               notify("failed", {
                 failedAtSegment: index,
@@ -945,7 +976,7 @@ export async function deliverPlannedReply({
  * 严格按 ExpressionPlan 的 units 顺序逐单元发送。
  * - plan/unit 校验失败的单元不会调用平台；
  * - 每单元发送前复核 TTL/资源与调用方注入的 access/pause/takeover 门；
- * - 图片单元必须有可信 resource（inline_compat 不构成授权）；
+ * - 图片/语音单元必须有可信 resource（inline_compat 不构成授权）；
  * - 平台不支持的 kind 在计划解析阶段跳过并披露，绝不伪装成已发送。
  */
 export async function deliverExpressionPlan({
@@ -1022,7 +1053,9 @@ export async function deliverExpressionPlan({
         : (unit) => ({
             kind: unit.kind,
             payload:
-              unit.kind === "image" && unit.resource?.id && hydrateResource
+              (unit.kind === "image" || unit.kind === "audio") &&
+              unit.resource?.id &&
+              hydrateResource
                 ? { resourceId: String(unit.resource.id) }
                 : unit.payload,
           }),
@@ -1030,12 +1063,15 @@ export async function deliverExpressionPlan({
       if (now() > plan.expiresAt) {
         return { reason: "plan_expired", confirmedNotExecuted: true };
       }
-      if (unit.kind === "image") {
+      if (unit.kind === "image" || unit.kind === "audio") {
         const resourceId =
           typeof unit.resource?.id === "string" ? unit.resource.id.trim() : "";
         if (!resourceId) {
           // inline_compat/无 ID 资源不构成授权；缓存 verified 标记也不作数，
           // 必须由宿主按可信 resource ID 复查当前可见性。
+          return { reason: "untrusted_media", confirmedNotExecuted: true };
+        }
+        if (unit.kind === "audio" && !unit.payload?.resourceId) {
           return { reason: "untrusted_media", confirmedNotExecuted: true };
         }
         if (unit.payload?.resourceId && !hydrateResource) {

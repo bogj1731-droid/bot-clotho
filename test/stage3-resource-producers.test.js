@@ -382,6 +382,24 @@ async function qzoneFixture(
     stage3,
   });
   await manager.init();
+  const intents = new Map();
+  manager.owner = {
+    claimExplicitMention({ account, owner, tid }) {
+      const dedupeKey = `qzone_comment:${account}:${owner}:${tid}:external`;
+      if (intents.has(dedupeKey)) {
+        return { ok: false, code: "duplicate", dedupeKey, intent: intents.get(dedupeKey) };
+      }
+      const intent = { dedupeKey, state: "pending" };
+      intents.set(dedupeKey, intent);
+      return { ok: true, created: true, dedupeKey, intent };
+    },
+    finishExplicitMention({ dedupeKey, status }) {
+      const intent = intents.get(dedupeKey);
+      if (!intent) return { ok: false, code: "not_found" };
+      intent.state = status;
+      return { ok: true, dedupeKey, intent };
+    },
+  };
   // 单测不启动定时器，只把管理器置于可 tick 的唤醒状态。
   manager.started = true;
   manager.stopped = false;
@@ -540,6 +558,7 @@ test("qzone mention carries route and source ids and gates addComment", async (t
   const config = qzoneConfig();
   const stage3 = qzoneStage3({ scopeConfig: config, chatReply: "你好呀" });
   const { manager, webCalls } = await qzoneFixture(t, { config, stage3 });
+  manager.route = {botAccountId: "1001"};
   const route = {
     platform: "onebot",
     channel: "onebot",
@@ -573,7 +592,8 @@ test("qzone mention carries route and source ids and gates addComment", async (t
   assert.equal(webCalls[0].args.content, "你好呀");
   assert.equal(manager.state.externalPosts["123456_abc123def"].status, "commented");
   assert.equal(manager.state.externalPosts["123456_abc123def"].rootCommentId, "new-c");
-  assert.equal(manager.state.seenComments["123456_abc123def_external"].status, "commented");
+  // 显式 @ 去重/回执权威已迁到 qzone_intents，不再写旧 seenComments。
+  assert.equal(manager.state.seenComments["123456_abc123def_external"], undefined);
   assert.equal(manager.state.stats.externalComments, 1);
 });
 

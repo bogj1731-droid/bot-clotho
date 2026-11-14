@@ -53,6 +53,36 @@ function recordingTimers() {
   };
 }
 
+function fakeMentionAuthority() {
+  const intents = new Map();
+  return {
+    intents,
+    claimExplicitMention({ account, owner, tid }) {
+      const dedupeKey = `qzone_comment:${account}:${owner}:${tid}:external`;
+      const existing = intents.get(dedupeKey);
+      if (existing) {
+        if (["failed", "skipped", "expired", "dry_run"].includes(existing.state)) {
+          existing.state = "pending";
+          return { ok: true, created: true, retried: true, dedupeKey, intent: existing };
+        }
+        return { ok: false, code: "duplicate", dedupeKey, intent: existing };
+      }
+      const intent = { dedupeKey, state: "pending" };
+      intents.set(dedupeKey, intent);
+      return { ok: true, created: true, dedupeKey, intent };
+    },
+    finishExplicitMention({ dedupeKey, status }) {
+      const intent = intents.get(dedupeKey);
+      if (!intent) return { ok: false, code: "not_found" };
+      if (!["sent", "unknown", "failed", "skipped", "dry_run"].includes(status)) {
+        return { ok: false, code: "invalid_status" };
+      }
+      intent.state = status;
+      return { ok: true, dedupeKey, intent };
+    },
+  };
+}
+
 async function fixture(
   t,
   {
@@ -139,6 +169,7 @@ async function fixture(
   }
   const manager = new QzoneCommentsManager({
     root,
+    route: { botAccountId: "123456" },
     getConfig: () => config,
     onebot,
     fetchImpl,
@@ -153,6 +184,7 @@ async function fixture(
     },
   });
   await manager.init();
+  manager.owner = fakeMentionAuthority();
   return {
     root,
     config,

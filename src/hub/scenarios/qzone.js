@@ -576,6 +576,89 @@ export class QzoneScenarioCoordinator {
     return this.#pollComments({ config, account, force: true });
   }
 
+  /**
+   * 显式 @ 的跨会话去重权威。旧实现把 `<owner>_<tid>_external` 写回
+   * data/qzone-comments.json；阶段7起统一落入 qzone_intents，与自己的说说
+   * 评论、调度轮询共用同一套 sent/unknown/legacy 事实，旧 key 由历史导入
+   * 映射到 node_id='external'，不会再次回复已回过的 @。
+   */
+  claimExplicitMention({ account, owner, tid, requester, expiresAt = null } = {}) {
+    const accountId = String(account ?? "").trim();
+    const ownerId = String(owner ?? "").trim();
+    const postId = String(tid ?? "").trim();
+    if (!accountId || !ownerId || !postId) {
+      return { ok: false, code: "invalid_mention" };
+    }
+    const dedupeKey = `qzone_comment:${accountId}:${ownerId}:${postId}:external`;
+    const existing = this.store.get(dedupeKey);
+    if (existing) {
+      const retryable =
+        existing.state === "failed" ||
+        existing.state === "skipped" ||
+        existing.state === "expired" ||
+        existing.state === "dry_run";
+      if (!retryable) {
+        return { ok: false, code: "duplicate", dedupeKey, intent: existing };
+      }
+      const retried = this.store.transition(dedupeKey, {
+        from: ["failed", "skipped", "expired", "dry_run"],
+        to: "pending",
+        reason: `retry_mention:${String(requester ?? "").slice(0, 80)}`,
+        providerId: null,
+        recordId: null,
+        result: null,
+        sentAt: null,
+        expiresAt,
+      });
+      if (!retried.ok) {
+        return { ok: false, code: "duplicate", dedupeKey, intent: retried.intent };
+      }
+      return { ok: true, created: true, retried: true, dedupeKey, intent: retried.intent };
+    }
+    const claimed = this.store.claim({
+      dedupeKey,
+      account: accountId,
+      action: "comment",
+      owner: ownerId,
+      postId,
+      nodeId: "external",
+      parentId: null,
+      materialVersion: null,
+      state: "pending",
+      reason: `mention:${String(requester ?? "").slice(0, 120)}`,
+      expiresAt,
+    });
+    if (!claimed.created) {
+      return {
+        ok: false,
+        code: claimed.intent?.legacy === 1 ? "legacy" : "duplicate",
+        dedupeKey,
+        intent: claimed.intent,
+      };
+    }
+    return { ok: true, created: true, dedupeKey, intent: claimed.intent };
+  }
+
+  finishExplicitMention({ dedupeKey, status, reason = null, result = null } = {}) {
+    const key = String(dedupeKey ?? "").trim();
+    if (!key) return { ok: false, code: "invalid_mention" };
+    if (!["sent", "unknown", "failed", "skipped", "dry_run"].includes(status)) {
+      return { ok: false, code: "invalid_status" };
+    }
+    const current = this.store.get(key);
+    if (!current) return { ok: false, code: "not_found" };
+    const transitioned = this.store.transition(key, {
+      from: ["pending", "generating", "sending"],
+      to: status,
+      reason,
+      result,
+      sentAt: status === "sent" ? this.#nowMs() : undefined,
+    });
+    return transitioned.ok
+      ? { ok: true, dedupeKey: key, intent: transitioned.intent }
+      : { ok: false, code: "state_conflict", intent: transitioned.intent };
+  }
+
   status() {
     const account = this.#account();
     return {

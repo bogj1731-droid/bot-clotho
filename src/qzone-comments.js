@@ -478,28 +478,54 @@ export class QzoneCommentsManager {
     const post = posts[0];
     if (!post) return { ok: false, reason: "no_qzone_link" };
     const key = postKey(post.owner, post.tid);
-    const tracked = this.state.externalPosts[key];
-    if (tracked && !(tracked.status === "dry_run" && settings.dryRun !== true)) {
-      return { ok: true, duplicate: true, owner: post.owner, tid: post.tid };
-    }
-    if (tracked) delete this.state.externalPosts[key];
-
     const allowed =
       event?.channel === "local" ||
       (await this.#allowedCommenter(event?.userId, config));
     if (!allowed) return { ok: false, reason: "requester_not_allowed" };
 
+    // 阶段7 A2：显式 @ 的去重/回执权威统一到 qzone_intents。旧
+    // data/qzone-comments.json 的 externalPosts/seenComments 不再参与
+    // “是否回过”的判断；历史 sent/unknown 由 coordinator 导入为
+    // node_id='external' 的 legacy 行，因此重启后仍幂等。
+    const account = String(this.route?.botAccountId ?? "").trim();
+    if (!account) return { ok: false, reason: "route_not_ready" };
+    if (!this.owner || typeof this.owner.claimExplicitMention !== "function") {
+      return { ok: false, reason: "authority_unavailable" };
+    }
+    const claimed = this.owner.claimExplicitMention({
+      account,
+      owner: post.owner,
+      tid: post.tid,
+      requester: String(event?.userId ?? event?.channel ?? "local"),
+      expiresAt: this.now() + 30 * 60_000,
+    });
+    if (!claimed.ok) {
+      if (claimed.code === "duplicate" || claimed.code === "legacy") {
+        return { ok: true, duplicate: true, owner: post.owner, tid: post.tid };
+      }
+      return { ok: false, reason: claimed.code ?? "claim_failed" };
+    }
+    const dedupeKey = claimed.dedupeKey;
+    const finish = (status, reason = null, result = null) =>
+      this.owner.finishExplicitMention({ dedupeKey, status, reason, result });
+
     let attempted = false;
     let attemptedText = "";
     try {
       const detail = await this.edge.fetchPost(post.owner, post.tid);
-      if (!detail) return { ok: false, reason: "post_not_found" };
+      if (!detail) {
+        finish("failed", "post_not_found");
+        return { ok: false, reason: "post_not_found" };
+      }
       const mood = {
         owner: post.owner,
         tid: post.tid,
         content: String(detail.content ?? "").trim().slice(0, 500),
       };
       if (settings.dryRun === true) {
+        // dryRun 只登记“已演练”，不发送、不计费；重复 @ 仍由 SQL 幂等挡住。
+        // externalPosts 只供旧轮询跟踪展示，不作为去重依据。
+        finish("dry_run", "dry_run");
         this.state.externalPosts[key] = {
           owner: post.owner,
           tid: post.tid,
@@ -555,21 +581,29 @@ export class QzoneCommentsManager {
           return { status: sent.ok ? "replied" : "unknown", text, result: sent };
         },
       });
-      if (run.blocked) return { ok: false, reason: run.code };
+      if (run.blocked) {
+        finish("skipped", run.code);
+        return { ok: false, reason: run.code };
+      }
       if (run.value.status === "empty_comment") {
+        finish("failed", "empty_comment");
         return { ok: false, reason: "empty_comment" };
       }
       if (run.value.status === "permission_changed") {
+        finish("skipped", "permission_changed");
         return { ok: false, reason: "permission_changed" };
       }
-      if (run.value.status === "expired") return { ok: false, reason: "expired" };
+      if (run.value.status === "expired") {
+        finish("skipped", "expired");
+        return { ok: false, reason: "expired" };
+      }
       const text = run.value.text;
       const result = run.value.result;
-      const check = this.state.seenComments;
-      check[`${key}_external`] = {
-        at: isoTime(this.now()),
-        status: result.ok ? "commented" : "unknown",
-      };
+      // 只有真实平台回执 ok 才记 sent；发出但回执不明记 unknown。两者都保留
+      // 真实费用与尝试事实，后续不会被自动重发。
+      finish(result.ok ? "sent" : "unknown", null, result);
+      // externalPosts 仅是旧轮询跟踪缓存，不再是去重权威；失败/未知时也只
+      // 记录已发生的事实，不靠 JSON 决定是否再次发送。
       this.state.externalPosts[key] = {
         owner: post.owner,
         tid: post.tid,
@@ -611,6 +645,12 @@ export class QzoneCommentsManager {
         this.#touchActivity(settings);
       }
       if (error instanceof QzoneWebError && error.auth) this.edge.invalidateSession();
+      // 异常也要收敛 SQL 意图：一旦已尝试发送就是 unknown（保留真实费用），
+      // 未尝试则 failed 允许下次显式 @ 重试。
+      finish(
+        attempted ? "unknown" : "failed",
+        typeof error?.code === "string" ? error.code : "qzone_error",
+      );
       await this.#writeState();
       return { ok: false, reason: error?.code ?? "qzone_error" };
     }

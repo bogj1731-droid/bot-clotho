@@ -45,7 +45,11 @@ test("006 迁移可重复执行且不回退已注册迁移表", async (t) => {
     .prepare("SELECT version FROM schema_migrations ORDER BY version")
     .all()
     .map((row) => row.version);
-  assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  // 迁移 013（空间场景）、014（资源）、015（输入媒体）、016（生成媒体）为后续批次新增；
+  // 这里只同步“已注册迁移表”的最终真实版本，不改 006 的幂等语义。
+  assert.deepEqual(versions, [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+  ]);
 
   storage.transaction((db) => db.exec(mainSql));
   const columns = storage.main
