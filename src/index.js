@@ -56,7 +56,7 @@ import { StickerLibrary } from "./stickers.js";
 import { ResourceRepository } from "./resources/repository.js";
 import { createResourceAuthority } from "./resources/authority.js";
 import { InputMediaStore } from "./input-media/store.js";
-import { createInputMediaService } from "./input-media/service.js";
+import { createInputMediaService, createInputMediaInboundHook } from "./input-media/service.js";
 import { MediaGenerationStore } from "./media-generation/store.js";
 import { createMediaGenerationService } from "./media-generation/service.js";
 import { Store } from "./store.js";
@@ -1090,6 +1090,13 @@ async function main() {
     logger,
   });
   const readGate = new ReadGate({ hub, storage, logger });
+  // typed 更正的真实接收入口：采集/来源登记后、进入 batcher 与旧 provider 槽之前，
+  // 只做本地受限修订；缺 access 时不落修订。
+  const noteInputMediaInbound = createInputMediaInboundHook({
+    inputMedia,
+    readGate,
+    getConfig,
+  });
   const perception = new Perception({ logger });
   // stage3 的三份持久服务必须先于派生状态与投影 hook 构造：hook 在 hub.init()
   // 重放删除/撤权投影时就要能失效关系与活动派生。
@@ -2455,10 +2462,10 @@ async function main() {
         return { status: "suppressed" };
       }
     }
-    // 新 typed 纠正一旦进入真实互动轮，就先让旧媒体任务的 pending 槽失效，
-    // 不等 provider/旧 ASR 占槽结束。
+    // 新 typed 纠正一旦进入真实互动轮，就先把明确更正落成带来源的新修订，
+    // 让旧媒体任务的 pending 槽失效，不等 provider/旧 ASR 占槽结束。
     try {
-      inputMedia.noteInbound({ event, text: event.text });
+      await noteInputMediaInbound({ event });
     } catch (error) {
       safeLog(logger, "warn", "input media correction note failed", error);
     }

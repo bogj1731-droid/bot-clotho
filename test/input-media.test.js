@@ -10,13 +10,24 @@ import { parseOneBotMessage } from "../src/adapters/shared.js";
 import { defaultConfig, loadConfig, saveConfig } from "../src/config.js";
 import { Engine } from "../src/engine.js";
 import { commitTurn } from "../src/gateway/commit.js";
-import { InputMediaService, parseInputMediaCommand } from "../src/input-media/service.js";
+import { ActionService } from "../src/hub/actions.js";
+import { GovernanceHub } from "../src/hub/governance.js";
+import { IngressService } from "../src/hub/ingress.js";
+import { IdentityService } from "../src/identity/service.js";
+import {
+  InputMediaService,
+  createInputMediaInboundHook,
+  parseInputMediaCommand,
+} from "../src/input-media/service.js";
 import { createInputMediaProvider } from "../src/input-media/provider.js";
 import { InputMediaStore } from "../src/input-media/store.js";
 import { ResourceRepository } from "../src/resources/repository.js";
 import { inspectWav } from "../src/resources/audio.js";
+import { ListService } from "../src/security/lists.js";
+import { ReadGate } from "../src/security/read-gate.js";
 import { SourceService, sourceKey } from "../src/sources/service.js";
 import { SqliteStorage } from "../src/storage/sqlite.js";
+import { Store } from "../src/store.js";
 import { routeKey } from "../src/core/keys.js";
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -1000,3 +1011,283 @@ test("typed command parser rejects ambiguous natural language", () => {
   assert.equal(parseInputMediaCommand("确认一下这条").kind, "confirm");
   assert.equal(parseInputMediaCommand("我刚才说了什么"), null);
 });
+
+// FINAL-F7-INGRESS：唯一新增样本。真实 Hub/ledger/来源/InputMedia + 生产入口工厂
+// + 假 provider/假平台素材；只证明这一条真实接收链样本，不代表全量回归。
+test(
+  "real receive hook applies typed reply correction before the old ASR settles",
+  { timeout: 30000 },
+  async () => {
+    const NOW = Date.parse("2026-11-15T00:00:00Z");
+    const now = () => NOW;
+    const root = await mkdtemp(path.join(tmpdir(), "qqbot-f7-ingress-"));
+    const storage = new SqliteStorage(root);
+    await storage.init();
+    storage.main
+      .prepare(
+        `INSERT OR IGNORE INTO routes
+          (id, platform, namespace, bot_account_id, kind, external_id, enabled)
+         VALUES (?, ?, ?, ?, 'private', ?, 1)`,
+      )
+      .run(ROUTE_ID, ROUTE.platform, ROUTE.namespace, ROUTE.botAccountId, ROUTE.conversationId);
+    const store = await new Store(root, { storage }).init();
+    const identity = new IdentityService(storage);
+    const sources = new SourceService(storage, {
+      journalPath: path.join(root, "revocations.jsonl"),
+      now,
+    });
+    await sources.init();
+    const lists = new ListService(storage, { now });
+    const hub = new GovernanceHub({ storage, identity, sources, lists, logger, now });
+    await hub.init();
+    const readGate = new ReadGate({ hub, storage, logger });
+    const config = enabledConfig();
+    const actions = new ActionService({ storage, now, getConfig: () => config, logger });
+    const inputStore = new InputMediaStore(storage, { now });
+    const resources = new ResourceRepository({
+      storage,
+      root,
+      sourceRecords: (keys) => sources.sourceRecords(keys),
+      fetchImpl: async () =>
+        new Response(wav(1), {
+          status: 200,
+          headers: { "content-type": "audio/wav" },
+        }),
+      lookupImpl: async () => [{ address: "93.184.216.34" }],
+      logger,
+    });
+    await resources.init();
+
+    let releaseProvider = null;
+    let providerSettled = false;
+    let providerCalls = 0;
+    let startedResolve;
+    const started = new Promise((resolve) => {
+      startedResolve = resolve;
+    });
+    const provider = {
+      async transcribe() {
+        providerCalls += 1;
+        startedResolve();
+        return new Promise((resolve) => {
+          releaseProvider = () => {
+            providerSettled = true;
+            resolve({ ok: true, text: "迟到的旧转写", usage: null });
+          };
+        });
+      },
+      async extractImage() {
+        throw new Error("unexpected vision call");
+      },
+    };
+    const requests = [];
+    const budget = {
+      async run(request, call, { settlement }) {
+        requests.push(request);
+        const value = await call();
+        requests[0].settlement = settlement(value);
+        return value;
+      },
+    };
+    const media = new InputMediaService({
+      resources,
+      sources,
+      store: inputStore,
+      provider,
+      budget,
+      logger,
+      now,
+    });
+    const ingress = new IngressService({ ledger: store.ledger, canCollect: () => true });
+
+    const factFor = ({ platformEventId, text, replyToKey = null }) => ({
+      route: ROUTE,
+      platformEventId,
+      kind: "message",
+      direction: "in",
+      senderId: "10001",
+      text,
+      segments: [],
+      occurredAt: NOW,
+      receivedAt: NOW,
+      originalTimestamp: null,
+      replyToKey,
+      epoch: "f7-ingress",
+      sequence: 1,
+      metadata: {},
+    });
+    const botEventFor = (fact, eventId, text) => ({
+      id: eventId,
+      channel: "onebot",
+      userId: "10001",
+      scope: "private",
+      conversationId: ROUTE.conversationId,
+      text,
+      timestamp: NOW,
+      fact: { ...fact, ledgerEventId: eventId },
+      ledgerEventId: eventId,
+      sourceEventIds: [eventId],
+    });
+
+    let preparePromise = null;
+    try {
+      // 1) 真实采集 + 来源登记 + 真实 access：原语音进入旧 ASR provider。
+      const mediaFact = factFor({ platformEventId: "m-asr", text: "" });
+      const acceptedMedia = await ingress.accept(mediaFact);
+      assert.equal(acceptedMedia.ok, true);
+      assert.equal(acceptedMedia.value.status, "accepted");
+      const mediaEventId = acceptedMedia.value.eventId;
+      const observedMedia = await hub.observeInbound({
+        fact: mediaFact,
+        eventId: mediaEventId,
+      });
+      assert.equal(observedMedia.ok, true);
+      const mediaKey = observedMedia.value.key;
+      const mediaEvent = botEventFor(mediaFact, mediaEventId, "");
+      mediaEvent.inputMedia = [{ type: "record", url: "https://example.com/f7.wav" }];
+      const mediaAccess = await readGate.access({
+        event: mediaEvent,
+        purpose: "media_prompt",
+      });
+      assert.ok(mediaAccess);
+      preparePromise = media.prepare({
+        event: mediaEvent,
+        access: mediaAccess,
+        sourceKeys: [mediaKey],
+        config,
+      });
+      await started;
+      const [target] = inputStore.listByMedia({
+        routeId: ROUTE_ID,
+        platformMessageId: "m-asr",
+      });
+      assert.ok(target);
+      assert.equal(target.status, "unconfirmed");
+      assert.equal(target.text, null);
+      assert.equal(inputStore.listJobsForDerivation(target.id)[0].state, "pending");
+
+      // 2) 同一接收 hook：合法采集 typed 更正 + 来源登记后，旧 provider 尚未 settle。
+      const correctionFact = factFor({
+        platformEventId: "m-corr",
+        text: "更正：换成新说法",
+        replyToKey: "m-asr",
+      });
+      const acceptedCorrection = await ingress.accept(correctionFact);
+      assert.equal(acceptedCorrection.ok, true);
+      assert.equal(acceptedCorrection.value.status, "accepted");
+      const typedEventId = acceptedCorrection.value.eventId;
+      const observedCorrection = await hub.observeInbound({
+        fact: correctionFact,
+        eventId: typedEventId,
+      });
+      assert.equal(observedCorrection.ok, true);
+      const typedKey = observedCorrection.value.key;
+      const correctionEvent = botEventFor(
+        correctionFact,
+        typedEventId,
+        correctionFact.text,
+      );
+      const hook = createInputMediaInboundHook({
+        inputMedia: media,
+        readGate,
+        getConfig: () => config,
+      });
+      const applied = await hook({ event: correctionEvent });
+      assert.equal(applied, 1);
+
+      // release 之前：新修订已生效、旧派生/旧 job 已失效，旧槽仍占且只调用 1 次。
+      const latest = inputStore.latestForBase(target.base_id);
+      assert.ok(latest);
+      assert.equal(latest.revision, 2);
+      assert.equal(latest.status, "confirmed");
+      assert.equal(latest.provenance, "typed_correction");
+      assert.equal(latest.text, "换成新说法");
+      assert.equal(latest.confirmationEventId, typedEventId);
+      assert.equal(latest.confirmedBy, mediaAccess.actor.identityId);
+      assert.equal(latest.baseId, target.base_id);
+      assert.equal(latest.routeId, ROUTE_ID);
+      assert.equal(latest.actorPlatformId, "10001");
+      assert.equal(latest.platformMessageId, "m-asr");
+      assert.equal(latest.derivativeKind, "asr");
+      assert.equal(latest.resourceId, target.resource_id);
+      assert.deepEqual([...latest.sourceKeys].sort(), [mediaKey, typedKey].sort());
+      assert.equal(inputStore.get(target.id).status, "invalidated");
+      assert.equal(inputStore.listJobsForDerivation(target.id)[0].state, "cancelled");
+      assert.equal(providerCalls, 1);
+      assert.equal(providerSettled, false);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].settlement, undefined);
+      const derivedRows = storage.main
+        .prepare("SELECT source_key FROM derived_sources WHERE artifact_id = ?")
+        .all(latest.id)
+        .map((row) => row.source_key);
+      assert.deepEqual([...derivedRows].sort(), [mediaKey, typedKey].sort());
+      assert.equal(
+        storage.main
+          .prepare("SELECT COUNT(*) AS n FROM derived_sources WHERE artifact_id = ?")
+          .get(target.id).n,
+        0,
+      );
+
+      // 3) 排队后的正常处理（Engine 的同一命令路径）只消费已应用修订：零重复 revision/provider。
+      const queuedAccess = await readGate.access({
+        event: correctionEvent,
+        purpose: "media_prompt",
+      });
+      const queuedKeys = await readGate.sourceKeysForEventIds([typedEventId]);
+      const consumed = await media.handleCommand({
+        event: correctionEvent,
+        access: queuedAccess,
+        sourceKeys: queuedKeys,
+        config,
+        text: correctionEvent.text,
+      });
+      assert.equal(consumed.command, true);
+      assert.equal(
+        consumed.text,
+        "已按你的更正登记新修订并确认；原语音/图片消息事实仍保留，旧派生已失效。",
+      );
+      assert.deepEqual(consumed.artifactIds, [latest.id]);
+      assert.equal(
+        inputStore.listByMedia({ routeId: ROUTE_ID, platformMessageId: "m-asr" }).length,
+        2,
+      );
+      assert.equal(inputStore.latestForBase(target.base_id).id, latest.id);
+      assert.equal(providerCalls, 1);
+      assert.equal(requests.length, 1);
+
+      // 4) 释放旧 ASR：晚结果只记 late，不回写新 text，费用仍按原一次结算。
+      releaseProvider();
+      await preparePromise;
+      const afterLate = inputStore.latestForBase(target.base_id);
+      assert.equal(afterLate.id, latest.id);
+      assert.equal(afterLate.text, "换成新说法");
+      assert.equal(inputStore.get(target.id).text, null);
+      assert.equal(inputStore.listJobsForDerivation(target.id)[0].state, "late");
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].settlement.actualMicros, 5);
+      assert.equal(providerCalls, 1);
+    } finally {
+      if (releaseProvider) releaseProvider();
+      if (preparePromise) {
+        try {
+          await preparePromise;
+        } catch {
+          // 只保证挂起的假 provider 被释放。
+        }
+      }
+      actions.close();
+      try {
+        await store.close();
+      } catch {
+        // 资源清理失败不掩盖断言结果。
+      }
+      try {
+        await storage.close();
+      } catch {
+        // 同上。
+      }
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

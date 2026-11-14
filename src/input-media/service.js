@@ -8,7 +8,7 @@
  * - 确认/纠正只接受真实 typed 文本，且必须指向当前 route + actor 的派生。
  */
 import { createHash } from "node:crypto";
-import { routeIdForEvent } from "../core/conversation.js";
+import { eventSourceIds, routeIdForEvent } from "../core/conversation.js";
 import { inspectWav } from "../resources/audio.js";
 import { createInputMediaProvider } from "./provider.js";
 
@@ -21,6 +21,8 @@ const PROVENANCE_LABELS = Object.freeze({
   vision: "视觉提取",
   typed_correction: "文字更正",
 });
+const CORRECTION_APPLIED =
+  "已按你的更正登记新修订并确认；原语音/图片消息事实仍保留，旧派生已失效。";
 const PLACEHOLDER = Object.freeze({
   disabled: "[媒体消息] 输入媒体解析未启用（默认关闭），未读取内容；不要猜测。",
   no_access: "[媒体消息] 当前没有读取该媒体的授权，未解析；不要猜测。",
@@ -783,6 +785,22 @@ export class InputMediaService {
     return { text, command: true, artifactIds: [], weakMedia: false };
   }
 
+  #isAppliedCorrection(row, event) {
+    if (!row || row.status !== "confirmed" || row.provenance !== "typed_correction") {
+      return false;
+    }
+    const confirmed = row.confirmationEventId;
+    if (!confirmed) return false;
+    // 批处理合并会保留最后一条的 ledgerEventId，但 sourceEventIds 仍是并集；
+    // 用事件自身的全部账本引用判断“同一 typed 事件已被应用”。
+    const ids = new Set([
+      event?.ledgerEventId,
+      event?.id,
+      ...(Array.isArray(event?.sourceEventIds) ? event.sourceEventIds : []),
+    ]);
+    return ids.has(confirmed);
+  }
+
   /** Engine 预筛用：只做无副作用的文本解析。 */
   parseCommand(input) {
     return parseInputMediaCommand(input);
@@ -816,6 +834,18 @@ export class InputMediaService {
     const target = candidates[0];
     const actorId = access.actor?.identityId ?? access.actorId ?? null;
     const keys = unionKeys(sourceKeys);
+    const commandEventId = event.ledgerEventId ?? event.id ?? null;
+
+    // 真实接收链可能已在旧 provider 槽结算前用同一 typed 事件落了修订；
+    // 后到的 Engine/重放只认这一条，不重复建 revision、确认或学习。
+    if (parsed.kind === "correct" && this.#isAppliedCorrection(target, event)) {
+      return {
+        text: CORRECTION_APPLIED,
+        command: true,
+        artifactIds: [target.id],
+        weakMedia: false,
+      };
+    }
 
     if (parsed.kind === "confirm") {
       if (target.status === "confirmed") {
@@ -878,7 +908,7 @@ export class InputMediaService {
       next: {
         id: nextId,
         text: correction,
-        eventId: event.ledgerEventId ?? event.id ?? null,
+        eventId: commandEventId,
         actorId,
         sourceKeys: nextKeys,
       },
@@ -896,7 +926,7 @@ export class InputMediaService {
       }
     }
     return {
-      text: "已按你的更正登记新修订并确认；原语音/图片消息事实仍保留，旧派生已失效。",
+      text: CORRECTION_APPLIED,
       command: true,
       artifactIds: [revision.id],
       weakMedia: false,
@@ -904,14 +934,27 @@ export class InputMediaService {
   }
 
   /**
-   * 新 typed 纠正一到就取消同媒体同发送者的 pending 任务；在 Engine 处理前调用。
-   * 不读正文、不调 provider。
+   * 真实接收链的 typed 纠正入口：在 Engine 与旧 provider 槽结算之前调用。
+   * 有真实 access 时就地登记带来源的轻量修订（async）；没有 access 时保留
+   * 旧的 pending 取消行为并同步返回数量，绝不回落到公共/系统身份。
    */
-  noteInbound({ event, text } = {}) {
+  noteInbound({ event, text, access = null, sourceKeys = [], config = null } = {}) {
     const parsed = parseInputMediaCommand(text);
     if (!parsed || parsed.kind !== "correct") return 0;
     const routeId = routeIdForEvent(event);
     if (!routeId) return 0;
+    if (!access) return this.#cancelPendingForCorrection({ event, parsed, routeId });
+    return this.#noteTypedRevision({
+      event,
+      access,
+      sourceKeys,
+      config,
+      parsed,
+      routeId,
+    });
+  }
+
+  #cancelPendingForCorrection({ event, parsed, routeId }) {
     const actorPlatformId = this.#actorPlatformId(event);
     let platformMessageId = String(event?.fact?.replyToKey ?? "");
     if (!platformMessageId && parsed.explicitId) {
@@ -929,8 +972,112 @@ export class InputMediaService {
       return 0;
     }
   }
+
+  /**
+   * 只读本地 SQL/来源表，不调 provider、不等待旧槽、不外发：
+   * 把明确 typed 更正落成下一修订，旧派生失效，旧 pending job 同事务取消。
+   */
+  async #noteTypedRevision({ event, access, sourceKeys, config, parsed, routeId }) {
+    const candidates = this.#commandCandidates({
+      event,
+      access,
+      config,
+      explicitId: parsed.explicitId,
+    });
+    if (candidates.length !== 1) return 0;
+    const target = candidates[0];
+    const actorId = access?.actor?.identityId ?? access?.actorId ?? null;
+    if (!actorId) return 0;
+    if (target.routeId !== routeId || target.actorId !== actorId) return 0;
+    const eventId = event?.ledgerEventId ?? event?.id ?? null;
+    if (this.#isAppliedCorrection(target, event)) return 0;
+    if (target.status === "invalidated" || target.status === "stale") return 0;
+    const correction = cleanText(parsed.text, 1000);
+    if (!correction) return 0;
+    const nextKeys = unionKeys(target.sourceKeys, sourceKeys);
+    const nextId = this.#derivationId(target.baseId, target.revision + 1);
+    let synced;
+    try {
+      synced = await this.#syncDerived(nextId, target.derivativeKind, nextKeys);
+    } catch {
+      return 0;
+    }
+    // 来源已变化/失效时不写修订，也不取消旧 pending job（旧结果仍可被正常处理）。
+    if (synced?.status !== "active") return 0;
+    let revision;
+    try {
+      revision = this.#store.replaceWithRevision({
+        oldId: target.id,
+        next: {
+          id: nextId,
+          text: correction,
+          eventId,
+          actorId,
+          sourceKeys: nextKeys,
+        },
+      });
+    } catch {
+      return 0;
+    }
+    if (!revision) return 0;
+    if (this.#sources) {
+      try {
+        await this.#sources.updateDerived({
+          artifactId: target.id,
+          kind: target.derivativeKind,
+          sourceKeys: [],
+        });
+      } catch {
+        // 旧修订已 invalidated，依赖清理失败不影响新修订。
+      }
+    }
+    return 1;
+  }
 }
 
 export function createInputMediaService(options) {
   return new InputMediaService(options);
+}
+
+/**
+ * 真实接收链的生产入口：index.receive 在 ledger 采集、来源登记与访问门之后，
+ * 进入 batcher/等待旧 provider 槽之前调用。只处理明确更正文案；必须拿到
+ * 真实 ReadGate access 才落修订，缺 access 直接返回 0，不降级成公共身份。
+ */
+export function createInputMediaInboundHook({ inputMedia, readGate, getConfig } = {}) {
+  if (!inputMedia || typeof inputMedia.noteInbound !== "function") {
+    throw new TypeError("inputMedia 必须提供 noteInbound");
+  }
+  return async function noteInputMediaInbound({ event } = {}) {
+    const parsed = inputMedia.parseCommand?.(event?.text);
+    if (!parsed || parsed.kind !== "correct") return 0;
+    let access = null;
+    if (readGate) {
+      try {
+        access = await readGate.access({ event, purpose: "media_prompt" });
+      } catch {
+        access = null;
+      }
+    }
+    if (!access) return 0;
+    let sourceKeys = [];
+    try {
+      sourceKeys = (await readGate.sourceKeysForEventIds(eventSourceIds(event))) ?? [];
+    } catch {
+      sourceKeys = [];
+    }
+    let config = null;
+    try {
+      config = getConfig?.() ?? null;
+    } catch {
+      config = null;
+    }
+    return inputMedia.noteInbound({
+      event,
+      text: event?.text,
+      access,
+      sourceKeys,
+      config,
+    });
+  };
 }
