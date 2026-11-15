@@ -1,5 +1,7 @@
 # 阶段5：表达、轻互动与真实送达（A1–A5完成）
 
+> 本文是阶段5当批记录，保留当时的实现、验证与限制；后续阶段已改变部分边界。当前框架名为 bot-clotho（内部默认人格仍为 Alice），现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)。文中提到的开发时内部日志/自测记录未随仓库提供；涉及许可与 push 的表述均为当时状态。
+
 ## 当前状态（2026-11-13）
 
 阶段5代码、合成回归与文档完成；六个原生Flash max实例均已结束，预算6/6后用户明确仅原范围收尾，不加预算/代理/全量检查或第二review。F1–F6已定向修复并抽样验收，主会话未改业务代码；真实QQ/NapCat/付费AI/部署仍未验证。
@@ -46,7 +48,7 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 
 ### S5B 测试
 
-均在 `.harness/stage5-implementation/S5B` 下、`TMPDIR=<own tmp>` 执行：
+以下为等价的项目根目录命令；当时在开发时任务目录执行、`TMPDIR=<own tmp>`，具体记录为内部证据，未随仓库提供：
 
 - `node --test test/gateway-delivery.test.js`：6/6（三单元顺序与逐条账本、第二段 unknown、在途取消、第一段后权限失效、legacy 纯文本、ChatExit 表情）。
 - 受影响子集 13 个文件 179/179：`delivery`、`typing`、`reply-flow`、`persistent-delivery`、`chat-exit`、`core`、`stage3-boundary-fixes`、`stage3-conversation`、`stage4-context`、`stage4-persona-quality`、`integration-wiring`、`follow-up` 与本批新文件。
@@ -75,7 +77,7 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 
 ### 测试
 
-均在 `.harness/stage5-implementation/S5B-CONSUMERS` 下、`TMPDIR=<own tmp>` 执行：
+以下为等价的项目根目录命令；当时在开发时任务目录执行、`TMPDIR=<own tmp>`，具体记录为内部证据，未随仓库提供：
 
 - 7 个受影响文件 76/76 通过：`gateway-delivery`、`follow-up`、`governance-runtime`、`integration-wiring`、`server`、`stage3-proactive` 与新 `consumer-gateway`。其中新增 6 项（consumer-gateway 3、本机未写出 1、本机写后 unknown 1、HTTP deliver 1），并扩展 stage3-proactive 的 FollowUp 断言。
 - 8 个改动源码（`gateway/delivery.js`、`gateway/expression-plan.js`、`storage/delivery.js`、`hub/binding-commands.js`、`hub/local-chat.js`、`server.js`、`follow-up.js`、`index.js`）`node --check` 均退出 0。
@@ -111,7 +113,7 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 
 ### S5C 测试
 
-均在 `.harness/stage5-implementation/S5C` 下、`TMPDIR=<own tmp>` 执行；详细命令/退出码/失败修复见同目录 `self-test.md`。
+以下为等价的项目根目录命令；当时在开发时任务目录执行、`TMPDIR=<own tmp>`，详细命令/退出码/失败修复见当时的内部自测记录（未随仓库提供）。
 
 - `node --test test/gateway-correction.test.js`：7/7（默认 0 与保护文本、可逆错字、真实 Engine 撤回成功→来源失效/历史隐藏/补发、failed 与 unknown 不假成功不重放、能力缺失 unavailable、开始前取消、在途取消仍落账）。
 - 受影响子集 9 个文件 60/60：`gateway-correction`、`gateway-delivery`、`delivery`、`persistent-delivery`、`read-engine`、`source-governance`、`consumer-gateway`、`stage3-runtime-debug`、`onebot-normalize`。
@@ -155,7 +157,7 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 
 ### S5D 测试
 
-均在 `.harness/stage5-implementation/S5D` 下、`TMPDIR=<own tmp>` 执行；命令/退出码/失败修复/方法偏差见同目录 `self-test.md`。
+以下为等价的项目根目录命令；当时在开发时任务目录执行、`TMPDIR=<own tmp>`，详细命令/退出码/失败修复见当时的内部自测记录（未随仓库提供）。
 
 - `node --check test/gateway-interactions.test.js` 退出 0。
 - `node --test test/gateway-interactions.test.js`：3/3 通过（message_sent 关联与 G1/重启未决；external_self 仅接管当前 route/在途保留/到期与 release；poke/reaction 能力、冷却、去重、来源门与零 AI）。首次运行出现模块导出错误和 3 个测试断言失败，均已修正后重跑。
@@ -178,12 +180,12 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 
 ### 修复后证据
 
-均在 `.harness/stage5-implementation/FINAL-FIXES` 下、`TMPDIR=<own tmp>` 执行；详细命令/退出码/失败修复/偏差见同目录 `self-test.md`。
+以下为等价的项目根目录命令；当时在开发时任务目录执行、`TMPDIR=<own tmp>`，详细命令/退出码/失败修复/偏差见当时的内部自测记录（未随仓库提供）。
 
 - `node --test test/stage5-final-fixes.test.js`：3/3（F4 作息门、F4/F5 真实 Hub 槽与幂等、F6 回声查询）。
 - 直接受影响子集 9 个文件 88/88（`stage5-final-fixes`、`runtime-policy`、`gateway-interactions`、`consumer-gateway`、`gateway-correction`、`gateway-delivery`、`delivery`、`persistent-delivery`、`stage3-assembly`）；退出码 0。
 - 改动源码与新增测试 `node --check` 均退出 0；未运行 `npm test`/`npm run check`/全量矩阵，修后数字不与历史批次相加。
-- 修复前基线 689/689、`npm run check` 0 仍只来自 final/ 证据；修复后未重跑全量，因此不能声称全量再次通过。
+- 修复前基线 689/689、`npm run check` 0 仍只来自当时的内部终验记录；修复后未重跑全量，因此不能声称全量再次通过。
 
 ### 剩余限制
 
@@ -237,7 +239,7 @@ S5B 随后完成了 A2 的本批范围：主回复与 ChatExit 已经通过唯�
 
 ## 测试与证据
 
-本批命令均在 `/home/kerze/bot/qqbot_kerzeftu/.harness/stage5-implementation/S5A` 下、`TMPDIR=<own tmp>` 执行；详细命令/退出码/失败修复见同目录 `self-test.md`。
+以下为等价的项目根目录命令；当时在开发时任务目录执行、`TMPDIR=<own tmp>`，详细命令/退出码/失败修复见当时的内部自测记录（未随仓库提供）。
 
 - `node --test test/stage5-expression.test.js`：11/11 通过，首次 2 项失败后修正测试断言/夹具，再通过。
 - `node --test test/core.test.js`：72/72 通过（含更新后的 3 项 send_image/sticker 用例与 1 项格式化期望）。

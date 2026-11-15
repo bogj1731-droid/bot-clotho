@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const major = Number(process.versions.node.split(".")[0]);
 
-console.log(`小鱼运行环境检查`);
+console.log(`bot-clotho 运行环境检查`);
 console.log(`Node.js：${process.version}`);
 console.log(`项目目录：${root}`);
 

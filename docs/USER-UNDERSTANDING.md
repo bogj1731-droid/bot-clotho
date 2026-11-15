@@ -1,5 +1,7 @@
 # User Understanding
 
+> bot-clotho is the framework name; Alice remains the default internal persona. For current operation and maintenance, see [README](../README.md) and [MAINTENANCE.md](MAINTENANCE.md). Historical development logs and self-test evidence are not shipped with the repository.
+
 `src/user-understanding.js` maintains a small, local profile that helps Alice
 understand a user's communication style across trusted private and group
 contexts. It is independent from long-term memory and stays active when

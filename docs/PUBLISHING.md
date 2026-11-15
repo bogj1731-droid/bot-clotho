@@ -1,41 +1,37 @@
-# Public Repository Copy
+# bot-clotho 源码发布
 
-This directory is a sanitized source snapshot prepared for the public GitHub
-repository:
+目标仓库：<https://github.com/kerzeftu/bot-clotho>。
 
-https://github.com/qsdrghu2007/alice-qqbot
+这里发布的是受版本管理的框架源码，不是正在运行的 QQ 账号副本，也不意味着已经部署或通过真实平台验证。框架名为 bot-clotho，默认人格 Alice 保留。
 
-## Included
+## 发布范围
 
-- Source code, tests, scripts, documentation, and local start/stop helpers.
-- The locked `ws` dependency metadata.
-- The CI workflow.
+提交源码、测试、脚本、文档、CI，以及依赖锁文件。保留当前 Git 历史与上游归属，不为了改名创建伪造的全新历史。
 
-## Excluded
+不得暂存或推送：
 
-- Git history and local repository metadata.
-- Runtime data, NapCat installations, dependencies, releases, backups, logs,
-  caches, and generated artifacts.
-- Local configuration, credentials, cookies, private keys, screenshots, and
-  binaries that were not audited for publication.
+- `data/`、`napcat/`、完整备份、上传缓存和本地依赖；
+- `.harness/` 内部编排状态、日志、编译缓存、任务提示词与其他临时证据；
+- API Key、OneBot 令牌、NapCat Cookie、私钥、登录记录或个人账号信息；
+- 未获得再分发许可的第三方二进制、图片或用户内容。
 
-## Run Locally
+忽略规则不清除已经进入提交历史的文件。若候选提交或历史出现敏感数据疑点，先停止发布并由维护者处理，不能用 `.gitignore` 或新提交掩盖。也不能把删除历史、强推或上传全部工作目录当作默认修复。
 
-Install the locked dependency with:
+## 许可确认
 
-```bash
-npm ci --ignore-scripts --no-audit --no-fund
-```
+本次维护者署名为 `kerzeftu`；主许可 AGPL-3.0-only，原 MIT 声明完整保留，只有 `personas/**/*.json` 独立 MIT，配置模板无额外例外。见 [许可说明](LICENSING.md) 与 [范围声明](../LICENSE-EXCEPTIONS)。以后变更署名或例外，应先重新取得维护者确认。
 
-Create the local `data/` configuration described in `README.md`. Runtime data
-and secrets remain local and are ignored by Git.
+## 提交与正常推送
 
-## Relationship To The Working Copy
+1. 修改前备份，记录基线，确保改名没有破坏 Alice 人格、状态目录与旧入口兼容。
+2. 运行本次明确批准的基本受影响检查，记录真实退出码和未验证项。不为发布自动追加全量、真实账号或付费联调。
+3. 按具体文件逐项暂存并核对暂存清单。禁止 `git add .` 将内部目录或运行资料混入提交。
+4. 保留原 `origin`；需要时为目标仓库增加独立发布 remote。不要把带凭据的 remote URL 或认证日志粘贴进文档。
+5. 先确认远端状态。空仓库或可正常快进的分支才进行普通 `main` 推送；远端分叉、已有无关提交、认证失败或安全拒绝时停止说明。不使用 `--force`、`--force-with-lease`、历史改写或自动覆盖。
+6. 推送后比较远端 `refs/heads/main` 与本地提交 SHA。只有一致才报告“已推送”；本地提交完成、命令已发起或 GitHub 页面暂不可读都不是这个结论的替代。
 
-This snapshot was rebuilt from an approved source list and does not share the
-working copy's Git history. Local deployment details were replaced with generic
-examples. Functional defaults and public project settings remain in the source.
+本地依赖安装方式见 [README](../README.md)。GitHub 源码发布不等于 npm 包发布，不运行 `npm publish`，也不在发布过程中自行启动正式机器人。
 
-Before publishing a future snapshot, review all changed files, run the complete
-verification commands, and scan the candidate files for credentials and
-personal data.
+## 当前验证依据
+
+阶段0–8既有验收记录集中在 [开发历史](DEVELOPMENT-HISTORY.md) 及各阶段文档。阶段8修前全量有两项失败，后续38项定向检查通过，未再次全量；不能把这些数字称为本次发布全量全绿。当前改名发布的具体检查、提交及远端结果，以实际提交记录和发布交付说明为准。

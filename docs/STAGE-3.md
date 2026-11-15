@@ -1,5 +1,7 @@
 # 阶段3：统一候选、预算、关系作息、支持与调试
 
+> 本文是阶段3当批记录，保留当时的实现、验证与限制；后续阶段已改变部分边界。当前框架名为 bot-clotho（内部默认人格仍为 Alice），现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)。文中提到的开发时内部日志/自测记录未随仓库提供；涉及许可与 push 的表述均为当时状态。
+
 ## 当前状态（2026-11-09）
 
 阶段3代码接线、必要合成验证和明确边界修复已完成；各批原生closing已收到。最终文档与git收尾按用户确认执行，不追加代理、测试或权限。尚未启动真实服务、真实QQ或付费AI，也没有部署验证。基线为`4b1fb150f1e8c583b6433ee2ccecfd3d55cda043`（运行层`b0b12b6`、四路消费者`2a57c73`）；阶段2已完成的身份/来源/ACL/恢复及实际送达规则继续有效。最终组装把四路消费者与真实`ActionService`、预算包装、关系/作息/活动、debug、投递门连成一条实际生产路径；真实供应商/平台端到端、部署和账号态仍未验证。
@@ -31,7 +33,7 @@
 - Debug API（本机Console Bearer+Host/Origin不变）：`GET /api/debug/status`、`POST /api/debug/start`、`PATCH /api/debug/:id`、`POST /api/debug/:id/stop`。默认30分钟（1–120）、`ignoreCost=false`；debug活动时`POST /api/config`返回409 `DEBUG_CONFIG_LOCKED`，但`/api/pause`、名单/暂停/恢复等停止控制仍可用。撤销时同步失效旧token，再取消候选/pending投递/延时队列，不等在途回执。
 - `src/index.js`注入：`BudgetService`（策略随route debug overlay）、包装后的`chat`/`webSearch`、`MemoryManager`和`UserUnderstanding`的chat、`Engine.chat/reviewChat`；`Engine.handle`经Proxy建立事件上下文；关闭时先关debug和actions。`/api/status`暴露只读debug状态。
 
-定向测试共18项全部通过：迁移注册与恢复2、动作并发/去重/恢复4、预算预占/结算/未知/联网7、debug撤销/API2、运行上下文与动作子调用3。实际命令与日志见`.harness/stage3-runtime/RUNTIME/self-test.md`。未跑全量`npm test`/`npm run check`，未做压力或额外模型review。
+定向测试共18项全部通过：迁移注册与恢复2、动作并发/去重/恢复4、预算预占/结算/未知/联网7、debug撤销/API2、运行上下文与动作子调用3。实际命令与日志为开发时内部证据，未随仓库提供。未跑全量`npm test`/`npm run check`，未做压力或额外模型review。
 
 仍未接线：真实生产者尚未调用`offer/run`或稳定提交`registerExecutor`；回访、定时空间/评论、表情、退出判断、自主等旧路径仍直接使用自己的chat或调度，没有逐项接入预算上下文；关系/夜间支持尚未替换既有业务决策；Web界面没有debug控制表单；account/global debug scope只有实现和route级HTTP测试。以上留给下一任务，不在本批宣称完成。
 

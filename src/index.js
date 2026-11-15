@@ -2635,7 +2635,7 @@ async function main() {
     const url = `http://127.0.0.1:${address.port}/#token=${encodeURIComponent(
       server.consoleToken,
     )}`;
-    console.log(`Alice 控制台：${url}`);
+    console.log(`bot-clotho 控制台：${url}`);
     console.log("控制台仅监听 127.0.0.1。上面的随机令牌只保存在当前浏览器会话。");
   }
 
@@ -2713,7 +2713,7 @@ async function main() {
 const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (entry === fileURLToPath(import.meta.url)) {
   main().catch((error) => {
-    safeLog(console, "error", "Alice 启动失败", error);
+    safeLog(console, "error", "bot-clotho 启动失败", error);
     process.exitCode = 1;
   });
 }

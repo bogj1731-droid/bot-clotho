@@ -650,7 +650,7 @@ export class OneBotAdapter {
     let socket;
     try {
       const config = this._lastConfig;
-      const headers = { "User-Agent": "xiaoyu-qqbot/0.1" };
+      const headers = { "User-Agent": "bot-clotho/0.2.0" };
       if (config.token) headers.Authorization = `Bearer ${config.token}`;
       socket = this.socketFactory(config.url, {
         headers,

@@ -1,8 +1,85 @@
-# 维护指南（面向后续 AI 与开发者）
+# bot-clotho 维护指南
 
-这份文档描述项目的运行方式、数据边界、接口、测试和常见维护流程。后续 AI 在修改代码前应先读本文件，再读相关源码。开发分工、DeepSeek max、Git提交和最小验证约定见[协作约定](WORKING-AGREEMENTS.md)；阶段0–1实现与未验证项见[实施记录](STAGE-0-1.md)。
+本节是当前操作指南，由主维护会话根据阶段0–8交付与本次品牌/许可结果编写。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格 Alice，兼容的 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB` 和旧停止入口不因改名失效。
 
-> 阶段0–8代码及约定隔离验收已完成；阶段8为九视图、配置队列CAS、debug版本保护、ReadGate管理审计、三线完整备份与临时目录演练。见[阶段8记录](STAGE-8.md)：修前818/800通过/2失败/16旧跳过，修后38相关通过，未重跑全量。生产本机聊天与旧写接口已退役，正式服务未重启。后文部分旧界面/JSON辅助文件说明仅作历史参考，不恢复旧权威、无限重试或空间补发。
+## 当前指南：安装与维护窗口
+
+要求 Node.js **22.23.2或更高版本**，ESM、`node:sqlite` 与 `ws`；原生前端没有构建步骤。首次安装：
+
+```bash
+git clone https://github.com/kerzeftu/bot-clotho.git
+cd bot-clotho
+npm ci
+npm run setup
+```
+
+获准部署时才运行 `npm start`。Windows 的 NapCat 需自行安装并人工登录，先 `start-onebot.bat`，再 `start.bat`；脚本中的实际 NapCat 目录须与安装匹配。控制台默认仅 `127.0.0.1:3210`，OneBot默认 `ws://127.0.0.1:3001`。令牌来自本次启动终端，不要贴到问题反馈或文档。
+
+`--no-web` 或 `ALICE_DISABLE_WEB=1` 只关闭管理HTTP，不关闭平台适配器和后台任务，不能当作安全演练开关。停止可用 `stop-bot-clotho.bat` / `stop-bot-clotho.ps1`；旧 `stop-alice.*` 作为兼容入口保留。本次没有实际执行Windows停止脚本。
+
+升级前备份，停止和重启必须在获准维护窗口内完成。不要为了验证源码、修改文档或提交Git而启动正式账号。修改前端后刷新；修改服务端、校验或装配后要在维护窗口重启。不得同时启动两个指向相同正式状态根的实例。
+
+## 当前指南：配置与调试
+
+九视图控制台是管理面，**不是本机聊天客户端**。普通配置经 `GET /api/settings` 读取当前版本，再 `PATCH /api/settings` 提交 `{expectedVersion, patch}`；比较在持久保存队列内完成。409意味着版本过期：刷新并由人合并，不静默覆盖。字段类型、默认值、范围、secret标记与生效时机以当前metadata和 `src/config.js` 为准，早期配置表不是完整schema。
+
+- 空密钥输入保留旧值，公共配置不返回秘密；不要把脱敏配置误当完整凭据备份。
+- 正常配置在debug active/closing期间只读。debug开始必须明确确认，更新携带真实session.version；冲突后刷新、不自动重试覆盖。
+- debug为内存overlay，重启后关闭，不写正常配置、不污染正常学习。停止不能撤销已经发生的计费或外发。
+- AI/策略等字段按metadata生效；连接参数可能需重连，直接离线改配置不会通知现有进程。
+- 旧 `POST /api/config`、`POST /api/chat`、`POST /api/import` 和 `GET /api/export` 已退役返回410，不能拿来绕过CAS或恢复数据。
+
+默认模型 `deepseek-flash`；产品的思考强度按配置选择，不等于开发子代理必须使用的 `max`。`chat.qualityMode=cost` 不另起普通回合审校/记忆judge，日周整理仍是独立链路。`ai.contextMaxChars` 默认32000、范围8000–128000，覆盖工具环；`historyMessages=0`不取消字符上限。
+
+## 当前指南：数据与权限
+
+| 权威 | 位置与维护边界 |
+| --- | --- |
+| 主库 | 状态根下 `data/main.sqlite`；当前迁移001–016，包含身份/来源/投递/学习/任务等 |
+| 年度账本 | `data/events/YYYY.sqlite`，不能只恢复主库而丢失引用的年度库 |
+| 独立治理日志 | `data/revocations.jsonl`；恢复必须另外取得最新完整日志，不只信旧快照副本 |
+| 配置 | `data/config.json`，私密；版本化保存、空秘密保留 |
+| 旧表情库 | `data/stickers/`，StickerLibrary独立权威 |
+| 新媒体 | `data/resources/`，授权资源仓储；发送时临时hydrate，不把二进制落进投递记录 |
+| 恢复标记 | `data/restore-state.json`，治理与禁发双门 |
+
+旧JSON只在明确的兼容路径使用，不通过删除 `store.json` 或用户理解JSON来重置SQLite现状。明确遗忘、删除来源、撤销共享与整实例重置不是同一种操作；不要手工删除单个主库、年度库、outbox或撤权日志来修复。
+
+管理时间线通过真实ReadGate管理审计门，在正文与分页前授权。管理权限不是公开受众，已删除内容不能从raw audit复活；撤回仅可呈现允许的墓碑。身份合并也不自动共享私聊与群受众。
+
+入站先采集再判断互动；只有真实sent单元进入assistant历史。取消pending不等于取消已受理请求，`unknown`不能盲重发，abort未settle不能提前放动作槽或释放不确定费用。
+
+## 当前指南：三线备份与隔离恢复
+
+默认 `backup.enabled=true`，时区 `Asia/Shanghai`；interval每30分钟保留5、daily每天保留7、monthly每自然月保留12。三线独立引用，同一完整快照可同时被多线引用；手动快照不自动轮转，失败不先删旧快照，仍有引用的不能删除。错过周期不补造旧日期。异地端未配置就如实显示，不自动外发。
+
+管理器在状态根 `data/backups/managed/` 管理完整快照，通过受控staging完成后再登记。Web与CLI复用清单：主/年库、脱敏配置、独立撤权日志、必要辅助状态、旧表情与新资源；不含NapCat登录目录、`.env`、旧 `store.json` 或备份自身。快照仍有私人聊天与素材，必须私有保管；凭据单独安全保存。
+
+Web备份使用进程内写屏障；独立CLI没有跨进程屏障，必须停机并显式确认。以下只示范命令，不是本次发布实际执行：
+
+```bash
+node scripts/backup.js <stateRoot> <newBackupDirectory> --offline
+node scripts/restore.js <backupDirectory> <newTargetRoot> --revocations <latestTrustedRevocations.jsonl>
+```
+
+目标必须是新的目录，不覆盖正式根。恢复校验manifest/complete，重放最新完整治理日志，未完成时普通读与外发都关闭；治理完成后仍默认禁发。发送中恢复为unknown、pending取消、debug清除，不能重放未知操作。使用 `ALICE_STATE_ROOT` 前先核对目标目录和恢复标记；实际切根、补录秘密与启用外发另行人工确认，不在本次源码发布中执行。
+
+控制台上传文件集只生成受控随机ID，ID在管理器内存，重启/过期需重传。验证看内层 `result.ok/errors/summary`，HTTP外层ok不等于快照有效；验证不恢复、不切根、不启动账号。
+
+## 当前指南：能力边界与必要验证
+
+空间只走现有Edge，Cookie仅内存；收到真实tid才算发帖成功。显式@意图在模型/发送前持久generating/sending，未知不重放。旧Autonomy任务不启动补发；feed、帖子like、video仍不可用，QQ账号点赞不等于帖子点赞。
+
+新增初见/群参与/晚安默认关闭。回访使用创建时的固定窗口，默认dueAt+30分钟，不另起AI无限选时间、不离线续命。媒体默认关闭并显式配置供应商/密钥/价格；ASR限可信PCM WAV≤60秒、最多2图，弱ASR/OCR不能直接授权绑定、外发、稳定学习。typed修订保留原媒体来源与新文字来源，原始事件不删除。生成PNG/TTS WAV不等于实际送达。
+
+先选择本次已批准的最小相关验证；不要为了清单擅自增加真实模型、真实QQ或完整矩阵。本次品牌任务仅包/lock断言、6个JS语法检查和UI单文件8/8；阶段8修前818项800通过/2失败/16旧跳过，修后38相关通过/11语法0，未重跑全量。临时CLI、manager/API和假DOM不等真实浏览器、账号、账单或部署。
+
+开发定位见[架构](ARCHITECTURE.md)，故障处理见[排障](TROUBLESHOOTING.md)，阶段记录见[开发历史](DEVELOPMENT-HISTORY.md)。源码发布目标与非强推步骤见[发布指南](PUBLISHING.md)；许可为AGPL-3.0-only保原MIT，只有 `personas/**/*.json` 独立MIT，新增贡献署名kerzeftu，见[许可说明](LICENSING.md)。运行数据、登录态、备份和内部编排缓存不得进入Git。
+
+<details>
+<summary>早期维护笔记（仅历史定位；已废止操作不可照做）</summary>
+
+以下保留旧模块说明和历史测试定位，其中本机聊天、POST配置、导入导出、JSON主写、AI重选回访、启动补发、逐项强制重启/全量测试均可能已废止。请只按上方当前指南操作；不能用历史段落覆盖当前权限、恢复或计费规则。
 
 ## 0. 阅读顺序
 
@@ -1094,3 +1171,5 @@ robocopy "C:\Projects\alice-qqbot" "C:\Backups\alice-qqbot-YYYYMMDD-HHMMSS" /E /
 - [ ] 检查了 3210/3001/6099 端口和 OneBot 连接。
 - [ ] 更新了 README 或本指南（行为/配置/限制变化时）。
 - [ ] 没有提交 `data/`、`napcat/`、备份或密钥。
+
+</details>

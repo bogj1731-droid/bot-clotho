@@ -135,7 +135,7 @@ export async function fetchNanjingWeather({
   try {
     response = await fetchImpl(url.toString(), {
       signal: requestSignal,
-      headers: { "User-Agent": "xiaoyu-qqbot/0.1" },
+      headers: { "User-Agent": "bot-clotho/0.2.0" },
     });
   } catch (error) {
     // 外部取消与自身超时区分开，方便上层如实记取消/超时；其它错误保持原样。

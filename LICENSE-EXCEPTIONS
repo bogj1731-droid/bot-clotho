@@ -1,0 +1,42 @@
+bot-clotho — licensing scope and notices
+
+Copyright (c) 2026 kerzeftu, for contributions for which kerzeftu holds rights.
+
+1. Default project license
+
+Unless a file is covered by the precise exception below or an existing
+third-party notice, the bot-clotho framework and its modifications are made
+available under GNU Affero General Public License version 3 only
+(SPDX: AGPL-3.0-only). See LICENSE for the complete, unmodified license text.
+This is not a choice between MIT and AGPL for the combined project.
+
+2. Retained upstream MIT grant
+
+LICENSE-MIT preserves the original MIT license and the notice:
+Copyright (c) 2026 Alice QQ Bot contributors
+
+That notice and the existing permissions for the upstream MIT-covered work
+remain effective. This project does not retroactively withdraw those grants
+or claim sole authorship of upstream work. Preserve applicable upstream
+notices when copying or distributing that work.
+
+3. Exact persona-data exception
+
+Only JSON persona data whose repository path matches personas/**/*.json is
+separately licensed under MIT, as specified in personas/LICENSE. This includes
+JSON files in subdirectories such as personas/fallback/alice.json.
+
+This exception does not cover JavaScript, loaders, validation tools, scripts,
+or other non-JSON files merely because they reside in the personas directory
+or consume persona data. Configuration templates have no additional licensing
+exception and follow the applicable default project license.
+
+4. Third-party components and runtime content
+
+Dependencies retain their own licenses; this notice does not relicense them.
+QQ/NapCat services, user messages, uploaded images, third-party assets, model
+outputs, and account data are not granted rights merely by using this code.
+Distribute such content only with its own required permissions.
+
+The standard license texts and applicable existing notices take precedence
+over informal summaries. See docs/LICENSING.md for the repository guide.

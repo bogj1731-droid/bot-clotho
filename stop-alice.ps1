@@ -14,7 +14,7 @@ try {
 
 $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
 if ($listeners.Count -eq 0) {
-    Write-Host "Alice 未运行（端口 $port 没有监听）。"
+    Write-Host "bot-clotho 未运行（端口 $port 没有监听）。"
     exit 0
 }
 
@@ -34,11 +34,11 @@ if ($targets.Count -eq 0) {
 
 foreach ($ownerPid in $targets) {
     if ($WhatIf) {
-        Write-Host "将关闭 Alice（PID $ownerPid）。"
+        Write-Host "将关闭 bot-clotho（PID $ownerPid）。"
         continue
     }
 
-    Write-Host "正在关闭 Alice（PID $ownerPid）..."
+    Write-Host "正在关闭 bot-clotho（PID $ownerPid）..."
     & taskkill.exe /PID $ownerPid /T /F 2>$null | Out-Null
 }
 
@@ -47,7 +47,7 @@ if ($WhatIf) { exit 0 }
 Start-Sleep -Seconds 1
 $still = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
 if ($still.Count -eq 0) {
-    Write-Host "Alice 已关闭。"
+    Write-Host "bot-clotho 已关闭。"
     exit 0
 }
 

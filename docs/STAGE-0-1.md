@@ -1,5 +1,7 @@
 # 阶段0–1：实施记录
 
+> 本文是阶段0–1当批记录，保留当时的实现、验证与限制；后续阶段已改变部分边界。当前框架名为 bot-clotho（内部默认人格仍为 Alice），现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)。文中提到的开发时内部日志/自测记录未随仓库提供；涉及许可与 push 的表述均为当时状态。
+
 阶段0的备份/基线与阶段1的SQLite账本、Store迁移、平台入站、逐单元送达、备份恢复和运行门已完成代码接线。第7–9节保留各批次当时的历史状态，不代表当前仍未接线；当前验收与限制以第10节及后续review修复记录为准。范围仅阶段0–1，不含阶段2–8或真实账号部署验证。
 
 ## 1. 基线与环境
@@ -7,19 +9,19 @@
 | 项 | 值 |
 | --- | --- |
 | 基线提交 | `7a1512c3cade44aae77d55cf286748d3c329664f`（短 `7a1512c`） |
-| 工作树状态 | 仅 `.harness/` 未跟踪；无已修改的受版本控制文件 |
+| 工作树状态 | 仅内部工作目录未跟踪；无已修改的受版本控制文件 |
 | 操作系统 | Linux（WSL2，内核 `6.18.33.2-microsoft-standard-WSL2`） |
 | Node.js | v22.23.2（内置 SQLite 3.51.3） |
 | npm | 10.9.8 |
 | 模块形态 | ESM（`package.json` 的 `"type": "module"`） |
 | 包声明 | `engines.node = ">=22"`；唯一运行依赖 `ws ^8.18.3` |
 
-基线来自 [AGENTS.md](../AGENTS.md) 描述的仓库状态；规划依据为内部方案 [stage-0-1.md](../.harness/prd/stage-0-1.md) 的 A1 锚点。
+基线来自 [AGENTS.md](../AGENTS.md) 描述的仓库状态；规划依据为开发时的内部方案（未随仓库提供）中的 A1 锚点。
 
 ## 2. 完整备份
 
 - 归档：`backups/stage0-20261107.tar.gz`（工作区内、不入 git）
-- 覆盖范围：备份时刻的完整项目，含 `.git/`、未跟踪的 `.harness/`；源目录内排除 `backups/` 自身以避免递归
+- 覆盖范围：备份时刻的完整项目，含 `.git/`、未跟踪的内部工作目录；源目录内排除 `backups/` 自身以避免递归
 - 字节数：829203
 - SHA-256：`58dfe500238ce66e0744c55fb67357bcc86975aed54a3448ced56f72fc3dd9d3`
 - 创建时间：2026-11-07 22:05:09 +0800
@@ -28,11 +30,11 @@
 
 ## 3. 命令与退出码
 
-执行时机：备份完成之后、任何源码改动之前。分两轮：PRE0（首次记录）与 PRE1（依赖安装后重跑，用户另行授权仓库根写入范围），两轮之间未改动源码。日志见 [.harness/preflight/](../.harness/preflight/)。
+执行时机：备份完成之后、任何源码改动之前。分两轮：PRE0（首次记录）与 PRE1（依赖安装后重跑，用户另行授权仓库根写入范围），两轮之间未改动源码。日志为开发时内部证据，未随仓库提供。
 
 | 命令 | 退出码 | 说明 |
 | --- | --- | --- |
-| `npm ci --ignore-scripts` | PRE0 未执行；PRE1 为 0 | PRE0 被沙箱写入范围拒绝（声明不含仓库根，原文见 [result.md](../.harness/preflight/result.md) §3）；PRE1 在用户授权仓库根后执行，`added 1 package in 355ms`，仅安装锁定依赖 `ws`，未修改锁文件，日志 `pre1-npm-ci.log` |
+| `npm ci --ignore-scripts` | PRE0 未执行；PRE1 为 0 | PRE0 被沙箱写入范围拒绝（声明不含仓库根，原文为开发时内部记录，未随仓库提供）；PRE1 在用户授权仓库根后执行，`added 1 package in 355ms`，仅安装锁定依赖 `ws`，未修改锁文件，日志 `pre1-npm-ci.log` |
 | `npm test`（`node --test`） | PRE0 为 1（基线失败）；PRE1 为 0 | PRE0：279 项中通过 276、失败 3、跳过 0，3 个失败套件 `test/adapters.test.js`、`test/reply-flow.test.js`、`test/server.test.js` 均为 `ERR_MODULE_NOT_FOUND: Cannot find package 'ws'`，套件内测试未计入，非代码缺陷；PRE1 依赖就绪后共 320 项：通过 320、失败 0、跳过 0，日志 `pre1-npm-test.log` |
 | `npm run check`（`node scripts/check.js`） | PRE0 为 1（基线失败）；PRE1 为 0 | PRE0 输出 `Node.js v22.23.2 可用` 后 `检查失败：依赖未安装，请运行 npm install`，同为依赖缺失所致；PRE1 输出 `依赖 ws 已安装` 与 `项目结构、Node.js 版本和 JavaScript 语法检查通过`，日志 `pre1-npm-check.log` |
 
@@ -40,7 +42,7 @@
 
 ## 4. SQLite 运行门槛
 
-门槛脚本：[.harness/preflight/sqlite-gate.mjs](../.harness/preflight/sqlite-gate.mjs)，仅使用合成临时库（`.harness/preflight/sqlite-gate/`），未接触真实 `data/`，未安装任何 SQLite 包。
+门槛脚本为开发时内部脚本（未随仓库提供），仅使用合成临时库，未接触真实 `data/`，未安装任何 SQLite 包。
 
 实测结果（Node v22.23.2）：
 
@@ -72,7 +74,7 @@
 - 阶段0：备份、基线命令记录、SQLite 门槛已完成；PRE1 在用户授权后按锁文件安装依赖 `ws` 并重跑，`npm ci`、`npm test`（320/320）、`npm run check` 均退出 0，基线转绿
 - 阶段1：底座/持久服务、SQLite Store和只读遗留导入、平台事实接头、采集与互动分离、真实发送回执、恢复禁发与状态根已接线；基础验收及review修复记录见第10节起。辅助JSON未全迁，真实平台/跨系统部署未验证。
 
-相关维护说明：[docs/MAINTENANCE.md](MAINTENANCE.md)、[docs/ARCHITECTURE.md](ARCHITECTURE.md)。阶段0原始日志与内部证据仅保存在本工作副本的 `.harness/preflight/`，不随源码发布；本页保留可公开的命令与结果摘要。
+相关维护说明：[docs/MAINTENANCE.md](MAINTENANCE.md)、[docs/ARCHITECTURE.md](ARCHITECTURE.md)。阶段0原始日志与内部证据仅保存在开发工作副本，不随源码发布；本页保留可公开的命令与结果摘要。
 
 ## 7. 阶段1底座历史快照（20261107-foundation）
 
@@ -134,11 +136,11 @@ Git：阶段0提交 `f2ccf00`，独立底座提交 `47bde28`。仓库原无Git�
 
 | 命令 | 退出码 | 结果 |
 | --- | --- | --- |
-| `npm test`（统一接线完成、边界修复前） | 0 | 423 项，通过 423，失败 0，跳过 0；日志 `.harness/integration/FINAL/test-final.txt` |
+| `npm test`（统一接线完成、边界修复前） | 0 | 423 项，通过 423，失败 0，跳过 0；日志为开发时内部证据，未随仓库提供 |
 | `npm run check` | 0 | Node.js 版本、项目结构、依赖与语法检查通过 |
 | `node --test test/integration-wiring.test.js` | 0 | 新增 7 项最小合成接线测试全部通过 |
-| 边界修复后的 delivery/reply-flow/server/integration-wiring 定向回归 | 0 | 42/42；日志 `.harness/integration/FIXES/targeted-tests.log`；check exit 0 |
-| 主会话小修后的 reply-flow 回归 | 0 | 6/6；unknown 仍保存真实 user，但不写未知 assistant，并正常结束 turn；日志 `.harness/integration/parent-reply-flow.log` |
+| 边界修复后的 delivery/reply-flow/server/integration-wiring 定向回归 | 0 | 42/42；日志为开发时内部证据，未随仓库提供；check exit 0 |
+| 主会话小修后的 reply-flow 回归 | 0 | 6/6；unknown 仍保存真实 user，但不写未知 assistant，并正常结束 turn；日志为开发时内部证据，未随仓库提供 |
 
 新增接线测试覆盖：暂停时采集/互动分离、同一事件重复只生成一次、同一 id 不同 bot 不串线、未知发送结果不重发、恢复标记禁发、本机入口登记来源且重复不生成、暂停时本机入口不生成不交付。
 

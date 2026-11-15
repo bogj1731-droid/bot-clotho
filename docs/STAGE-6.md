@@ -1,8 +1,10 @@
 # 阶段 6：可信初见、群参与与统一回访（A1–A5完成）
 
+> 本文是阶段6当批记录，保留当时的实现、验证与限制；后续阶段已改变部分边界。当前框架名为 bot-clotho（内部默认人格仍为 Alice），现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)。文中提到的开发时内部日志/自测记录未随仓库提供；涉及许可与 push 的表述均为当时状态。
+
 ## 当前状态
 
-阶段6在已确认的实现与合成验证范围内完成。四批实现与一次定向修复均已原生退出；下列全量与修后子集证据分开记载，真实平台/进程崩溃仍未验证，许可任务仍暂停，不 push。
+阶段6在已确认的实现与合成验证范围内完成。四批实现与一次定向修复均已原生退出；下列全量与修后子集证据分开记载，真实平台/进程崩溃仍未验证；许可任务当时暂停，未 push。
 
 - **A1（可信初见与至多一次欢迎）已完成**：真实 `friend_add` 与 bot 自身
   `group_increase` 通知经 OneBot 归一化、窄信任采集、持久生命周期与
@@ -55,7 +57,7 @@
   `sed`/`grep` 读源码，违反工具读取纪律（自测记录第83–89行已披露）。
   FINAL-FIXES 又两次用 shell `grep` 管道读目录/日志，并三次执行只读占位
   `node -e`（无输出、无文件效果）；同样在 `FINAL-FIXES/self-test.md` 披露，
-  不冒充完全合规。无权限拒绝。许可调整仍暂停，不 push。
+  不冒充完全合规。无权限拒绝。许可调整当时暂停，未 push。
   C 的精确命令、退出码与失败修复见其内部 `self-test.md`。
 
 ## 配置
@@ -366,7 +368,7 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   未知历史归一 neutral、群聊不生效；⑥`sent`/`unknown` 后显式 Identity
   merge 仍按真实 link 同周期去重、不重置全局名额；⑦排队延迟期取消只落
   `cancelled`，已开始传输等真实 settle 并保留 `sent`/`unit_id`。
-  运行：`node --test /home/kerze/bot/qqbot_kerzeftu/test/goodnight.test.js`
+  运行：`node --test test/goodnight.test.js`（在项目根目录）
   → 7 pass / 0 fail。
 - S6D 受影响既有小集：`goodnight` + `first-contact` + `group-participation`
   + `follow-up-window` + `rhythm-relationships` + `sqlite-storage` +
@@ -464,4 +466,4 @@ takeover、来源失效或 access 不可用，则本地标记 `expired`/`skipped
   决定，welcome 不放宽。
 - 任何新主动场景必须复用 Hub 父槽、actions 唯一键、source/access/版本门与
   gateway 的 `sent` 单元引用；不得新增平行正文/预算/资源权威。
-- 阶段 7–8、许可恢复、push 均不在本批范围。
+- 阶段 7–8、当时的许可恢复、push 均不在本批范围。

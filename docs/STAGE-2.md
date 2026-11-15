@@ -1,5 +1,7 @@
 # 阶段2：身份、来源权限与证据失效
 
+> 本文是阶段2当批记录，保留当时的实现、验证与限制；后续阶段已改变部分边界。当前框架名为 bot-clotho（内部默认人格仍为 Alice），现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)。文中提到的开发时内部日志/自测记录未随仓库提供；涉及许可与 push 的表述均为当时状态。
+
 ## 当前状态
 
 阶段2已完成真实读链接线：003身份、004来源、005名单迁移已注册；启动重放未完成投影，旧配置只导入一次，撤回先于正文，好友申请与私聊绑定进入受控入口，恢复缺最新独立撤权日志时普通读与外发同时关闭。Engine 的历史、长期记忆、回忆搜索、本机命令、聊天退出、短期上下文和画像注入全部经 Hub 可信 AccessContext 与来源门过滤；模型复述不再获得独立证据。会话短期状态、跨场景画像和用户理解每日/周画像现在按 `derived_sources` 登记来源并参与生成前快照；投影 hook 会真实清理授权原文、派生文件与资源引用，而不只是清缓存。
@@ -51,7 +53,7 @@
 
 ## 验证与未验证
 
-本次读链修复后，受影响定向套件退出码均为 0；日志在本任务目录 `READS-FIXES/`：
+本次读链修复后，受影响定向套件退出码均为 0；日志为开发时内部证据，未随仓库提供：
 
 - `node --test test/delivery.test.js`：12 项通过。组合信号在 `controller.abort()` 后置为 aborted，待发送队列取消且 0 send；不再断言组合信号与原始 controller 对象同一。
 - `node --test test/read-chain.test.js`：7 项通过，含真实删除投影（原文/派生/投递正文清理、墓碑与去重保留、画像/会话派生退出注入）、生成前快照失效后 stale 且不刷新基准、撤回/独立证据、delivery 旧计划 stale、感知已见/一次/过期。
@@ -59,7 +61,7 @@
 - `node --test test/memory.test.js`：9 项通过，含远端证据绑定失败时保持 candidate、不发布 confirmed。
 - `node --test test/source-governance.test.js test/conversation-state.test.js test/user-understanding.test.js test/memory.test.js`：44 项通过（其中 user-understanding/conversation-state 也覆盖派生来源过滤与清理）。
 - 合并定向套件 `delivery/read-chain/read-engine/conversation-state/user-understanding/memory/source-governance`：66 项通过；`test/core.test.js`：72 项通过。
-- 资源收尾：`node --test test/resource-closure.test.js` 4 项通过，覆盖表情 route/public 投影与撤源清理、空间发布草稿落盘/发送前来源复查、空间评论迟到后复查、审校实际请求字段；合并 `resource-closure/stickers/qzone/qzone-comments` 79 项通过；`core` 72 项、`read-engine/integration-wiring/read-chain` 16 项、`autonomy/chat-exit/web-search` 29 项通过。日志在 `RESOURCE-CLOSURE/targeted-2.log`、`core-rerun.log`、`targeted-4.log`、`targeted-5.log`。
+- 资源收尾：`node --test test/resource-closure.test.js` 4 项通过，覆盖表情 route/public 投影与撤源清理、空间发布草稿落盘/发送前来源复查、空间评论迟到后复查、审校实际请求字段；合并 `resource-closure/stickers/qzone/qzone-comments` 79 项通过；`core` 72 项、`read-engine/integration-wiring/read-chain` 16 项、`autonomy/chat-exit/web-search` 29 项通过。日志为开发时内部证据，未随仓库提供。
 
 主会话在本次修复前已执行一次既有全量检查：`npm test` 483 项中 482 通过、1 项取消信号对象身份断言失败；`npm run check` 通过。失败项已按真实取消传播修正，并在修复后 delivery 12 项及合并定向 66 项中通过；另有 core 72 项通过。修复后未重跑全量，不将这些定向结果冒充新的全量通过。资源/审校/搜索词注入的剩余来源边界已按上述定向测试收尾；真实部署不在本次验证内。
 

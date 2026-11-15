@@ -312,7 +312,7 @@ export class QQAdapter {
       if (!this._running || generation !== this._generation) return;
 
       const socket = this.socketFactory(gateway.url, {
-        headers: { "User-Agent": "xiaoyu-qqbot/0.1" },
+        headers: { "User-Agent": "bot-clotho/0.2.0" },
         handshakeTimeout: config.timeoutMs,
       });
       this._socket = socket;
@@ -679,7 +679,7 @@ export class QQAdapter {
     try {
       const headers = {
         "Content-Type": "application/json",
-        "User-Agent": "xiaoyu-qqbot/0.1",
+        "User-Agent": "bot-clotho/0.2.0",
       };
       if (token) headers.Authorization = `QQBot ${token}`;
       const response = await this.fetchImpl(url, {

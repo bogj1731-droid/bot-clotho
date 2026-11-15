@@ -1,8 +1,71 @@
-# 架构摘要
+# bot-clotho 架构
 
-完整维护说明见[维护指南](MAINTENANCE.md)。
+框架 bot-clotho 与人格 Alice 分离。当前实现为单Node.js进程、ESM、原生HTTP/前端、`node:sqlite` 和 `ws`，不新增Web框架。部署与操作见[维护指南](MAINTENANCE.md)；阶段0–8的实现检查点与限制见[开发历史](DEVELOPMENT-HISTORY.md)。本次发布不等于实际账号或浏览器联调。
 
-> 阶段8代码与约定隔离验收已完成，真实未验证项见[阶段8记录](STAGE-8.md)。控制台走console/settings（队列CAS）、console/view（恢复门/ReadGate先于正文分页）、现有debug版本及backup-manager；管理面不直接调用Engine聊天。平台入站仍经Hub/ReadGate→Engine/chat→gateway，空间Edge/媒体权限边界不变。backup-manager独立三线引用保留并复用完整快照与恢复治理。下图和部分旧模块表仅作历史概览，不恢复生产LocalChat或JSON主写。
+## 当前运行链路
+
+```text
+QQ / OneBot 事件
+  → adapter 标准化（真实平台事实，不在此逐条调用模型）
+  → Ingress / 来源入账 → ReadGate / 名单 / 恢复治理
+  → Hub：可信origin、作息、预算、全局/route动作槽
+  → Engine → chat/context/history/tools/generate/review
+  → ExpressionPlan → gateway typing/delivery/commit
+  → 实际sent单元与投递事实 → Store / 年度Ledger
+
+浏览器管理面（不是本机聊天）
+  → server：127.0.0.1 + Bearer + Host/Origin
+  → console/settings：持久队列CAS、secret保留/遮蔽
+  → console/view + ReadGate：admin审计、授权先于正文/分页
+  → 现有debug manager：内存overlay / session.version
+  → backup-manager：三线调度 / 完整快照 / 上传ID验证
+```
+
+采集不等于互动，身份合并不等于共享受众。回环地址不是免鉴权理由；生产LocalChat及旧聊天、配置写入、导入导出接口已退役，不能通过管理面造平台用户事件。
+
+## 权威与依赖方向
+
+| 模块 | 职责及禁止的替代路径 |
+| --- | --- |
+| `src/storage/`、`src/modules/ledger/` | 主库/年库、原事件与投递事实、备份；不依赖Engine |
+| `src/sources/`、`src/security/`、`src/identity/` | 原文/派生来源、撤回删除、名单、显式身份；不把管理者或同身份当公开授权 |
+| `src/store.js`、`src/learning/` | SQLite历史/记忆引用与学习jobs、watermarks/epochs；旧JSON不再主写 |
+| `src/hub/` | 当前可信上下文、预算、actions、关系/作息/debug、恢复治理与场景调度 |
+| `src/engine.js`、`src/chat/` | 当前轮快照、受限上下文、模型/工具环；消息数不限仍有字符上限 |
+| `src/gateway/` | 唯一表达计划、typing、逐单元当前授权、实际transport settle与commit |
+| `src/edges/qzone.js` | Publisher/Comments/index共用的唯一空间协议；Cookie只在现有内存边界 |
+| `src/stickers.js`、`src/resources/` | 旧表情独立权威；新媒体仓储与只读桥，投递只存resourceId、发送时临时hydrate |
+| `src/input-media/`、`src/media-generation/` | 弱输入派生/typed修订、具体PNG/TTS任务；选中工作后按需付费，生成不是sent |
+| `src/console/`、`src/server.js`、`public/` | 管理与真实摘要，不作为第二聊天引擎、第二debug或第二备份实现 |
+
+## 跨异步边界的规则
+
+- 捕获route、bot、actor、source/version、权限epoch、debug token与turn来源，定时器和队列不读取一个全局“当前用户”。发送与学习提交前重新核对当前权限。
+- 同route父工作不能等待一个独立同route后台候选造成自锁；真正同一动作的子工作才复用scope。任务取消后，真实provider尚未settle就仍占用槽。
+- 预算使用整数micros、reserve→submitted→settle；未知价格/usage不当0。明确未受理与可重试性不同，取消/坏响应不自动退款；同可信turn/意图的accepted unknown不可重新付费。
+- gateway逐单元验证source/resource/audience，只有真实sent进入assistant历史。HTTP finish只证明服务端写出，不证明客户端已读；unknown不能补写成功或盲重发。
+- 弱ASR/OCR/转发不成为绑定、外发和稳定记忆授权，也不能经assistant转述洗白。合法typed修订在采集门后、batcher前产生新revision，保原媒体与typed来源，晚ASR不得覆盖。
+
+## 调度、配置与恢复
+
+`ScenarioScheduler`作为统一60秒场景owner；回访采用创建时固定dueAt+30分钟TTL，不让AI循环重选、不在重启后续命。空间协调器使用SQL013意图/attempt/幂等与显式@调用前阶段；过期旧任务不启动补发。新增初见/群参与/晚安默认关闭。feed、帖子like、video不可用，天气等已有能力不能替代事实来源。
+
+配置保存将expectedVersion比较放在串行持久队列内；debug更新用已有session.version，active/closing时普通配置只读。人格快照来自fallback→包→显式覆盖，不把框架品牌写进人格正文；保留 `ALICE_STATE_ROOT` 等兼容键。
+
+备份管理器有独立timer与串行工作队列，关闭先于storage。interval30分钟/5、daily/7、calendar monthly/12使用独立引用，手动和仍被引用的快照不删；成功完整快照才参与轮转。统一清单覆盖主/年库、脱敏配置、`revocations.jsonl`、必要辅助状态、旧表情与新资源，不含登录态与备份自身。Web使用进程内屏障，CLI必须停机 `--offline`。
+
+恢复到新目录并重放最新完整独立撤权日志。治理未完读发双关，完成后仍默认禁发；sending→unknown、pending取消、debug清除。上传resourceId是备份管理器内存ID，不是聊天资源权限ID；验证只查快照，不切正式根、不启动平台。
+
+## 当前验证与许可
+
+阶段8修前全量818/800通过/2失败/16旧跳过，修后38相关通过与11语法0，未重跑全量；本次品牌检查为JSON断言、6个JS语法与UI单文件8通过。临时CLI/manager/API与假DOM证明不了真实QQ/NapCat/provider/账单/浏览器/长期运行或部署。
+
+代码默认AGPL-3.0-only，保留原MIT，只有 `personas/**/*.json` 独立MIT；新增自有贡献署名kerzeftu。依赖保持各自许可，见[许可说明](LICENSING.md)。
+
+<details>
+<summary>早期架构笔记（历史定位，不代表当前链路）</summary>
+
+以下原图包含生产本机聊天、旧JSON主写、额外AI审校/回访重选和启动空间补发等旧设计，均不得覆盖上方当前架构。保留它们是为了解释早期实现与函数定位，不是重新授权这些行为。
 
 ## 运行链路
 
@@ -297,3 +360,5 @@ QQ 空间只有收到 `send_qzone_msg` 的 `data.tid` 才判定 `sent`；未知�
 - 短期状态文件只保存 SHA-256 会话/身份 key；画像只有枚举，共同梗要求当前用户原文证据和第二次确认，全局情绪拒绝自由来源描述。审校载荷不包含账号、图片、历史原文、其他会话或长期记忆；搜索请求不附带历史，表情资源按 route/public 投影。
 - 用户理解文件只保存 SHA-256 身份 key、私聊短期材料和安全枚举；原始私聊/每日摘要不进入群提示词、控制台导出、日志或 `/api/export`。
 - `data/` 和 `napcat/` 不提交 Git。
+
+</details>
