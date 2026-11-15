@@ -16,6 +16,7 @@ const LOCAL_ROUTE = Object.freeze({
   conversationId: "local-owner",
 });
 const LOCAL_PURPOSES = new Set(["chat", "recall", "memory", "media_prompt"]);
+const HIDDEN_TOMBSTONE_STATUSES = new Set(["deleted", "revoked"]);
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -128,6 +129,64 @@ export class ReadGate {
     return Object.freeze({ kind: "private", routeIds: [access.routeId] });
   }
 
+  /**
+   * 管理面显式审计 access：只允许已通过 Bearer 认证的服务端管理入口构造，
+   * 不接受浏览器或模型传入的 actor/purpose。固定 admin_audit 用途，但仍按
+   * 真实 route、受众与版本逐事件判定；不伪造 public 受众。撤回事件只返回
+   * 占位（正文不读），删除/撤权事件不会出现，避免正文或存在性从审计复活。
+   */
+  adminAuditAccess({ route } = {}) {
+    let access;
+    try {
+      access = makeAccessContext({
+        actor: { identityId: "management-audit", linkId: null, refs: [] },
+        route,
+        purpose: "admin_audit",
+        identityVersion: 0,
+        permissionVersion: 0,
+        sharedRouteIds: [],
+        postKey: null,
+      });
+    } catch {
+      return null;
+    }
+    if (this.#hub.isRouteBlocked?.(access.routeId)) return null;
+    return Object.freeze(access);
+  }
+
+  /**
+   * 管理审计的逐事件可见性（同步，只读 source_status 元数据，不读正文）。
+   * 返回 "body"（可读正文）/"tombstone"（仅占位，正文已删除或撤回）/null（不可见）。
+   */
+  adminAuditEventVisibility(access, eventId) {
+    if (!access || access.purpose !== "admin_audit") return null;
+    if (typeof eventId !== "string" || eventId === "") return null;
+    const source = this.#eventSource(eventId);
+    // 无来源登记的阶段1旧事件：与 filterHistoryRows 一致，仅同 route 兼容。
+    if (!source) return "body";
+    if (source.route_id !== access.routeId) return null;
+    // 删除/撤权是终态墓碑：不返回正文，也不暴露占位与存在性。
+    if (HIDDEN_TOMBSTONE_STATUSES.has(source.status)) return null;
+    const record = this.#activeRecord(source);
+    if (source.status === "recalled") {
+      // 撤回只保留占位：正文不读，但受众/来源仍须命中当前 route。
+      const probe = {
+        audience: record.audience,
+        source: {
+          status: "active",
+          version: record.source.version,
+          kind: "platform",
+        },
+      };
+      return this.canRead(access, probe) ? "tombstone" : null;
+    }
+    if (source.status === "candidate" || source.status === "retracted_pending") {
+      // 未确认/待撤回内容对管理面仅占位，不加载正文。
+      return this.canRead(access, record) ? "tombstone" : null;
+    }
+    return this.canRead(access, record) ? "body" : null;
+  }
+
   async #eventSources(eventIds) {
     const ids = uniqueStrings(eventIds);
     const map = new Map();
@@ -147,6 +206,19 @@ export class ReadGate {
       }
     }
     return map;
+  }
+
+  #eventSource(eventId) {
+    const row = this.#storage.main
+      .prepare(
+        `SELECT event_id, source_key, route_id, status, version, audience_json
+           FROM source_status
+          WHERE event_id = ?
+          ORDER BY version DESC, updated_at DESC
+          LIMIT 1`,
+      )
+      .get(eventId);
+    return row ?? null;
   }
 
   async #unitSources(unitIds) {

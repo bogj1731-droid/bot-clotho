@@ -1,6 +1,8 @@
 # 架构摘要
 
-完整维护说明见 `docs/MAINTENANCE.md`。
+完整维护说明见[维护指南](MAINTENANCE.md)。
+
+> 阶段8代码与约定隔离验收已完成，真实未验证项见[阶段8记录](STAGE-8.md)。控制台走console/settings（队列CAS）、console/view（恢复门/ReadGate先于正文分页）、现有debug版本及backup-manager；管理面不直接调用Engine聊天。平台入站仍经Hub/ReadGate→Engine/chat→gateway，空间Edge/媒体权限边界不变。backup-manager独立三线引用保留并复用完整快照与恢复治理。下图和部分旧模块表仅作历史概览，不恢复生产LocalChat或JSON主写。
 
 ## 运行链路
 
@@ -61,7 +63,7 @@ src/server.js ──> src/engine.js ──> src/ai.js
 | `src/qzone-web.js` | 空间 Cookie 会话、好友列表、说说/评论读取、顶层评论和楼中楼回复。 |
 | `src/qzone-links.js` | 空间链接、JSON/XML 分享卡片解析和 owner/tid 提取。 |
 | `src/qzone-comments.js` | 空间评论轮询、首次基线、评论跟踪、AI 判断、发送前策略/名单复查、频率限制和状态持久化。 |
-| `src/autonomy.js` | 定时发帖、启动补发、静默时段、状态持久化、天气/时间提示。 |
+| `src/autonomy.js` | 定时发帖候选、静默时段、状态持久化、天气/时间提示；阶段7空间coordinator接管相应timer，过期旧任务不启动补发，unknown不重放。 |
 | `src/weather.js` | Open-Meteo 南京当前天气解析、WMO 码映射、本地时间/时段格式化。 |
 | `adapters/onebot.js` | OneBot WebSocket、发送、点赞、空间扩展、风险/权限错误。 |
 | `adapters/qq.js` | 官方 QQ 机器人，仅文本。 |

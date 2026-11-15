@@ -7,30 +7,19 @@
  * 只能在停机维护窗口运行；运行期间不采集可能导致缺口，请自行记录。
  * 不包含 NapCat、登录目录、.env、遗留 store.json 或既有备份目录；
  * data/config.json 会剔除秘密并固定 policy.paused=true；
- * data/revocations.jsonl 是独立删除/撤权治理日志，会作为资源一并备份。
+ * data/revocations.jsonl 是独立删除/撤权治理日志，会作为资源一并备份；
+ * 完整辅助资源清单（含旧表情与新 data/resources）由 src/storage/backup.js
+ * 统一导出，与 Web 备份管理器共用，避免两套清单漂移。
  * 被导入时不自动运行（直接执行才进入 main）。
  */
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createBackup } from "../src/storage/backup.js";
+import { createBackup, resolveBackupIncludes } from "../src/storage/backup.js";
 import { SqliteStorage } from "../src/storage/sqlite.js";
 
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
-
-// 明确已知的辅助状态与资源；缺失时跳过，不隐式备份整个 root。
-const AUXILIARY_INCLUDES = Object.freeze([
-  "data/autonomy.json",
-  "data/chat-activity.json",
-  "data/chat-state.json",
-  "data/conversation-state.json",
-  "data/qzone-comments.json",
-  "data/qzone-outbox.json",
-  "data/user-understanding.json",
-  "data/revocations.jsonl",
-  "data/stickers",
-]);
 
 const USAGE = `用法：node scripts/backup.js <root> <destination> --offline
 
@@ -39,7 +28,7 @@ const USAGE = `用法：node scripts/backup.js <root> <destination> --offline
   --offline      必填，表示应用已停止，允许在维护窗口做一致性快照
 
 说明：
-  - 备份主库与 data/events 下全部年库，复制明确列出的辅助状态、治理日志与表情资源；
+  - 备份主库与 data/events 下全部年库，复制明确列出的辅助状态、治理日志、表情资源与新 data/resources；
   - data/config.json 会剔除秘密并固定 policy.paused=true；
   - 不包含 NapCat、登录目录、.env、data/store.json 或既有备份目录；
   - 本命令没有跨进程写屏障，不能在应用运行中保证一致性；采集缺口需自行记录。
@@ -86,9 +75,7 @@ export async function main(argv = process.argv.slice(2)) {
     return usageError(`root 下没有 data/main.sqlite，拒绝把空库当成备份来源：${root}`);
   }
 
-  const includePaths = AUXILIARY_INCLUDES.filter((relative) =>
-    existsSync(path.join(root, relative)),
-  );
+  const includePaths = resolveBackupIncludes(root);
 
   const storage = new SqliteStorage(root);
   try {

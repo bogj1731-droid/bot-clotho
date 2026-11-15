@@ -87,7 +87,6 @@ import {
   runWithRuntimeContext,
 } from "./hub/runtime-context.js";
 import { IngressService } from "./hub/ingress.js";
-import { LocalChatService } from "./hub/local-chat.js";
 import { FirstContactCoordinator } from "./hub/scenarios/first-contact.js";
 import { GroupParticipationCoordinator } from "./hub/scenarios/group-participation.js";
 import {
@@ -972,6 +971,24 @@ async function main() {
   const storage = new SqliteStorage(stateRoot);
   const store = new Store(stateRoot, { storage });
   await store.init();
+  // 阶段8三线备份：manager 必须在存储可用后创建，并先于 Store/SQLite 关闭。
+  // 并行开发期 T01 模块可能尚未落地；只有模块不存在时降级（显式 503），
+  // 其余初始化错误照常抛出，不能把备份故障伪装成可用。
+  let backupManager = null;
+  try {
+    const { createBackupManager } = await import("./storage/backup-manager.js");
+    backupManager = createBackupManager({
+      storage,
+      root: ROOT,
+      stateRoot,
+      getConfig,
+      logger,
+    });
+    await backupManager.start();
+  } catch (error) {
+    if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
+    safeLog(logger, "error", "备份 manager 模块尚未落地，/api/backups 暂不可用", error);
+  }
   // 增量学习仓库复用主 SQLite；legacy JSON 仅在恢复治理完成后一次性导入。
   const learning = new LearningRepository(storage);
   const canImportLegacy = gate.restoreState().governanceComplete === true;
@@ -2039,16 +2056,6 @@ async function main() {
       bindingRouter.sendControl(adapter, event, text),
     logger,
   });
-  const chatService = new LocalChatService({
-    engine: runtimeEngine,
-    journal,
-    ingress,
-    ledger: store.ledger,
-    queue: delivery,
-    getConfig,
-    logger,
-  });
-
   const receivedEvents = new Map();
   const inflightEvents = new Map();
 
@@ -2564,8 +2571,8 @@ async function main() {
   // 不调用 autonomy.init()/start()：旧空间定时生产的唯一 owner 已交给
   // qzoneScenario；保留实例仅为 Web 状态展示与显式转发入口。
 
-  async function persistConfig(root, patch) {
-    return controller.setConfig(await saveConfig(root, patch));
+  async function persistConfig(root, patch, options) {
+    return controller.setConfig(await saveConfig(root, patch, options));
   }
 
   async function onConfigChanged(next, { policyOnly = false } = {}) {
@@ -2588,7 +2595,6 @@ async function main() {
       saveConfig: persistConfig,
       store,
       engine: runtimeEngine,
-      chatService,
       adapters: { qq, onebot },
       qzone,
       qzoneComments,
@@ -2600,6 +2606,12 @@ async function main() {
       configChanged: onConfigChanged,
       governance: { hub, identity, lists, binding, friendRequests, sources, gate },
       debugSessions,
+      rhythm,
+      budget,
+      actions,
+      readGate,
+      storage,
+      backupManager,
       logger,
     });
 
@@ -2674,6 +2686,8 @@ async function main() {
     await goodnight?.drain();
     await debugSessions.close();
     if (actions) await actions.close();
+    await backupManager?.close();
+    backupManager = null;
     await Promise.allSettled([
       engine.flushMemory({ timeoutMs: 2000 }),
       conversationState.flush(),

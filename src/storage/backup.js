@@ -58,6 +58,34 @@ const REQUIRED_MAIN_TABLES = Object.freeze([
 ]);
 const REQUIRED_YEAR_TABLES = Object.freeze(["events", "event_audit"]);
 
+// Web 备份管理器与离线 CLI 共用的完整辅助资源清单（阶段8 A3）。
+// 只列显式已知的状态/资源路径：不隐式扫描 root、不跟随链接，也不包含
+// 备份目录自身、遗留 store.json、NapCat/login/.env 或任何登录态。
+// data/config.json 由 createBackup 作为特殊条目脱敏后包含，故不在此列。
+export const FULL_BACKUP_INCLUDES = Object.freeze([
+  "data/autonomy.json",
+  "data/chat-activity.json",
+  "data/chat-state.json",
+  "data/conversation-state.json",
+  "data/qzone-comments.json",
+  "data/qzone-outbox.json",
+  "data/user-understanding.json",
+  "data/revocations.jsonl",
+  "data/stickers",
+  "data/resources",
+]);
+
+/**
+ * 返回 root 下实际存在的完整辅助资源清单；缺失项跳过，交由
+ * createBackup 的授权扫描再次校验（拒绝越界/符号链接/保留路径）。
+ */
+export function resolveBackupIncludes(root, { exists = existsSync } = {}) {
+  const base = path.resolve(root);
+  return FULL_BACKUP_INCLUDES.filter((relative) =>
+    exists(path.join(base, ...relative.split("/"))),
+  );
+}
+
 // publicConfig 已处理 secret/apiKey/token；这里补齐明确属于秘密的精确字段。
 // 只按完整字段名匹配，避免误删 maxTokens 之类普通配置。
 const EXTRA_SECRET_KEYS = new Set([

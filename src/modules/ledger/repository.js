@@ -329,6 +329,11 @@ export class LedgerRepository {
   /**
    * 按显式准入路由分页查询；默认最近 90 天，游标固定各年 seq 水位，
    * 新写入不会混入同一快照，跨年分页不重复。
+   *
+   * options.authorize 是可选的逐事件同步判定：只拿 event_locator 元数据
+   * （不含正文），返回 true 表示可读正文，返回 "tombstone" 表示保留占位但不读正文，
+   * 其他返回值视为不可见。过滤发生在加载正文与分页截断之前，被拒绝的事件
+   * 不会因分页后过滤而泄漏正文。
    * @returns {Promise<{ok: true, value: {items: object[], nextCursor: string | null}} | {ok: false, code: string, retryable: boolean, message: string}>}
    */
   async query(access, options = {}) {
@@ -435,16 +440,6 @@ export class LedgerRepository {
           clauses.push("sender_link_id = ?");
           params.push(senderLinkId);
         }
-        if (snapshot) {
-          clauses.push(
-            "(occurred_at > ? OR (occurred_at = ? AND event_id > ?))",
-          );
-          params.push(
-            snapshot.last.occurredAt,
-            snapshot.last.occurredAt,
-            snapshot.last.eventId,
-          );
-        }
         clauses.push(
           `(${years
             .map(() => "(year = ? AND local_seq <= ?)")
@@ -454,23 +449,75 @@ export class LedgerRepository {
           params.push(year, watermarks[String(year)]);
         }
 
-        const rows = this.storage.main
-          .prepare(
-            `SELECT event_id, year, local_seq, route_id, sender_link_id,
-                    occurred_at, process_state
-               FROM event_locator
-              WHERE ${clauses.join(" AND ")}
-              ORDER BY occurred_at ASC, event_id ASC
-              LIMIT ?`,
-          )
-          .all(...params, limit + 1);
+        const authorize =
+          typeof options.authorize === "function" ? options.authorize : null;
+        const tombstoneRows = new Set();
+        const pageRows = [];
+        let scanAfter = snapshot ? snapshot.last : null;
+        let exhausted = false;
 
-        const hasMore = rows.length > limit;
-        const pageRows = hasMore ? rows.slice(0, limit) : rows;
-        const items = pageRows.map((row) => this.#loadVisible(row));
+        while (pageRows.length <= limit && !exhausted) {
+          const need = limit + 1 - pageRows.length;
+          const batchClauses = [...clauses];
+          const batchParams = [...params];
+          if (scanAfter) {
+            batchClauses.push(
+              "(occurred_at > ? OR (occurred_at = ? AND event_id > ?))",
+            );
+            batchParams.push(
+              scanAfter.occurredAt,
+              scanAfter.occurredAt,
+              scanAfter.eventId,
+            );
+          }
+          const batch = this.storage.main
+            .prepare(
+              `SELECT event_id, year, local_seq, route_id, sender_link_id,
+                      occurred_at, process_state
+                 FROM event_locator
+                WHERE ${batchClauses.join(" AND ")}
+                ORDER BY occurred_at ASC, event_id ASC
+                LIMIT ?`,
+            )
+            .all(...batchParams, need);
+
+          if (batch.length === 0) break;
+          exhausted = batch.length < need;
+          for (const row of batch) {
+            scanAfter = {
+              occurredAt: Number(row.occurred_at),
+              eventId: row.event_id,
+            };
+            if (pageRows.length > limit) break;
+            if (authorize) {
+              const verdict = authorize({
+                eventId: row.event_id,
+                routeId: row.route_id,
+                senderLinkId: row.sender_link_id ?? null,
+                occurredAt: Number(row.occurred_at),
+                processState: row.process_state,
+              });
+              if (verdict === "tombstone") {
+                tombstoneRows.add(row.event_id);
+              } else if (verdict !== true) {
+                continue;
+              }
+            }
+            pageRows.push(row);
+          }
+        }
+
+        const hasMore = pageRows.length > limit;
+        const items = pageRows
+          .slice(0, limit)
+          .map((row) =>
+            tombstoneRows.has(row.event_id)
+              ? this.#loadVisible(row, { includeBody: false })
+              : this.#loadVisible(row),
+          );
         let nextCursor = null;
         if (hasMore) {
-          const lastRow = pageRows[pageRows.length - 1];
+          const lastRow = pageRows[limit - 1];
           nextCursor = encodeCursor({
             v: 1,
             w: watermarks,
@@ -805,7 +852,7 @@ export class LedgerRepository {
     );
   }
 
-  #loadVisible(row) {
+  #loadVisible(row, { includeBody = true } = {}) {
     const routeRow = this.storage.main
       .prepare(
         `SELECT platform, namespace, bot_account_id, kind, external_id
@@ -821,7 +868,8 @@ export class LedgerRepository {
     const eventRow = yearDb
       .prepare(
         `SELECT id, route_id, sender_link_id, kind, direction,
-                platform_message_id, occurred_at, received_at, segments_json,
+                platform_message_id, occurred_at, received_at,
+                ${includeBody ? "segments_json," : "NULL AS segments_json,"}
                 reply_to_key, audience_json
            FROM events
           WHERE id = ?`,
@@ -831,7 +879,9 @@ export class LedgerRepository {
       throw new Error("event_locator 引用了不存在的年库事件");
     }
 
-    const envelope = decodeEnvelope(String(eventRow.segments_json));
+    const envelope = includeBody
+      ? decodeEnvelope(String(eventRow.segments_json))
+      : null;
     return {
       eventId: row.event_id,
       routeId: row.route_id,
@@ -847,15 +897,15 @@ export class LedgerRepository {
       kind: eventRow.kind,
       direction: eventRow.direction,
       senderId: this.#senderIdFromLink(row.sender_link_id ?? null),
-      text: envelope.text,
-      segments: envelope.segments,
+      text: envelope ? envelope.text : null,
+      segments: envelope ? envelope.segments : [],
       occurredAt: Number(eventRow.occurred_at),
       receivedAt: Number(eventRow.received_at),
-      originalTimestamp: envelope.originalTimestamp ?? null,
+      originalTimestamp: envelope ? envelope.originalTimestamp ?? null : null,
       replyToKey: eventRow.reply_to_key ?? null,
-      epoch: envelope.epoch,
-      sequence: envelope.sequence,
-      metadata: envelope.metadata,
+      epoch: envelope ? envelope.epoch : null,
+      sequence: envelope ? envelope.sequence : null,
+      metadata: envelope ? envelope.metadata : {},
       processState: row.process_state,
     };
   }

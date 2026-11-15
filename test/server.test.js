@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { OneBotAdapter } from "../src/adapters/onebot.js";
 import { QQAdapter } from "../src/adapters/qq.js";
-import { defaultConfig } from "../src/config.js";
+import { ConfigVersionConflictError, defaultConfig } from "../src/config.js";
 import {
   createConfigController,
   createQzoneToolPublisher,
@@ -131,10 +131,14 @@ async function fixture(t, options = {}) {
     publicDir,
     token: "test-console-token-1234567890",
     getConfig: () => config,
-    saveConfig: async (_root, patch) => {
+    saveConfig: async (_root, patch, { expectedVersion } = {}) => {
+      if (expectedVersion !== undefined && expectedVersion !== config.version) {
+        throw new ConfigVersionConflictError(expectedVersion, config.version);
+      }
       config = {
         ...config,
         ...patch,
+        version: config.version + 1,
         ai: { ...config.ai, ...(patch.ai ?? {}) },
         policy: { ...config.policy, ...(patch.policy ?? {}) },
       };
@@ -196,14 +200,6 @@ function rawRequest(port, { method = "GET", path: requestPath, headers = {}, bod
     if (body) req.write(body);
     req.end();
   });
-}
-
-async function waitFor(predicate, { timeoutMs = 2_000 } = {}) {
-  const started = Date.now();
-  while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("等待条件超时");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
 }
 
 test("API requires Bearer authentication and rejects a mismatched Origin", async (t) => {
@@ -290,33 +286,40 @@ test("QZone comments status and manual poll endpoints are available", async (t) 
   assert.equal(polled, 1);
 });
 
-test("config API accepts sticker and idle termination settings", async (t) => {
+test("settings API accepts validated settings and increments the config version", async (t) => {
   const app = await fixture(t);
-  const response = await fetch(`${app.base}/api/config`, {
-    method: "POST",
+  const response = await fetch(`${app.base}/api/settings`, {
+    method: "PATCH",
     headers: { ...auth(app.token), "content-type": "application/json" },
     body: JSON.stringify({
-      inputDelayMs: 2500,
-      maxToolCallsPerTurn: 7,
-      stickers: { ...defaultConfig.stickers, proactiveCooldownMinutes: 9 },
-      chatExit: { ...defaultConfig.chatExit, idleMinutes: 15 },
-      webSearch: {
-        ...defaultConfig.webSearch,
-        searchEnabled: false,
-        fetchEnabled: false,
-        maxCallsPerTurn: 2,
-        maxResults: 7,
-        maxContentChars: 9000,
-      },
-      qzoneComments: {
-        ...defaultConfig.qzoneComments,
-        enabled: true,
-        pollMinutes: 8,
+      expectedVersion: app.getConfig().version,
+      patch: {
+        inputDelayMs: 2500,
+        maxToolCallsPerTurn: 7,
+        stickers: { ...defaultConfig.stickers, proactiveCooldownMinutes: 9 },
+        chatExit: { ...defaultConfig.chatExit, idleMinutes: 15 },
+        webSearch: {
+          ...defaultConfig.webSearch,
+          searchEnabled: false,
+          fetchEnabled: false,
+          maxCallsPerTurn: 2,
+          maxResults: 7,
+          maxContentChars: 9000,
+        },
+        qzoneComments: {
+          ...defaultConfig.qzoneComments,
+          enabled: true,
+          pollMinutes: 8,
+        },
       },
     }),
   });
   assert.equal(response.status, 200);
   const payload = await response.json();
+  assert.equal(payload.ok, true);
+  assert.equal(payload.version, 2);
+  assert.equal(payload.config.version, 2);
+  assert.equal(payload.transportRestartRequired, false);
   assert.equal(payload.config.inputDelayMs, 2500);
   assert.equal(payload.config.maxToolCallsPerTurn, 7);
   assert.equal(payload.config.stickers.proactiveCooldownMinutes, 9);
@@ -332,18 +335,22 @@ test("config API accepts sticker and idle termination settings", async (t) => {
 
 test("body size limits are enforced before parsing", async (t) => {
   const app = await fixture(t);
-  const response = await fetch(`${app.base}/api/chat`, {
-    method: "POST",
+  const response = await fetch(`${app.base}/api/settings`, {
+    method: "PATCH",
     headers: {
       ...auth(app.token),
       "content-type": "application/json",
     },
-    body: JSON.stringify({ text: "x".repeat(520 * 1024) }),
+    body: JSON.stringify({
+      expectedVersion: 1,
+      patch: { inputDelayMs: 2500 },
+      padding: "x".repeat(520 * 1024),
+    }),
   });
   assert.equal(response.status, 413);
 });
 
-test("import alone accepts exports larger than the normal API limit", async (t) => {
+test("retired config, import, export and chat endpoints return 410 without side effects", async (t) => {
   let conversationResets = 0;
   let understandingResets = 0;
   const app = await fixture(t, {
@@ -358,26 +365,48 @@ test("import alone accepts exports larger than the normal API limit", async (t) 
       },
     },
   });
-  const response = await fetch(`${app.base}/api/import`, {
+  const before = app.getConfig().policy.paused;
+
+  const importResponse = await fetch(`${app.base}/api/import`, {
     method: "POST",
-    headers: {
-      ...auth(app.token),
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      version: 1,
-      conversations: {},
-      memories: {},
-      padding: "x".repeat(600 * 1024),
-    }),
+    headers: { ...auth(app.token), "content-type": "application/json" },
+    body: JSON.stringify({ version: 2, memories: {}, padding: "x".repeat(600 * 1024) }),
   });
-  assert.equal(response.status, 200);
-  assert.equal(conversationResets, 1);
-  assert.equal(understandingResets, 1);
+  assert.equal(importResponse.status, 410);
+  assert.equal(conversationResets, 0);
+  assert.equal(understandingResets, 0);
+
+  const exportResponse = await fetch(`${app.base}/api/export`, {
+    headers: auth(app.token),
+  });
+  assert.equal(exportResponse.status, 410);
+
+  const configResponse = await fetch(`${app.base}/api/config`, {
+    method: "POST",
+    headers: { ...auth(app.token), "content-type": "application/json" },
+    body: JSON.stringify({ policy: { paused: !before } }),
+  });
+  assert.equal(configResponse.status, 410);
+  assert.equal(app.getConfig().policy.paused, before);
+
+  const chatResponse = await fetch(`${app.base}/api/chat`, {
+    method: "POST",
+    headers: { ...auth(app.token), "content-type": "application/json" },
+    body: JSON.stringify({ text: "还在吗" }),
+  });
+  assert.equal(chatResponse.status, 410);
+  assert.equal(app.events.length, 0);
 });
 
-test("chat uses the fixed local owner event and accepts HTTPS images", async (t) => {
-  const app = await fixture(t);
+test("local chat endpoint is retired and never invokes the chat service", async (t) => {
+  let prepareCalls = 0;
+  const chatService = {
+    async prepare() {
+      prepareCalls += 1;
+      return { payload: { text: "不应出现" } };
+    },
+  };
+  const app = await fixture(t, { chatService });
   const response = await fetch(`${app.base}/api/chat`, {
     method: "POST",
     headers: {
@@ -389,128 +418,11 @@ test("chat uses the fixed local owner event and accepts HTTPS images", async (t)
       attachments: [{ type: "image", url: "https://example.com/a.png" }],
     }),
   });
-  assert.equal(response.status, 200);
-  assert.equal(app.events.length, 1);
-  assert.equal(app.events[0].channel, "local");
-  assert.equal(app.events[0].userId, "local-owner");
-  assert.equal(app.events[0].conversationId, "local-owner");
-  assert.deepEqual(app.events[0].attachments, [
-    { type: "image", url: "https://example.com/a.png" },
-  ]);
-});
-
-test("local chat finalizes delivery only after the response is written", async (t) => {
-  const finalizeCalls = [];
-  const chatService = {
-    async prepare({ text }) {
-      return {
-        payload: { text: `收到：${text}`, faces: [] },
-        finalize: async () => {
-          finalizeCalls.push(text);
-        },
-      };
-    },
-  };
-  const app = await fixture(t, { chatService });
-  const response = await fetch(`${app.base}/api/chat`, {
-    method: "POST",
-    headers: {
-      ...auth(app.token),
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ text: "你好" }),
-  });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { text: "收到：你好", faces: [] });
-  await waitFor(() => finalizeCalls.length === 1);
-  assert.deepEqual(finalizeCalls, ["你好"]);
-});
-
-test("local chat deliver branch writes once and confirms after finish", async (t) => {
-  const writes = [];
-  let delivered = 0;
-  const chatService = {
-    async prepare({ text }) {
-      return {
-        payload: { text: `收到：${text}` },
-        async deliver(write) {
-          const receipt = await write({ text: `收到：${text}` });
-          writes.push(receipt);
-          delivered += 1;
-          return { status: "sent" };
-        },
-      };
-    },
-  };
-  const app = await fixture(t, { chatService });
-  const response = await fetch(`${app.base}/api/chat`, {
-    method: "POST",
-    headers: {
-      ...auth(app.token),
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ text: "你好" }),
-  });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { text: "收到：你好" });
-  await waitFor(() => delivered === 1);
-  assert.deepEqual(writes, [{ message_id: null }]);
-});
-
-test("an aborted local chat request is not recorded as sent", async (t) => {
-  let releasePrepare;
-  let prepareEntered;
-  const entered = new Promise((resolve) => {
-    prepareEntered = resolve;
-  });
-  const finalizeCalls = [];
-  const chatService = {
-    async prepare({ text }) {
-      if (text === "慢请求") {
-        prepareEntered();
-        await new Promise((resolve) => {
-          releasePrepare = resolve;
-        });
-      }
-      return {
-        payload: { text: `收到：${text}` },
-        finalize: async () => {
-          finalizeCalls.push(text);
-        },
-      };
-    },
-  };
-  const app = await fixture(t, { chatService });
-  const controller = new AbortController();
-  const aborted = fetch(`${app.base}/api/chat`, {
-    method: "POST",
-    headers: {
-      ...auth(app.token),
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ text: "慢请求" }),
-    signal: controller.signal,
-  }).catch((error) => error);
-  await entered;
-  controller.abort();
-  assert.equal((await aborted)?.name, "AbortError");
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  releasePrepare();
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.deepEqual(finalizeCalls, []);
-
-  const fresh = await fetch(`${app.base}/api/chat`, {
-    method: "POST",
-    headers: {
-      ...auth(app.token),
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ text: "正常" }),
-  });
-  assert.equal(fresh.status, 200);
-  assert.deepEqual(await fresh.json(), { text: "收到：正常" });
-  await waitFor(() => finalizeCalls.length === 1);
-  assert.deepEqual(finalizeCalls, ["正常"]);
+  assert.equal(response.status, 410);
+  const payload = await response.json();
+  assert.equal(payload.code, "ENDPOINT_RETIRED");
+  assert.equal(prepareCalls, 0);
+  assert.equal(app.events.length, 0);
 });
 
 test("memory routes share the engine's configured local identity link", async (t) => {

@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { ConfigVersionConflictError } from "../src/config.js";
 import { ActionService } from "../src/hub/actions.js";
 import { DebugController } from "../src/hub/debug-controller.js";
 import { routeKey } from "../src/core/keys.js";
@@ -149,6 +150,7 @@ test("debug 撤销原子失效 token，并按 scope 取消候选与 pending 投�
 test("debug HTTP API 必须鉴权；normal config 只读但暂停可用", async (t) => {
   const root = mkdtempSync(path.join(TMP_ROOT, "debug-api-"));
   let config = {
+    version: 1,
     policy: { paused: false },
     ai: { model: "deepseek-flash" },
     generation: { maxConcurrent: 2, maxOutputTokens: 1024 },
@@ -161,11 +163,16 @@ test("debug HTTP API 必须鉴权；normal config 只读但暂停可用", async 
     stateRoot: root,
     token: "test-token-0123456789",
     getConfig: () => config,
-    saveConfig: async (_stateRoot, patch) => {
+    saveConfig: async (_stateRoot, patch, { expectedVersion } = {}) => {
+      if (expectedVersion !== undefined && expectedVersion !== config.version) {
+        throw new ConfigVersionConflictError(expectedVersion, config.version);
+      }
       saves += 1;
       config = {
         ...config,
         ...patch,
+        version: config.version + 1,
+        ai: { ...config.ai, ...(patch.ai ?? {}) },
         policy: { ...config.policy, ...(patch.policy ?? {}) },
       };
       return config;
@@ -198,7 +205,7 @@ test("debug HTTP API 必须鉴权；normal config 只读但暂停可用", async 
   assert.equal((await request("GET", "/api/debug/status", { token: "wrong-token" })).status, 401);
 
   const started = await request("POST", "/api/debug/start", {
-    body: { route: route("30001"), durationMinutes: 30, ignoreCost: false },
+    body: { route: route("30001"), durationMinutes: 30, ignoreCost: false, confirmed: true },
   });
   if (started.status !== 201) {
     console.error("debug start failed", started.status, await started.text());
@@ -212,7 +219,7 @@ test("debug HTTP API 必须鉴权；normal config 只读但暂停可用", async 
   assert.equal(debug.isCurrent(oldToken), true);
 
   const second = await request("POST", "/api/debug/start", {
-    body: { route: route("30002") },
+    body: { route: route("30002"), confirmed: true },
   });
   assert.equal(second.status, 409);
 
@@ -222,8 +229,14 @@ test("debug HTTP API 必须鉴权；normal config 只读但暂停可用", async 
   assert.equal(overall.status, 200);
   assert.equal((await overall.json()).debug.active, true);
 
-  const blockedConfig = await request("POST", "/api/config", {
-    body: { ai: { temperature: 0.5 } },
+  const unconfirmed = await request("POST", "/api/debug/start", {
+    body: { route: route("30001"), durationMinutes: 5 },
+  });
+  assert.equal(unconfirmed.status, 400);
+  assert.equal((await unconfirmed.json()).code, "CONFIRMATION_REQUIRED");
+
+  const blockedConfig = await request("PATCH", "/api/settings", {
+    body: { expectedVersion: 1, patch: { ai: { temperature: 0.5 } } },
   });
   assert.equal(blockedConfig.status, 409);
   assert.equal((await blockedConfig.json()).code, "DEBUG_CONFIG_LOCKED");
@@ -234,8 +247,20 @@ test("debug HTTP API 必须鉴权；normal config 只读但暂停可用", async 
   assert.equal((await paused.json()).paused, true);
   assert.equal(saves, 1);
 
-  const patched = await request("PATCH", `/api/debug/${encodeURIComponent(id)}`, {
+  const missingVersion = await request("PATCH", `/api/debug/${encodeURIComponent(id)}`, {
     body: { ignoreCost: true },
+  });
+  assert.equal(missingVersion.status, 400);
+  assert.equal((await missingVersion.json()).code, "VALIDATION_ERROR");
+
+  const staleVersion = await request("PATCH", `/api/debug/${encodeURIComponent(id)}`, {
+    body: { expectedVersion: session.version + 5, ignoreCost: true },
+  });
+  assert.equal(staleVersion.status, 409);
+  assert.equal((await staleVersion.json()).code, "VERSION_CONFLICT");
+
+  const patched = await request("PATCH", `/api/debug/${encodeURIComponent(id)}`, {
+    body: { expectedVersion: session.version, ignoreCost: true },
   });
   assert.equal(patched.status, 200);
   const updated = await patched.json();
@@ -250,8 +275,8 @@ test("debug HTTP API 必须鉴权；normal config 只读但暂停可用", async 
   });
   assert.equal(stopped.status, 200);
 
-  const allowedConfig = await request("POST", "/api/config", {
-    body: { ai: { temperature: 0.5 } },
+  const allowedConfig = await request("PATCH", "/api/settings", {
+    body: { expectedVersion: 2, patch: { ai: { temperature: 0.5 } } },
   });
   assert.equal(allowedConfig.status, 200);
   assert.equal(saves, 2);

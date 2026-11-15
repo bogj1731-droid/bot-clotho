@@ -1,0 +1,463 @@
+// Stage 8 console UI: static wiring assertions plus one DOM smoke test.
+// No browser, no network, no dependencies: every fetch is faked in-process.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+
+const testDir = path.dirname(new URL(import.meta.url).pathname);
+const projectRoot = path.resolve(testDir, "..");
+const indexPath = path.join(projectRoot, "public", "index.html");
+const appPath = path.join(projectRoot, "public", "app.js");
+
+const html = await readFile(indexPath, "utf8");
+const app = await readFile(appPath, "utf8");
+
+const EXPECTED_VIEWS = [
+  "overview",
+  "identities",
+  "groups",
+  "memories",
+  "ledger",
+  "persona",
+  "extensions",
+  "settings",
+  "diagnostics",
+];
+
+function htmlIds() {
+  const ids = new Set();
+  for (const match of html.matchAll(/\bid="([^"]+)"/g)) {
+    ids.add(match[1]);
+  }
+  return ids;
+}
+
+function queriedIds(source) {
+  const ids = new Set();
+  for (const match of source.matchAll(/querySelector\(\s*"#([A-Za-z][\w-]*)"/g)) {
+    ids.add(match[1]);
+  }
+  return ids;
+}
+
+test("navigation renders exactly the nine stage-8 views with overview active", () => {
+  const views = [...html.matchAll(/data-view="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(views, EXPECTED_VIEWS);
+
+  const panels = [...html.matchAll(/data-tabpanel="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(
+    [...panels].sort(),
+    [...EXPECTED_VIEWS].sort(),
+    "every view must have exactly one panel",
+  );
+
+  assert.ok(!views.includes("chat"), "production chat view must be retired");
+  assert.match(html, /<h1 id="viewTitle">概览<\/h1>/);
+  assert.match(
+    html,
+    /class="view is-active" id="view-overview" data-tabpanel="overview"/,
+  );
+  assert.match(
+    html,
+    /data-view="overview"[^>]*aria-current="page"/,
+    "overview nav must be current on load",
+  );
+});
+
+test("production local-chat surface is gone from both files", () => {
+  const retiredIds = [
+    "chatForm",
+    "chatInput",
+    "chatMessages",
+    "chatImageUrl",
+    "addImageButton",
+    "sendChatButton",
+    "refreshChatButton",
+    "chatAttachmentTray",
+    "chatAttachments",
+    "voiceInputButton",
+    "speakReplyButton",
+  ];
+  for (const id of retiredIds) {
+    assert.ok(!html.includes(`id="${id}"`), `index.html must not keep #${id}`);
+    assert.ok(!app.includes(`"#${id}"`), `app.js must not query #${id}`);
+  }
+  for (const endpoint of ["/api/chat", "/api/export", "/api/import"]) {
+    assert.ok(!app.includes(endpoint), `app.js must not call ${endpoint}`);
+    assert.ok(!html.includes(endpoint), `index.html must not reference ${endpoint}`);
+  }
+});
+
+test("every queried element id exists in index.html", () => {
+  const ids = htmlIds();
+  const missing = [...queriedIds(app)].filter((id) => !ids.has(id));
+  assert.deepEqual(missing, [], `missing ids in index.html: ${missing.join(", ")}`);
+});
+
+test("every elements.<name> reference is declared in the elements map", () => {
+  const start = app.indexOf("const elements = {");
+  assert.ok(start >= 0, "elements map must exist");
+  const end = app.indexOf("\n};", start);
+  assert.ok(end > start, "elements map must be closed");
+  const body = app.slice(start, end);
+  const declared = new Set(
+    [...body.matchAll(/^\s{2}([A-Za-z0-9_]+):/gm)].map((match) => match[1]),
+  );
+  const referenced = new Set(
+    [...app.matchAll(/\belements\.([A-Za-z0-9_]+)/g)].map((match) => match[1]),
+  );
+  const missing = [...referenced].filter((key) => !declared.has(key));
+  assert.deepEqual(missing, [], `undeclared elements keys: ${missing.join(", ")}`);
+});
+
+test("console, ledger, settings, debug and backup wiring targets contract endpoints", () => {
+  const required = [
+    "/api/runtime",
+    "/api/settings",
+    "/api/console",
+    "/api/ledger",
+    "/api/ledger/export",
+    "/api/backups",
+    "/api/backup",
+    "/api/backup/uploads",
+    "/api/restore/validate",
+    "/api/debug/status",
+    "/api/debug/start",
+  ];
+  for (const endpoint of required) {
+    assert.ok(app.includes(endpoint), `app.js must use ${endpoint}`);
+  }
+  assert.match(app, /\/api\/debug\/\$\{[^}]+\}\/stop/, "stop must target a real debug session id");
+  assert.match(app, /expectedVersion/, "settings patch must send expectedVersion");
+  assert.match(app, /PATCH/, "settings updates must use PATCH");
+  assert.match(app, /textContent/, "server text must be rendered with textContent");
+  assert.ok(!app.includes("innerHTML"), "app.js must not build DOM from innerHTML");
+  assert.match(app, /retracted/, "ledger must handle retracted entries");
+  assert.match(app, /lastSuccess/, "backups must wait for a real lastSuccess/job completion");
+
+  // F3: restore verdict must come from the nested manager result, not the outer HTTP ok.
+  assert.match(app, /const result = isPlainObject\(data\.result\) \? data\.result : data;/);
+  assert.match(app, /result\.valid/);
+  assert.match(app, /服务返回未通过/);
+  assert.match(app, /校验错误 \$\{safeServerText\(item\.code/);
+
+  // F4: debug updates must reuse PATCH /api/debug/:id with the real session version.
+  assert.match(app, /async function updateDebugSession\(/);
+  assert.match(app, /\/api\/debug\/\$\{encodeURIComponent\(String\(sessionId\)\)\}/);
+  assert.match(app, /method: "PATCH"/);
+  assert.match(app, /expectedVersion: version/);
+  assert.match(app, /error\.status === 409/);
+  assert.match(app, /已刷新调试状态；新值未被覆盖/);
+  assert.match(app, /setSettingsLocked\(active\)/);
+  const debugIds = htmlIds();
+  assert.ok(debugIds.has("updateDebugButton"), "debug update button must exist");
+  assert.ok(debugIds.has("debugUpdateNote"), "debug update note must exist");
+});
+
+test("view titles cover the nine stage-8 views and drop chat", () => {
+  const expected = {
+    overview: "概览",
+    identities: "身份与关系",
+    groups: "群与空间",
+    memories: "记忆与辅助资料",
+    ledger: "记录",
+    persona: "人格",
+    extensions: "扩展",
+    settings: "设置",
+    diagnostics: "诊断与备份",
+  };
+  for (const [view, title] of Object.entries(expected)) {
+    const pattern = new RegExp(`${view}:\\s*"${title}"`);
+    assert.match(app, pattern, `viewTitles.${view} must be ${title}`);
+  }
+  assert.ok(!/chat:\s*"/.test(app), "viewTitles must not keep a chat view");
+});
+
+test("stage-8 panels expose their required containers", () => {
+  const requiredIds = [
+    "overviewRhythm",
+    "overviewBudget",
+    "overviewActions",
+    "overviewDebug",
+    "overviewBackup",
+    "overviewCapabilityList",
+    "identityList",
+    "groupsConsoleList",
+    "personaList",
+    "extensionsConsoleList",
+    "ledgerBody",
+    "ledgerCursorInfo",
+    "exportLedgerButton",
+    "settingsVersion",
+    "settingsMetaSummary",
+    "presetPreview",
+    "applyPresetButton",
+    "debugLockNote",
+    "debugState",
+    "debugOverrideBody",
+    "backupLinesBody",
+    "backupJobsBody",
+    "backupOffsite",
+    "backupLastValidation",
+    "backupUploadFiles",
+    "validateRestoreButton",
+    "backupCliNote",
+  ];
+  const ids = htmlIds();
+  const missing = requiredIds.filter((id) => !ids.has(id));
+  assert.deepEqual(missing, [], `missing stage-8 containers: ${missing.join(", ")}`);
+  assert.match(html, /data-preset="quiet"/);
+  assert.match(html, /data-preset="balanced"/);
+  assert.match(html, /data-preset="active"/);
+  assert.match(html, /id="settingsAdvanced"/);
+});
+
+function makeStubNode() {
+  const listeners = new Map();
+  return {
+    listeners,
+    addEventListener(type, handler) {
+      const list = listeners.get(type) || [];
+      list.push(handler);
+      listeners.set(type, list);
+    },
+    removeEventListener() {},
+    classList: {
+      add() {},
+      remove() {},
+      toggle() {},
+      contains() {
+        return false;
+      },
+    },
+    setAttribute() {},
+    removeAttribute() {},
+    getAttribute() {
+      return null;
+    },
+    append(...items) {
+      this.children.push(...items);
+    },
+    prepend(...items) {
+      this.children.unshift(...items);
+    },
+    appendChild(node) {
+      this.children.push(node);
+      return node;
+    },
+    removeChild(node) {
+      this.children = this.children.filter((child) => child !== node);
+      return node;
+    },
+    insertBefore(node) {
+      this.children.push(node);
+      return node;
+    },
+    replaceChildren(...items) {
+      this.children = [...items];
+    },
+    remove() {},
+    focus() {},
+    click() {},
+    scrollIntoView() {},
+    querySelector() {
+      return makeStubNode();
+    },
+    querySelectorAll() {
+      return [];
+    },
+    showModal() {},
+    close() {},
+    reset() {},
+    submit() {},
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    hidden: false,
+    className: "",
+    title: "",
+    src: "",
+    alt: "",
+    name: "",
+    type: "",
+    dataset: {},
+    files: [],
+    style: {},
+    children: [],
+  };
+}
+
+test("app.js boots on a fake DOM, renders nested restore verdicts and versioned debug updates", async () => {
+  const calls = [];
+  const requests = [];
+  let restoreResult = {
+    ok: false,
+    valid: false,
+    errors: [{ code: "UPLOAD_EXPIRED", message: "上传资源已过期" }],
+  };
+  let debugPatchConflict = false;
+  const jsonResponse = (payload, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    text: async () => JSON.stringify(payload),
+    json: async () => payload,
+  });
+  const nodes = new Map();
+  const nodeFor = (selector) => {
+    if (!nodes.has(selector)) nodes.set(selector, makeStubNode());
+    return nodes.get(selector);
+  };
+  const storage = {
+    getItem() {
+      return null;
+    },
+    setItem() {},
+    removeItem() {},
+  };
+  const documentStub = {
+    querySelector: nodeFor,
+    querySelectorAll() {
+      return [];
+    },
+    getElementById(id) {
+      return nodeFor(`#${id}`);
+    },
+    createElement() {
+      return makeStubNode();
+    },
+    createDocumentFragment() {
+      return makeStubNode();
+    },
+    addEventListener() {},
+    body: makeStubNode(),
+    documentElement: makeStubNode(),
+    title: "",
+  };
+  const windowStub = {
+    location: {
+      hash: "#token=test-token",
+      pathname: "/",
+      search: "",
+      href: "http://127.0.0.1:3210/",
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia() {
+      return { matches: false, addEventListener() {} };
+    },
+    history: {
+      replaceState() {},
+    },
+    setInterval() {
+      return 1;
+    },
+    clearInterval() {},
+    setTimeout(callback) {
+      return globalThis.setTimeout(callback, 0);
+    },
+    clearTimeout() {},
+  };
+  const fetcher = async (url, init = {}) => {
+    const target = String(url);
+    calls.push(target);
+    requests.push({
+      url: target,
+      method: init.method ?? "GET",
+      body: init.body ?? null,
+    });
+    if (target === "/api/restore/validate") {
+      return jsonResponse({ ok: true, result: restoreResult });
+    }
+    if (target === "/api/debug/start") {
+      return jsonResponse({ ok: true, session: { id: "dbg-1" }, version: 7 });
+    }
+    if (target === "/api/debug/status") {
+      return jsonResponse({ ok: true, session: { id: "dbg-1" }, version: 7 });
+    }
+    if (target === "/api/debug/dbg-1" && init.method === "PATCH") {
+      if (debugPatchConflict) {
+        return jsonResponse(
+          { ok: false, code: "VERSION_CONFLICT", message: "调试会话版本冲突" },
+          409,
+        );
+      }
+      return jsonResponse({ ok: true });
+    }
+    return jsonResponse({});
+  };
+
+  globalThis.document = documentStub;
+  globalThis.window = windowStub;
+  globalThis.history = windowStub.history;
+  globalThis.sessionStorage = storage;
+  globalThis.localStorage = storage;
+  globalThis.fetch = fetcher;
+
+  await import(new URL(`file://${appPath}`).href);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  assert.ok(calls.includes("/api/status"), `boot calls: ${calls.join(", ")}`);
+  assert.ok(calls.includes("/api/settings"), `boot calls: ${calls.join(", ")}`);
+  assert.ok(calls.includes("/api/runtime"), `boot calls: ${calls.join(", ")}`);
+  assert.ok(!calls.some((url) => url.startsWith("/api/chat")), "no chat endpoint may be called");
+
+  // F3: manager verdict is nested under result; the outer HTTP ok must not win.
+  const restoreButton = nodes.get("#validateRestoreButton");
+  const restoreTarget = nodes.get("#validateRestoreResult");
+  nodes.get("#backupResourceId").value = "upload-1";
+  assert.ok(restoreButton.listeners.get("click")?.length, "restore button must be wired");
+  await restoreButton.listeners.get("click")[0]();
+  let rendered = restoreTarget.children.map((child) => child.textContent).join("\n");
+  assert.match(rendered, /服务返回未通过/);
+  assert.match(rendered, /UPLOAD_EXPIRED/);
+  assert.ok(!rendered.includes("服务返回通过"), rendered);
+
+  restoreResult = { ok: true, valid: true, summary: { entries: 1 } };
+  await restoreButton.listeners.get("click")[0]();
+  rendered = restoreTarget.children.map((child) => child.textContent).join("\n");
+  assert.match(rendered, /服务返回通过/);
+
+  // F4: update uses the real session version and a 409 refreshes instead of overwriting.
+  nodes.get("#debugScope").value = "ai.model";
+  nodes.get("#debugDurationMinutes").value = "5";
+  nodes.get("#debugConfirmed").checked = true;
+  nodes.get("#debugOverridesInput").value = '{"ai":{"temperature":0.2}}';
+  const startButton = nodes.get("#startDebugButton");
+  assert.ok(startButton.listeners.get("click")?.length, "debug start must be wired");
+  await startButton.listeners.get("click")[0]();
+  assert.equal(
+    nodes.get("#saveConfigButton").disabled,
+    true,
+    "active debug must keep ordinary settings read-only",
+  );
+  assert.equal(
+    nodes.get("#stopDebugButton").disabled,
+    false,
+    "stop must stay available while debugging",
+  );
+
+  const updateButton = nodes.get("#updateDebugButton");
+  assert.ok(updateButton.listeners.get("click")?.length, "debug update must be wired");
+  await updateButton.listeners.get("click")[0]();
+  const patches = () =>
+    requests.filter((entry) => entry.url === "/api/debug/dbg-1" && entry.method === "PATCH");
+  const firstPatch = patches()[0];
+  assert.ok(firstPatch, JSON.stringify(requests));
+  assert.deepEqual(JSON.parse(firstPatch.body), {
+    expectedVersion: 7,
+    overrides: { ai: { temperature: 0.2 } },
+    ignoreCost: false,
+  });
+
+  debugPatchConflict = true;
+  const before = patches().length;
+  await updateButton.listeners.get("click")[0]();
+  assert.equal(patches().length, before + 1, "409 must not be retried with a stale version");
+  const debugError = nodes.get("#debugError");
+  assert.match(debugError.textContent, /已刷新调试状态；新值未被覆盖/);
+});
+

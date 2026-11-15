@@ -399,6 +399,13 @@ async function qzoneFixture(
       intent.state = status;
       return { ok: true, dedupeKey, intent };
     },
+    advanceExplicitMention({ dedupeKey, from, to }) {
+      const intent = intents.get(dedupeKey);
+      if (!intent) return { ok: false, code: "not_found" };
+      if (intent.state !== from) return { ok: false, code: "state_conflict" };
+      intent.state = to;
+      return { ok: true, dedupeKey, intent };
+    },
   };
   // 单测不启动定时器，只把管理器置于可 tick 的唤醒状态。
   manager.started = true;

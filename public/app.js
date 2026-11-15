@@ -1,6 +1,11 @@
 const TOKEN_KEY = "xiaoyu.console.token";
-const CHAT_KEY = "xiaoyu.chat.recent";
-const CHAT_LIMIT = 30;
+const LEDGER_PAGE_LIMIT = 50;
+const BACKUP_UPLOAD_LIMIT_BYTES = 64 * 1024 * 1024;
+const PRESET_LABELS = {
+  quiet: "安静",
+  balanced: "平衡",
+  active: "活跃",
+};
 const MEMORY_TYPE_LABELS = {
   personal: "个人",
   preference: "偏好",
@@ -37,12 +42,23 @@ const state = {
   memoryScopeKey: "",
   memoryScope: null,
   memoryMeta: null,
-  chatMessages: loadChatMessages(),
-  chatAttachments: [],
-  chatBusy: false,
   paused: false,
   transportSnapshot: "",
-  recognition: null,
+  settingsVersion: null,
+  settingsMetadata: {},
+  settingsPresets: {},
+  settingsBaseline: null,
+  settingsLocked: false,
+  presetDraft: null,
+  debugStatus: null,
+  debugPollTimer: null,
+  debugLoadedAt: null,
+  ledger: { items: [], cursor: null, nextCursor: null, cursors: [] },
+  backups: null,
+  backupRequest: null,
+  backupPollTimer: null,
+  backupUploadResourceId: "",
+  consoleSections: {},
   stickers: [],
   stickersLoaded: false,
   stickerMeta: null,
@@ -77,19 +93,15 @@ const elements = {
   authNotice: document.querySelector("#authNotice"),
   authNoticeText: document.querySelector("#authNoticeText"),
   viewTitle: document.querySelector("#viewTitle"),
-  chatForm: document.querySelector("#chatForm"),
-  chatInput: document.querySelector("#chatInput"),
-  chatImageUrl: document.querySelector("#chatImageUrl"),
-  chatMessages: document.querySelector("#chatMessages"),
-  chatError: document.querySelector("#chatError"),
-  chatAttachmentTray: document.querySelector("#chatAttachmentTray"),
-  chatAttachments: document.querySelector("#chatAttachments"),
-  addImageButton: document.querySelector("#addImageButton"),
-  sendChatButton: document.querySelector("#sendChatButton"),
-  refreshChatButton: document.querySelector("#refreshChatButton"),
-  voiceInputButton: document.querySelector("#voiceInputButton"),
-  speakReplyButton: document.querySelector("#speakReplyButton"),
-  speechNote: document.querySelector(".speech-note"),
+  refreshOverviewButton: document.querySelector("#refreshOverviewButton"),
+  overviewError: document.querySelector("#overviewError"),
+  overviewRhythm: document.querySelector("#overviewRhythm"),
+  overviewBudget: document.querySelector("#overviewBudget"),
+  overviewActions: document.querySelector("#overviewActions"),
+  overviewDebug: document.querySelector("#overviewDebug"),
+  overviewBackup: document.querySelector("#overviewBackup"),
+  overviewDetails: document.querySelector("#overviewDetails"),
+  overviewCapabilityList: document.querySelector("#overviewCapabilityList"),
   qzoneForm: document.querySelector("#qzoneForm"),
   qzoneText: document.querySelector("#qzoneText"),
   qzoneImages: document.querySelector("#qzoneImages"),
@@ -153,7 +165,7 @@ const elements = {
   configError: document.querySelector("#configError"),
   configSaveState: document.querySelector("#configSaveState"),
   saveConfigButton: document.querySelector("#saveConfigButton"),
-  refreshConfigButton: document.querySelector("#refreshConfigButton"),
+  refreshSettingsButton: document.querySelector("#refreshSettingsButton"),
   reconnectNotice: document.querySelector("#reconnectNotice"),
   reconnectAfterSaveButton: document.querySelector("#reconnectAfterSaveButton"),
   personaName: document.querySelector("#personaName"),
@@ -252,11 +264,26 @@ const elements = {
   autonomyTimezone: document.querySelector("#autonomyTimezone"),
   refreshStatusButton: document.querySelector("#refreshStatusButton"),
   reconnectButton: document.querySelector("#reconnectButton"),
-  exportButton: document.querySelector("#exportButton"),
-  backupButton: document.querySelector("#backupButton"),
-  importFile: document.querySelector("#importFile"),
   diagnosticError: document.querySelector("#diagnosticError"),
   diagnosticResult: document.querySelector("#diagnosticResult"),
+  refreshBackupsButton: document.querySelector("#refreshBackupsButton"),
+  requestBackupButton: document.querySelector("#requestBackupButton"),
+  backupRequestState: document.querySelector("#backupRequestState"),
+  backupSummary: document.querySelector("#backupSummary"),
+  backupError: document.querySelector("#backupError"),
+  backupLinesBody: document.querySelector("#backupLinesBody"),
+  backupJobsBody: document.querySelector("#backupJobsBody"),
+  backupSnapshots: document.querySelector("#backupSnapshots"),
+  backupOffsite: document.querySelector("#backupOffsite"),
+  backupLastValidation: document.querySelector("#backupLastValidation"),
+  backupUploadFiles: document.querySelector("#backupUploadFiles"),
+  uploadBackupButton: document.querySelector("#uploadBackupButton"),
+  backupUploadNote: document.querySelector("#backupUploadNote"),
+  backupUploadError: document.querySelector("#backupUploadError"),
+  backupResourceId: document.querySelector("#backupResourceId"),
+  validateRestoreButton: document.querySelector("#validateRestoreButton"),
+  validateRestoreResult: document.querySelector("#validateRestoreResult"),
+  backupCliNote: document.querySelector("#backupCliNote"),
   diagServer: document.querySelector("#diagServer"),
   diagAi: document.querySelector("#diagAi"),
   diagQq: document.querySelector("#diagQq"),
@@ -267,6 +294,58 @@ const elements = {
   autonomyNextAt: document.querySelector("#autonomyNextAt"),
   autonomyLastStatus: document.querySelector("#autonomyLastStatus"),
   autonomyLastError: document.querySelector("#autonomyLastError"),
+  settingsVersion: document.querySelector("#settingsVersion"),
+  refreshSettingsButton: document.querySelector("#refreshSettingsButton"),
+  debugLockNote: document.querySelector("#debugLockNote"),
+  presetPreview: document.querySelector("#presetPreview"),
+  applyPresetButton: document.querySelector("#applyPresetButton"),
+  settingsMetaSummary: document.querySelector("#settingsMetaSummary"),
+  debugScope: document.querySelector("#debugScope"),
+  debugDurationMinutes: document.querySelector("#debugDurationMinutes"),
+  debugIgnoreCost: document.querySelector("#debugIgnoreCost"),
+  debugConfirmed: document.querySelector("#debugConfirmed"),
+  startDebugButton: document.querySelector("#startDebugButton"),
+  updateDebugButton: document.querySelector("#updateDebugButton"),
+  stopDebugButton: document.querySelector("#stopDebugButton"),
+  debugUpdateNote: document.querySelector("#debugUpdateNote"),
+  debugState: document.querySelector("#debugState"),
+  debugError: document.querySelector("#debugError"),
+  debugDetails: document.querySelector("#debugDetails"),
+  debugOverrideBody: document.querySelector("#debugOverrideBody"),
+  debugOverrideNote: document.querySelector("#debugOverrideNote"),
+  debugOverridesInput: document.querySelector("#debugOverridesInput"),
+  identityList: document.querySelector("#identityList"),
+  identityReason: document.querySelector("#identityReason"),
+  identityDetail: document.querySelector("#identityDetail"),
+  identityError: document.querySelector("#identityError"),
+  refreshIdentityButton: document.querySelector("#refreshIdentityButton"),
+  groupsConsoleList: document.querySelector("#groupsConsoleList"),
+  groupsConsoleReason: document.querySelector("#groupsConsoleReason"),
+  groupsConsoleDetail: document.querySelector("#groupsConsoleDetail"),
+  groupsConsoleError: document.querySelector("#groupsConsoleError"),
+  personaList: document.querySelector("#personaList"),
+  personaReason: document.querySelector("#personaReason"),
+  personaDetail: document.querySelector("#personaDetail"),
+  personaError: document.querySelector("#personaError"),
+  extensionsConsoleList: document.querySelector("#extensionsConsoleList"),
+  extensionsConsoleReason: document.querySelector("#extensionsConsoleReason"),
+  extensionsConsoleDetail: document.querySelector("#extensionsConsoleDetail"),
+  extensionsConsoleError: document.querySelector("#extensionsConsoleError"),
+  refreshExtensionsButton: document.querySelector("#refreshExtensionsButton"),
+  ledgerForm: document.querySelector("#ledgerForm"),
+  ledgerRouteId: document.querySelector("#ledgerRouteId"),
+  ledgerUserId: document.querySelector("#ledgerUserId"),
+  ledgerFrom: document.querySelector("#ledgerFrom"),
+  ledgerTo: document.querySelector("#ledgerTo"),
+  ledgerLimit: document.querySelector("#ledgerLimit"),
+  ledgerBody: document.querySelector("#ledgerBody"),
+  ledgerEmpty: document.querySelector("#ledgerEmpty"),
+  ledgerError: document.querySelector("#ledgerError"),
+  ledgerCursorInfo: document.querySelector("#ledgerCursorInfo"),
+  ledgerPrevButton: document.querySelector("#ledgerPrevButton"),
+  ledgerNextButton: document.querySelector("#ledgerNextButton"),
+  ledgerRefreshButton: document.querySelector("#ledgerRefreshButton"),
+  exportLedgerButton: document.querySelector("#exportLedgerButton"),
   toastRegion: document.querySelector("#toastRegion"),
 };
 
@@ -1040,13 +1119,13 @@ function fillConfigForm(config) {
   state.transportSnapshot = transportSnapshotFromForm();
 }
 
-async function loadConfig({ notify = false } = {}) {
+async function loadSettings({ notify = false } = {}) {
   if (!state.token) return false;
   try {
-    const payload = await requestJson("/api/config", { method: "GET" });
-    fillConfigForm(unwrapConfig(payload));
+    const payload = await requestJson("/api/settings");
+    applySettingsPayload(payload);
     loadQzoneCommentsStatus().catch(() => {});
-    if (notify) showToast("设置已刷新。");
+    if (notify) showToast("设置已读取。");
     return true;
   } catch (error) {
     state.configLoaded = false;
@@ -1312,16 +1391,262 @@ function transportSnapshotFromForm() {
   });
 }
 
-async function saveConfig() {
+function deepMerge(base, patch) {
+  const result = Array.isArray(base) ? [...base] : { ...(isPlainObject(base) ? base : {}) };
+  for (const [key, value] of Object.entries(isPlainObject(patch) ? patch : {})) {
+    result[key] =
+      isPlainObject(value) && isPlainObject(result[key])
+        ? deepMerge(result[key], value)
+        : value;
+  }
+  return result;
+}
+
+function flattenConfig(value, prefix = "", target = new Map()) {
+  if (isPlainObject(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      if (isPlainObject(child)) flattenConfig(child, path, target);
+      else target.set(path, child);
+    }
+    return target;
+  }
+  if (prefix) target.set(prefix, value);
+  return target;
+}
+
+function diffConfig(baseline, next) {
+  const patch = {};
+  const base = flattenConfig(baseline ?? {});
+  for (const [path, value] of flattenConfig(next ?? {})) {
+    if (JSON.stringify(base.get(path)) !== JSON.stringify(value)) {
+      setPathValue(patch, path, value);
+    }
+  }
+  return patch;
+}
+
+function setPathValue(target, path, value) {
+  const keys = String(path).split(".");
+  let cursor = target;
+  keys.forEach((key, index) => {
+    if (index === keys.length - 1) {
+      cursor[key] = value;
+      return;
+    }
+    if (!isPlainObject(cursor[key])) cursor[key] = {};
+    cursor = cursor[key];
+  });
+  return target;
+}
+
+function normalizeMetadata(value) {
+  const entries = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (isPlainObject(item) && typeof item.path === "string" && item.path) {
+        entries.push({ ...item, path: item.path });
+      }
+    }
+  } else if (isPlainObject(value)) {
+    for (const [path, item] of Object.entries(value)) {
+      if (isPlainObject(item)) entries.push({ ...item, path: item.path || path });
+    }
+  }
+  return entries.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+function formatPathLabel(path) {
+  return String(path)
+    .split(".")
+    .map((segment) => segment.replace(/([a-z0-9])([A-Z])/g, "$1 $2"))
+    .join(" · ");
+}
+
+function formatMetaValue(value) {
+  if (value === undefined || value === null || value === "") return "—";
+  if (Array.isArray(value)) return value.map((item) => formatMetaValue(item)).join(" / ");
+  if (isPlainObject(value)) return JSON.stringify(value).slice(0, 160);
+  return String(value).slice(0, 160);
+}
+
+function renderSettingsVersion() {
+  setNodeText(
+    elements.settingsVersion,
+    state.settingsVersion === null
+      ? "配置版本未知，保存前会先读取一次"
+      : `配置版本 ${state.settingsVersion}`,
+  );
+}
+
+function renderSettingsMeta() {
+  renderSettingsVersion();
+  const container = elements.settingsMetaSummary;
+  if (!container) return;
+  container.replaceChildren();
+  const entries = state.settingsMetadata;
+  if (!entries.length) {
+    const note = document.createElement("p");
+    note.className = "field-note";
+    note.textContent = "服务未返回字段元数据；保存仍会携带 expectedVersion 与变更差异。";
+    container.append(note);
+    return;
+  }
+  const groups = new Map();
+  for (const item of entries) {
+    const key = item.effectiveAt || "未说明生效时机";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item.path);
+  }
+  for (const [effect, paths] of groups) {
+    const block = document.createElement("div");
+    block.className = "meta-group";
+    const heading = document.createElement("strong");
+    heading.textContent = `${effect}（${paths.length} 项）`;
+    const list = document.createElement("p");
+    list.className = "field-note";
+    list.textContent = paths.map((path) => formatPathLabel(path)).join("、");
+    block.append(heading, list);
+    container.append(block);
+  }
+  const table = document.createElement("table");
+  table.className = "data-table";
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["字段", "类型", "默认", "范围", "生效时机", "临时覆盖", "秘密"]) {
+    const cell = document.createElement("th");
+    cell.textContent = label;
+    headRow.append(cell);
+  }
+  head.append(headRow);
+  const body = document.createElement("tbody");
+  for (const item of entries) {
+    const row = document.createElement("tr");
+    const values = [
+      formatPathLabel(item.path),
+      item.type ?? "—",
+      formatMetaValue(item.default),
+      formatMetaValue(item.range),
+      item.effectiveAt ?? "—",
+      item.debugOverridable ? "允许" : "不允许",
+      item.secret ? "是" : "否",
+    ];
+    for (const value of values) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    }
+    body.append(row);
+  }
+  table.append(head, body);
+  container.append(table);
+}
+
+function renderPresetPreview() {
+  const target = elements.presetPreview;
+  if (!target) return;
+  const draft = state.presetDraft;
+  if (!draft) {
+    target.textContent = "选择一个预设查看将要修改的字段；预览不会保存，也不会跳过 expectedVersion。";
+    return;
+  }
+  const entries = flattenConfig(draft.patch);
+  if (!entries.size) {
+    target.textContent = `预设「${PRESET_LABELS[draft.name] ?? draft.name}」没有可应用的字段。`;
+    return;
+  }
+  const lines = [`预设「${PRESET_LABELS[draft.name] ?? draft.name}」预览（尚未保存）：`];
+  for (const [path, value] of entries) {
+    lines.push(`${formatPathLabel(path)} → ${formatMetaValue(value)}`);
+  }
+  target.textContent = lines.join("\n");
+}
+
+function previewPreset(name) {
+  setInlineError(elements.configError, "");
+  const patch = state.settingsPresets?.[name];
+  if (!isPlainObject(patch) || !Object.keys(patch).length) {
+    setInlineError(
+      elements.configError,
+      `服务未返回「${PRESET_LABELS[name] ?? name}」预设的可预览内容。`,
+    );
+    return;
+  }
+  state.presetDraft = { name, patch };
+  renderPresetPreview();
+  showToast(`已预览「${PRESET_LABELS[name] ?? name}」预设，尚未保存。`);
+}
+
+function applyPresetToForm() {
+  const draft = state.presetDraft;
+  if (!draft) {
+    setInlineError(elements.configError, "请先选择一个预设并查看预览。");
+    return;
+  }
+  const base = isPlainObject(state.settingsBaseline) ? state.settingsBaseline : state.config;
+  fillConfigForm(deepMerge(isPlainObject(base) ? base : {}, draft.patch));
+  markSettingsDirty();
+  showToast("预览值已填入表单；仍需点击“保存设置”才会提交。");
+}
+
+function markSettingsDirty() {
+  setNodeText(elements.configSaveState, "有未保存的修改");
+}
+
+function applySettingsPayload(payload) {
+  const data = isPlainObject(payload) ? payload : {};
+  if (typeof data.version === "number" || (typeof data.version === "string" && data.version.trim())) {
+    state.settingsVersion = data.version;
+  }
+  if (isPlainObject(data.config)) {
+    state.config = data.config;
+    state.settingsBaseline = data.config;
+    state.configLoaded = true;
+    fillConfigForm(data.config);
+  }
+  state.settingsMetadata = normalizeMetadata(data.metadata ?? state.settingsMetadata);
+  state.settingsPresets = isPlainObject(data.presets) ? data.presets : {};
+  renderSettingsMeta();
+  renderPresetPreview();
+  renderDebugStatus();
+}
+
+async function patchSettings(patch, { successMessage = "设置已保存" } = {}) {
+  if (state.settingsVersion === null) await loadSettings();
+  if (state.settingsVersion === null) {
+    setInlineError(elements.configError, "无法读取当前配置版本，已取消提交。");
+    throw new ApiError("无法读取当前配置版本，已取消提交。", 0, "VERSION_UNAVAILABLE");
+  }
+  const response = await requestJson("/api/settings", {
+    method: "PATCH",
+    body: { expectedVersion: state.settingsVersion, patch },
+  });
+  applySettingsPayload(response);
+  if (successMessage) showToast(successMessage);
+  return response;
+}
+
+async function saveSettings() {
   if (!state.token) {
     showTokenProblem();
     showToast("需要有效的控制台 token。", "error");
     return;
   }
-  setBusy(elements.saveConfigButton, true);
   setInlineError(elements.configError, "");
-  setNodeText(elements.configSaveState, "正在保存");
   elements.reconnectNotice.hidden = true;
+  if (state.settingsVersion === null) await loadSettings();
+  if (state.settingsVersion === null) {
+    setInlineError(elements.configError, "无法读取当前配置版本，未提交修改。");
+    return;
+  }
+
+  const nextConfig = collectConfigPatch();
+  const patch = diffConfig(state.settingsBaseline ?? {}, nextConfig);
+  if (!Object.keys(patch).length) {
+    setNodeText(elements.configSaveState, "没有需要保存的修改");
+    showToast("没有需要保存的修改。");
+    return;
+  }
 
   const transportSecretsTouched = Boolean(
     elements.qqSecret.value.trim() || elements.onebotToken.value.trim(),
@@ -1332,19 +1657,37 @@ async function saveConfig() {
     (Boolean(state.transportSnapshot) &&
       state.transportSnapshot !== nextTransportSnapshot);
 
+  setBusy(elements.saveConfigButton, true);
+  setNodeText(elements.configSaveState, "正在保存");
   try {
-    await requestJson("/api/config", {
-      method: "POST",
-      body: collectConfigPatch(),
+    const response = await requestJson("/api/settings", {
+      method: "PATCH",
+      body: { expectedVersion: state.settingsVersion, patch },
     });
-    setNodeText(elements.configSaveState, "已保存");
+    applySettingsPayload(response);
+    setNodeText(
+      elements.configSaveState,
+      `已保存（版本 ${state.settingsVersion ?? "未知"}）`,
+    );
+    elements.reconnectNotice.hidden = !(
+      transportChanged || response?.transportRestartRequired === true
+    );
     showToast("设置已保存。");
-    await Promise.allSettled([loadConfig(), loadStatus(), loadQzoneCommentsStatus()]);
-    elements.reconnectNotice.hidden = !transportChanged;
+    await Promise.allSettled([loadStatus(), loadQzoneCommentsStatus()]);
   } catch (error) {
-    setNodeText(elements.configSaveState, "保存失败");
-    setInlineError(elements.configError, getErrorMessage(error));
-    showToast(getErrorMessage(error), "error");
+    if (error instanceof ApiError && error.status === 409) {
+      await loadSettings();
+      setNodeText(elements.configSaveState, "冲突：已重新读取最新配置");
+      setInlineError(
+        elements.configError,
+        "配置已被其他页面修改（409）。页面已重新读取最新版本，未覆盖他人的修改，请重新确认后再保存。",
+      );
+      showToast("保存冲突，已刷新最新配置。", "error");
+    } else {
+      setNodeText(elements.configSaveState, "保存失败");
+      setInlineError(elements.configError, getErrorMessage(error));
+      showToast(getErrorMessage(error), "error");
+    }
   } finally {
     setBusy(elements.saveConfigButton, false);
   }
@@ -1358,101 +1701,292 @@ async function changePause(checked) {
     return;
   }
   elements.pauseToggle.disabled = true;
+  setInlineError(elements.configError, "");
   try {
-    await requestJson("/api/config", {
-      method: "POST",
-      body: { policy: { paused: checked } },
-    });
-    elements.policyPaused.checked = checked;
+    await patchSettings(
+      { policy: { paused: checked } },
+      { successMessage: checked ? "机器人已暂停。" : "机器人已恢复。" },
+    );
     state.paused = checked;
-    showToast(checked ? "机器人已暂停。" : "机器人已恢复。");
+    if (elements.policyPaused) elements.policyPaused.checked = checked;
     await loadStatus();
-    await loadConfig();
   } catch (error) {
     elements.pauseToggle.checked = state.paused;
-    showToast(getErrorMessage(error), "error");
+    if (error instanceof ApiError && error.status === 409) {
+      await loadSettings();
+      showToast("暂停状态保存冲突，已刷新最新配置。", "error");
+    } else {
+      showToast(getErrorMessage(error), "error");
+    }
   } finally {
     elements.pauseToggle.disabled = false;
   }
 }
 
-function isHttpsUrl(value) {
+function summarizeValue(value, fallback = "—") {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value === "boolean") return value ? "是" : "否";
+  if (Array.isArray(value)) {
+    const parts = value.map((item) => summarizeValue(item, "")).filter(Boolean);
+    return parts.length ? parts.join("、") : fallback;
+  }
+  if (isPlainObject(value)) {
+    const parts = [];
+    for (const [key, child] of Object.entries(value)) {
+      parts.push(`${formatPathLabel(key)}=${summarizeValue(child, "—")}`);
+    }
+    return parts.length ? parts.join("；") : fallback;
+  }
+  return String(value).slice(0, 400);
+}
+
+function runtimeLines(value) {
+  if (value === undefined || value === null) return [];
+  if (isPlainObject(value)) {
+    return [...flattenConfig(value)].map(
+      ([path, child]) => `${formatPathLabel(path)}：${summarizeValue(child)}`,
+    );
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, index) => `${index + 1}. ${summarizeValue(item)}`);
+  }
+  return [summarizeValue(value)];
+}
+
+function capabilityEntries(value) {
+  const entries = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string" && item) {
+        entries.push({ name: item, available: true, reason: "" });
+      } else if (isPlainObject(item)) {
+        const name = firstDefined(item.name, item.id, item.label, "");
+        if (name) {
+          entries.push({
+            name: String(name),
+            available: item.available !== false,
+            reason: item.reason ?? item.unavailableReason ?? "",
+          });
+        }
+      }
+    }
+    return entries;
+  }
+  if (isPlainObject(value)) {
+    for (const [name, item] of Object.entries(value)) {
+      if (isPlainObject(item)) {
+        entries.push({
+          name,
+          available: item.available !== false,
+          reason: item.reason ?? "",
+        });
+      } else {
+        entries.push({ name, available: item !== false, reason: "" });
+      }
+    }
+  }
+  return entries;
+}
+
+function renderCapabilityList(capabilities) {
+  const container = elements.overviewCapabilityList;
+  if (!container) return;
+  container.replaceChildren();
+  const entries = capabilityEntries(capabilities);
+  if (!entries.length) {
+    const note = document.createElement("p");
+    note.className = "field-note";
+    note.textContent = "服务未返回能力与原因说明。";
+    container.append(note);
+    return;
+  }
+  const list = document.createElement("ul");
+  list.className = "capability-list";
+  for (const entry of entries) {
+    const item = document.createElement("li");
+    item.className = entry.available === false ? "is-unavailable" : "is-available";
+    const name = document.createElement("strong");
+    name.textContent = entry.name;
+    const stateText = document.createElement("span");
+    stateText.textContent =
+      entry.available === false
+        ? `不可用${entry.reason ? `：${safeServerText(entry.reason, "")}` : "（服务未说明原因）"}`
+        : "可用";
+    item.append(name, document.createTextNode(" "), stateText);
+    list.append(item);
+  }
+  container.append(list);
+}
+
+function renderRuntime(payload) {
+  const data = isPlainObject(payload) ? payload : {};
+  setNodeText(
+    elements.overviewRhythm,
+    runtimeLines(data.rhythm).join("\n") || "服务未返回节奏信息。",
+  );
+  setNodeText(
+    elements.overviewBudget,
+    runtimeLines(data.budget).join("\n") || "服务未返回预算信息。",
+  );
+  setNodeText(
+    elements.overviewActions,
+    runtimeLines(data.actions ?? data.actionQueue).join("\n") || "服务未返回动作队列信息。",
+  );
+  setNodeText(
+    elements.overviewDebug,
+    runtimeLines(data.debug).join("\n") || "服务未返回调试信息。",
+  );
+  setNodeText(
+    elements.overviewBackup,
+    runtimeLines(data.backup).join("\n") || "服务未返回备份信息。",
+  );
+  const details = elements.overviewDetails;
+  if (details) {
+    details.replaceChildren();
+    const rows = [...flattenConfig(data)]
+      .filter(([path]) => !["ok", "available", "capabilities"].includes(path))
+      .slice(0, 60);
+    if (!rows.length) {
+      const dd = document.createElement("dd");
+      dd.className = "field-note";
+      dd.textContent = "服务未返回运行明细。";
+      details.append(dd);
+    }
+    for (const [path, value] of rows) {
+      const dt = document.createElement("dt");
+      dt.textContent = formatPathLabel(path);
+      const dd = document.createElement("dd");
+      dd.textContent = summarizeValue(value);
+      details.append(dt, dd);
+    }
+  }
+  renderCapabilityList(data.capabilities);
+  if (data.available === false) {
+    setInlineError(
+      elements.overviewError,
+      safeServerText(data.reason, "运行概览不可用，服务未说明原因。"),
+    );
+  }
+}
+
+async function loadRuntime({ notify = false } = {}) {
+  if (!state.token) return false;
+  setInlineError(elements.overviewError, "");
   try {
-    return new URL(String(value)).protocol === "https:";
-  } catch {
+    const payload = await requestJson("/api/runtime");
+    renderRuntime(payload);
+    if (notify) showToast("运行状态已刷新。");
+    return true;
+  } catch (error) {
+    setInlineError(elements.overviewError, getErrorMessage(error));
+    if (notify) showToast(getErrorMessage(error), "error");
     return false;
   }
 }
 
-function normalizeImages(value) {
-  if (!Array.isArray(value)) return [];
-  const urls = value
-    .map((item) => {
-      if (typeof item === "string") return item;
-      if (isPlainObject(item) && typeof item.url === "string") return item.url;
-      return "";
-    })
-    .filter((url) => isHttpsUrl(url));
-  return [...new Set(urls)];
+function consoleItemText(item) {
+  if (item === undefined || item === null) return "";
+  if (typeof item === "string" || typeof item === "number") return String(item);
+  if (Array.isArray(item)) return item.map((child) => consoleItemText(child)).join("、");
+  if (isPlainObject(item)) {
+    const title = firstDefined(item.title, item.name, item.label, item.id, "");
+    const detail = firstDefined(item.detail, item.description, item.summary, item.status, "");
+    const parts = [];
+    if (title) parts.push(String(title));
+    if (detail && String(detail) !== String(title)) parts.push(String(detail));
+    if (!parts.length) parts.push(summarizeValue(item));
+    return parts.join(" — ");
+  }
+  return String(item);
 }
 
-function normalizeFaces(value) {
-  if (!Array.isArray(value)) return [];
-  return value
-    .map((item) => {
-      if (typeof item === "string" || typeof item === "number") return String(item);
-      if (isPlainObject(item)) {
-        return String(firstDefined(item.id, item.faceId, item.face_id, "") ?? "");
-      }
-      return "";
-    })
-    .filter(Boolean)
-    .slice(0, 30);
-}
-
-function loadChatMessages() {
-  try {
-    const parsed = JSON.parse(sessionStorage.getItem(CHAT_KEY) || "[]");
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (message) =>
-          isPlainObject(message) &&
-          ["user", "assistant"].includes(message.role) &&
-          typeof message.text === "string",
-      )
-      .slice(-CHAT_LIMIT)
-      .map((message) => ({
-        role: message.role,
-        text: message.text.slice(0, 12000),
-        faces: normalizeFaces(message.faces),
-        images: normalizeImages(message.images),
-        createdAt:
-          typeof message.createdAt === "string"
-            ? message.createdAt
-            : new Date().toISOString(),
-      }));
-  } catch {
-    return [];
+function renderConsoleSection(listNode, reasonNode, detailNode, section) {
+  const data = isPlainObject(section) ? section : {};
+  if (listNode) listNode.replaceChildren();
+  setNodeText(detailNode, safeServerText(data.detail, ""));
+  if (data.available === false) {
+    setNodeText(
+      reasonNode,
+      safeServerText(data.reason, "该分区当前不可用，服务未说明原因。"),
+    );
+    if (reasonNode) reasonNode.hidden = false;
+    return;
+  }
+  setNodeText(reasonNode, "");
+  if (reasonNode) reasonNode.hidden = true;
+  if (!listNode) return;
+  const items = Array.isArray(data.items) ? data.items : [];
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "console-empty field-note";
+    empty.textContent = safeServerText(data.detail, "暂无数据。");
+    listNode.append(empty);
+    return;
+  }
+  for (const item of items) {
+    const entry = document.createElement("div");
+    entry.className = "console-item";
+    entry.textContent = safeServerText(consoleItemText(item), "条目内容不可显示。");
+    listNode.append(entry);
   }
 }
 
-function saveChatMessages() {
+function applyConsoleSections(sections) {
+  const data = isPlainObject(sections) ? sections : {};
+  state.consoleSections = data;
+  renderConsoleSection(
+    elements.identityList,
+    elements.identityReason,
+    elements.identityDetail,
+    data.identities,
+  );
+  renderConsoleSection(
+    elements.groupsConsoleList,
+    elements.groupsConsoleReason,
+    elements.groupsConsoleDetail,
+    data.groups,
+  );
+  renderConsoleSection(
+    elements.personaList,
+    elements.personaReason,
+    elements.personaDetail,
+    data.persona,
+  );
+  renderConsoleSection(
+    elements.extensionsConsoleList,
+    elements.extensionsConsoleReason,
+    elements.extensionsConsoleDetail,
+    data.extensions,
+  );
+}
+
+async function loadConsole({ notify = false } = {}) {
+  if (!state.token) return false;
+  for (const node of [
+    elements.identityError,
+    elements.groupsConsoleError,
+    elements.personaError,
+    elements.extensionsConsoleError,
+  ]) {
+    setInlineError(node, "");
+  }
   try {
-    sessionStorage.setItem(
-      CHAT_KEY,
-      JSON.stringify(
-        state.chatMessages.slice(-CHAT_LIMIT).map((message) => ({
-          role: message.role,
-          text: message.text,
-          faces: message.faces,
-          images: message.images,
-          createdAt: message.createdAt,
-        })),
-      ),
-    );
-  } catch {
-    // Chat history is a convenience; the page still works without storage.
+    const payload = await requestJson("/api/console");
+    applyConsoleSections(payload?.sections);
+    if (notify) showToast("控制台分区已刷新。");
+    return true;
+  } catch (error) {
+    const message = getErrorMessage(error);
+    for (const node of [
+      elements.identityError,
+      elements.groupsConsoleError,
+      elements.personaError,
+      elements.extensionsConsoleError,
+    ]) {
+      setInlineError(node, message);
+    }
+    if (notify) showToast(message, "error");
+    return false;
   }
 }
 
@@ -1478,309 +2012,918 @@ function createEmptyState(title, description) {
   return wrapper;
 }
 
-function renderChatMessage(message) {
-  const article = document.createElement("article");
-  article.className = `message is-${message.role}`;
-
-  const avatar = document.createElement("span");
-  avatar.className = "message-avatar";
-  avatar.setAttribute("aria-hidden", "true");
-  avatar.textContent = message.role === "user" ? "我" : "鱼";
-
-  const body = document.createElement("div");
-  body.className = "message-body";
-  const meta = document.createElement("div");
-  meta.className = "message-meta";
-  const author = document.createElement("span");
-  author.textContent =
-    message.role === "user" ? "我" : state.config?.persona?.name || "Alice";
-  const time = document.createElement("time");
-  time.dateTime = message.createdAt;
-  time.textContent = formatTime(message.createdAt);
-  meta.append(author, time);
-  body.append(meta);
-
-  if (message.text) {
-    const text = document.createElement("div");
-    text.className = "message-text";
-    text.textContent = message.text;
-    body.append(text);
+function createTable(labels) {
+  const table = document.createElement("table");
+  table.className = "data-table";
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of labels) {
+    const cell = document.createElement("th");
+    cell.textContent = label;
+    headRow.append(cell);
   }
-
-  if (message.faces?.length) {
-    const faces = document.createElement("div");
-    faces.className = "message-faces";
-    for (const face of message.faces) {
-      const token = document.createElement("span");
-      token.className = "face-token";
-      token.textContent = `[QQ表情 #${face}]`;
-      faces.append(token);
-    }
-    body.append(faces);
-  }
-
-  if (message.images?.length) {
-    const images = document.createElement("div");
-    images.className = "message-images";
-    for (const url of message.images) {
-      const link = document.createElement("a");
-      link.href = url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.setAttribute("aria-label", "打开聊天图片");
-      const image = document.createElement("img");
-      image.src = url;
-      image.alt = "聊天图片";
-      image.loading = "lazy";
-      image.decoding = "async";
-      image.referrerPolicy = "no-referrer";
-      link.append(image);
-      images.append(link);
-    }
-    body.append(images);
-  }
-
-  article.append(avatar, body);
-  return article;
+  head.append(headRow);
+  const body = document.createElement("tbody");
+  table.append(head, body);
+  return { table, body };
 }
 
-function renderChat() {
-  elements.chatMessages.replaceChildren();
-  if (!state.chatMessages.length) {
-    const empty = createEmptyState(
-      "还没有消息",
-      state.token
-        ? "从一句自然的问候开始。"
-        : "需要有效的控制台链接才能开始会话。",
-    );
-    elements.chatMessages.append(empty);
-  } else {
-    for (const message of state.chatMessages) {
-      elements.chatMessages.append(renderChatMessage(message));
-    }
+function appendTableRow(body, values) {
+  const row = document.createElement("tr");
+  for (const value of values) {
+    const cell = document.createElement("td");
+    cell.textContent = String(value ?? "");
+    row.append(cell);
   }
-
-  if (state.chatBusy) {
-    const typing = document.createElement("div");
-    typing.className = "typing-state";
-    typing.setAttribute("aria-label", "正在等待回复");
-    const dots = document.createElement("span");
-    dots.className = "typing-dots";
-    dots.append(
-      document.createElement("i"),
-      document.createElement("i"),
-      document.createElement("i"),
-    );
-    const label = document.createElement("span");
-    label.textContent = "正在等待回复";
-    typing.append(dots, label);
-    elements.chatMessages.append(typing);
-  }
-
-  updateSpeakButton();
-  window.requestAnimationFrame(() => {
-    elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
-  });
+  body.append(row);
+  return row;
 }
 
-function renderAttachments() {
-  elements.chatAttachments.replaceChildren();
-  for (const [index, url] of state.chatAttachments.entries()) {
-    const chip = document.createElement("div");
-    chip.className = "attachment-chip";
-    const label = document.createElement("span");
-    label.textContent = url;
-    label.title = url;
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.setAttribute("aria-label", "移除图片");
-    remove.title = "移除图片";
-    remove.textContent = "×";
-    remove.addEventListener("click", () => {
-      state.chatAttachments.splice(index, 1);
-      renderAttachments();
-    });
-    chip.append(label, remove);
-    elements.chatAttachments.append(chip);
-  }
-  elements.chatAttachmentTray.hidden = state.chatAttachments.length === 0;
+function toIsoOrEmpty(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString();
 }
 
-function addChatImage() {
-  const url = elements.chatImageUrl.value.trim();
-  if (!isHttpsUrl(url)) {
-    showToast("图片地址必须是合法的 HTTPS URL。", "error");
-    elements.chatImageUrl.focus();
+function ledgerQueryParams(cursor) {
+  const params = new URLSearchParams();
+  const routeId = elements.ledgerRouteId?.value?.trim() ?? "";
+  const userId = elements.ledgerUserId?.value?.trim() ?? "";
+  const from = toIsoOrEmpty(elements.ledgerFrom?.value);
+  const to = toIsoOrEmpty(elements.ledgerTo?.value);
+  const rawLimit = Number.parseInt(elements.ledgerLimit?.value ?? "", 10);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(Math.max(rawLimit, 1), 200)
+    : LEDGER_PAGE_LIMIT;
+  if (routeId) params.set("routeId", routeId);
+  if (userId) params.set("userId", userId);
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
+  params.set("limit", String(limit));
+  if (cursor) params.set("cursor", cursor);
+  return params;
+}
+
+function renderLedgerRow(item) {
+  const data = isPlainObject(item) ? item : {};
+  const retracted = data.retracted === true;
+  const row = document.createElement("tr");
+  if (retracted) row.className = "is-retracted";
+  const values = [
+    formatTime(data.occurredAt) || "—",
+    safeServerText(data.routeId, "—"),
+    safeServerText(data.userId, "—"),
+    safeServerText(data.role, "—"),
+    safeServerText(data.source, "—"),
+    retracted ? "已撤回（正文不返回）" : safeServerText(data.body, "（无正文）"),
+  ];
+  for (const value of values) {
+    const cell = document.createElement("td");
+    cell.textContent = value;
+    row.append(cell);
+  }
+  return row;
+}
+
+function renderLedgerPage(payload) {
+  const data = isPlainObject(payload) ? payload : {};
+  const items = Array.isArray(data.items) ? data.items : [];
+  state.ledger.items = items;
+  state.ledger.nextCursor =
+    typeof data.nextCursor === "string" && data.nextCursor ? data.nextCursor : null;
+  const body = elements.ledgerBody;
+  if (body) {
+    body.replaceChildren();
+    for (const item of items) body.append(renderLedgerRow(item));
+  }
+  if (elements.ledgerEmpty) elements.ledgerEmpty.hidden = items.length > 0;
+  if (elements.ledgerNextButton) elements.ledgerNextButton.disabled = !state.ledger.nextCursor;
+  if (elements.ledgerPrevButton) {
+    elements.ledgerPrevButton.disabled = state.ledger.cursors.length === 0;
+  }
+  const parts = [`本页 ${items.length} 条`];
+  parts.push(state.ledger.nextCursor ? "还有下一页" : "已到当前查询末页");
+  if (state.ledger.cursors.length) parts.push(`返回层级 ${state.ledger.cursors.length}`);
+  setNodeText(elements.ledgerCursorInfo, parts.join(" · "));
+}
+
+async function loadLedger({ notify = false, cursor = null, reset = false } = {}) {
+  if (!state.token) return false;
+  setInlineError(elements.ledgerError, "");
+  try {
+    if (reset) state.ledger.cursors = [];
+    const params = ledgerQueryParams(cursor ?? state.ledger.cursor);
+    const payload = await requestJson(`/api/ledger?${params.toString()}`);
+    state.ledger.cursor = cursor ?? state.ledger.cursor;
+    renderLedgerPage(payload);
+    if (notify) showToast("记录已刷新。");
+    return true;
+  } catch (error) {
+    setInlineError(elements.ledgerError, getErrorMessage(error));
+    if (notify) showToast(getErrorMessage(error), "error");
+    return false;
+  }
+}
+
+function ledgerNextPage() {
+  if (!state.ledger.nextCursor) {
+    showToast("已经到当前查询的最后一页。");
     return;
   }
-  if (state.chatAttachments.includes(url)) {
-    showToast("这张图片已经添加。");
-    return;
-  }
-  if (state.chatAttachments.length >= 4) {
-    showToast("一次最多添加 4 张图片。", "error");
-    return;
-  }
-  state.chatAttachments.push(url);
-  elements.chatImageUrl.value = "";
-  renderAttachments();
+  state.ledger.cursors.push(state.ledger.cursor);
+  loadLedger({ cursor: state.ledger.nextCursor });
 }
 
-function setChatBusy(busy) {
-  state.chatBusy = busy;
-  elements.sendChatButton.disabled = busy;
-  elements.addImageButton.disabled = busy;
-  elements.chatInput.disabled = busy;
-  elements.chatImageUrl.disabled = busy;
-  elements.voiceInputButton.disabled = busy;
-  elements.sendChatButton.setAttribute("aria-busy", busy ? "true" : "false");
-  renderChat();
+function ledgerPreviousPage() {
+  if (!state.ledger.cursors.length) return;
+  const cursor = state.ledger.cursors.pop() ?? null;
+  loadLedger({ cursor });
 }
 
-async function sendChat() {
-  if (state.chatBusy) return;
+function ledgerFileName() {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  return `ledger-${stamp}.json`;
+}
+
+async function exportLedger() {
   if (!state.token) {
     showTokenProblem();
     showToast("需要有效的控制台 token。", "error");
     return;
   }
-
-  const text = elements.chatInput.value.trim();
-  const attachments = state.chatAttachments.map((url) => ({
-    type: "image",
-    url,
-  }));
-  if (!text && !attachments.length) {
-    showToast("写一句话或添加一张图片。", "error");
-    elements.chatInput.focus();
-    return;
-  }
-
-  setInlineError(elements.chatError, "");
-  const userMessage = {
-    role: "user",
-    text,
-    faces: [],
-    images: attachments.map((attachment) => attachment.url),
-    createdAt: new Date().toISOString(),
-  };
-  state.chatMessages.push(userMessage);
-  state.chatMessages = state.chatMessages.slice(-CHAT_LIMIT);
-  saveChatMessages();
-  elements.chatInput.value = "";
-  state.chatAttachments = [];
-  renderAttachments();
-  setChatBusy(true);
-
+  setInlineError(elements.ledgerError, "");
+  setBusy(elements.exportLedgerButton, true);
   try {
-    const payload = await requestJson("/api/chat", {
-      method: "POST",
-      body: { text, attachments },
+    const params = ledgerQueryParams(state.ledger.cursor);
+    const response = await requestResponse(`/api/ledger/export?${params.toString()}`, {
+      method: "GET",
     });
-    const result =
-      payload?.result ??
-      payload?.data?.result ??
-      (isPlainObject(payload?.data) ? payload.data : payload) ??
-      {};
-    const replyText = firstDefined(
-      typeof result.text === "string" ? result.text : undefined,
-      typeof result.reply === "string" ? result.reply : undefined,
-      typeof result.message === "string" ? result.message : undefined,
-      "",
-    );
-    const faces = normalizeFaces(result.faces);
-    const images = normalizeImages(result.images);
-    if (!replyText && !faces.length && !images.length) {
-      throw new ApiError("服务响应中没有可显示的回复内容。");
-    }
-    state.chatMessages.push({
-      role: "assistant",
-      text: replyText,
-      faces,
-      images,
-      createdAt: new Date().toISOString(),
-    });
-    state.chatMessages = state.chatMessages.slice(-CHAT_LIMIT);
-    saveChatMessages();
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = ledgerFileName();
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    showToast("已导出当前页安全记录（撤回正文与秘密不包含在导出中）。");
   } catch (error) {
-    setInlineError(elements.chatError, getErrorMessage(error));
+    setInlineError(elements.ledgerError, getErrorMessage(error));
+    showToast(getErrorMessage(error), "error");
   } finally {
-    setChatBusy(false);
+    setBusy(elements.exportLedgerButton, false);
   }
 }
 
-function lastAssistantText() {
-  for (let index = state.chatMessages.length - 1; index >= 0; index -= 1) {
-    const message = state.chatMessages[index];
-    if (message.role === "assistant" && message.text.trim()) return message.text;
+const BACKUP_LINE_LABELS = { interval: "半小时线", daily: "每日线", monthly: "每月线" };
+
+function backupLineEntries(status) {
+  const lines = isPlainObject(status?.lines) ? status.lines : {};
+  return ["interval", "daily", "monthly"].map((key) => ({
+    key,
+    label: BACKUP_LINE_LABELS[key] ?? key,
+    data: isPlainObject(lines[key]) ? lines[key] : null,
+  }));
+}
+
+function backupLineSuccessSnapshot(status) {
+  const snapshot = {};
+  for (const line of backupLineEntries(status)) {
+    snapshot[line.key] = line.data?.lastSuccess ?? null;
   }
-  return "";
+  return snapshot;
 }
 
-function updateSpeakButton() {
-  const supported = "speechSynthesis" in window;
-  elements.speakReplyButton.hidden = !supported;
-  elements.speakReplyButton.disabled = state.chatBusy || !lastAssistantText();
-  elements.speechNote.hidden = !supported;
-}
+function renderBackups(payload) {
+  const data = isPlainObject(payload) ? payload : {};
+  state.backups = data;
+  setNodeText(
+    elements.backupSummary,
+    `备份${data.enabled === false ? "未启用" : "已启用"} · 时区 ${safeServerText(data.timezone, "服务未返回")} · 自动任务与手动请求分开记录`,
+  );
 
-function speakLastReply() {
-  const text = lastAssistantText();
-  if (!text || !("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "zh-CN";
-  window.speechSynthesis.speak(utterance);
-}
-
-function initializeSpeechInput() {
-  const SpeechRecognition =
-    window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SpeechRecognition) {
-    elements.voiceInputButton.hidden = true;
-    return;
+  const linesBody = elements.backupLinesBody;
+  if (linesBody) {
+    linesBody.replaceChildren();
+    const { table, body } = createTable(["线路", "保留", "最近成功", "下次计划", "最近错误"]);
+    for (const line of backupLineEntries(data)) {
+      if (!line.data) {
+        appendTableRow(body, [line.label, "—", "服务未返回该线路状态", "—", "—"]);
+        continue;
+      }
+      appendTableRow(body, [
+        line.label,
+        line.data.keep ?? "—",
+        formatTime(line.data.lastSuccess) || "尚无成功记录",
+        formatTime(line.data.nextAt) || "—",
+        line.data.lastError ? safeServerText(line.data.lastError, "有错误") : "无",
+      ]);
+    }
+    linesBody.append(table);
   }
 
-  const recognition = new SpeechRecognition();
-  recognition.lang = "zh-CN";
-  recognition.interimResults = false;
-  recognition.continuous = false;
-  state.recognition = recognition;
-  elements.voiceInputButton.hidden = false;
+  const jobsBody = elements.backupJobsBody;
+  if (jobsBody) {
+    jobsBody.replaceChildren();
+    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (!jobs.length) {
+      const note = document.createElement("p");
+      note.className = "field-note";
+      note.textContent = "服务未返回备份任务记录。";
+      jobsBody.append(note);
+    } else {
+      const { table, body } = createTable(["任务", "状态", "创建", "完成", "错误", "快照"]);
+      for (const job of jobs) {
+        if (!isPlainObject(job)) continue;
+        appendTableRow(body, [
+          safeServerText(job.jobId, "—"),
+          safeServerText(job.state, "—"),
+          formatTime(job.createdAt) || "—",
+          formatTime(job.completedAt) || "—",
+          job.error ? safeServerText(job.error, "有错误") : "无",
+          safeServerText(job.snapshotId, "—"),
+        ]);
+      }
+      jobsBody.append(table);
+    }
+  }
 
-  recognition.addEventListener("start", () => {
-    elements.voiceInputButton.classList.add("is-recording");
-    elements.voiceInputButton.setAttribute("aria-label", "停止浏览器语音输入");
-  });
-  recognition.addEventListener("end", () => {
-    elements.voiceInputButton.classList.remove("is-recording");
-    elements.voiceInputButton.setAttribute("aria-label", "浏览器语音输入");
-  });
-  recognition.addEventListener("result", (event) => {
-    const heard = Array.from(event.results)
-      .map((result) => result[0]?.transcript || "")
-      .join("")
-      .trim();
-    if (!heard) return;
-    const current = elements.chatInput.value.trim();
-    elements.chatInput.value = current ? `${current} ${heard}` : heard;
-    elements.chatInput.focus();
-  });
-  recognition.addEventListener("error", () => {
-    showToast("浏览器语音输入未完成，请重试。", "error");
-  });
+  const snapshots = elements.backupSnapshots;
+  if (snapshots) {
+    snapshots.replaceChildren();
+    const items = Array.isArray(data.snapshots) ? data.snapshots : [];
+    if (!items.length) {
+      const note = document.createElement("p");
+      note.className = "field-note";
+      note.textContent = "服务未返回快照列表。";
+      snapshots.append(note);
+    } else {
+      const list = document.createElement("ul");
+      list.className = "console-list";
+      for (const item of items) {
+        const entry = document.createElement("li");
+        entry.className = "console-item";
+        entry.textContent = safeServerText(summarizeValue(item), "快照信息不可显示。");
+        list.append(entry);
+      }
+      snapshots.append(list);
+    }
+  }
+
+  const offsite = elements.backupOffsite;
+  if (offsite) {
+    const info = isPlainObject(data.offsite) ? data.offsite : {};
+    const configured = info.configured === true;
+    offsite.className = configured ? "field-note is-available" : "field-note is-unavailable";
+    offsite.textContent = configured
+      ? `异地状态：${safeServerText(summarizeValue(info), "已配置")}`
+      : "异地备份：未配置（不会在网页内启用，也不视为已保护）。";
+  }
+
+  setNodeText(
+    elements.backupLastValidation,
+    data.lastRestoreValidation
+      ? `最近恢复验证：${summarizeValue(data.lastRestoreValidation)}`
+      : "最近恢复验证：服务未返回记录。",
+  );
+  reconcileBackupRequest(data);
 }
 
-function toggleVoiceInput() {
-  if (!state.recognition || state.chatBusy) return;
-  if (elements.voiceInputButton.classList.contains("is-recording")) {
-    state.recognition.stop();
-    return;
-  }
+async function loadBackups({ notify = false } = {}) {
+  if (!state.token) return false;
+  setInlineError(elements.backupError, "");
   try {
-    state.recognition.start();
-  } catch {
-    showToast("语音输入当前不可用。", "error");
+    const payload = await requestJson("/api/backups");
+    renderBackups(payload);
+    if (notify) showToast("备份状态已刷新。");
+    return true;
+  } catch (error) {
+    setInlineError(elements.backupError, getErrorMessage(error));
+    if (notify) showToast(getErrorMessage(error), "error");
+    return false;
+  }
+}
+
+function stopBackupPolling() {
+  if (state.backupPollTimer) {
+    window.clearTimeout(state.backupPollTimer);
+    state.backupPollTimer = null;
+  }
+}
+
+function scheduleBackupPoll() {
+  stopBackupPolling();
+  let attempts = 0;
+  const tick = async () => {
+    attempts += 1;
+    state.backupPollTimer = null;
+    await loadBackups();
+    const request = state.backupRequest;
+    if (!request || request.finished) return;
+    if (attempts >= 40) {
+      setNodeText(
+        elements.backupRequestState,
+        "请求已受理，但轮询窗口内没有收到最终完成状态；请以上方任务与线路状态为准，不视为成功。",
+      );
+      return;
+    }
+    state.backupPollTimer = window.setTimeout(tick, 3000);
+  };
+  state.backupPollTimer = window.setTimeout(tick, 1500);
+}
+
+function reconcileBackupRequest(status) {
+  const request = state.backupRequest;
+  if (!request || request.finished) return;
+  const jobs = Array.isArray(status?.jobs) ? status.jobs : [];
+  const job = request.jobId
+    ? jobs.find((entry) => isPlainObject(entry) && entry.jobId === request.jobId)
+    : null;
+  if (job) {
+    if (job.state === "completed") {
+      request.finished = true;
+      stopBackupPolling();
+      setNodeText(
+        elements.backupRequestState,
+        `备份任务已完成（jobId ${safeServerText(job.jobId, "—")}${
+          job.snapshotId ? `，快照 ${safeServerText(job.snapshotId, "—")}` : ""
+        }）。`,
+      );
+      showToast("备份任务已完成。");
+    } else if (job.state === "failed") {
+      request.finished = true;
+      stopBackupPolling();
+      setInlineError(elements.backupError, safeServerText(job.error, "备份任务以失败状态结束。"));
+      setNodeText(
+        elements.backupRequestState,
+        `备份任务失败（jobId ${safeServerText(job.jobId, "—")}）；失败不会清理旧副本。`,
+      );
+      showToast("备份任务失败，旧副本保留。", "error");
+    } else {
+      setNodeText(
+        elements.backupRequestState,
+        `备份任务状态：${safeServerText(job.state, "未知")}（jobId ${safeServerText(job.jobId, "—")}），等待真实完成。`,
+      );
+    }
+    return;
+  }
+  const after = backupLineSuccessSnapshot(status);
+  const changed = Object.keys(after).filter(
+    (key) => after[key] && after[key] !== request.before[key],
+  );
+  if (changed.length) {
+    request.finished = true;
+    stopBackupPolling();
+    const labels = changed
+      .map(
+        (key) =>
+          `${BACKUP_LINE_LABELS[key] ?? key}（${formatTime(after[key]) || safeServerText(after[key], "已更新")}）`,
+      )
+      .join("、");
+    setNodeText(elements.backupRequestState, `备份写入已完成，线路最近成功时间：${labels}。`);
+    showToast("备份已完成。");
+    return;
+  }
+  setNodeText(
+    elements.backupRequestState,
+    "请求已受理，但服务尚未显示该请求的完成记录；在收到真实完成状态前不会显示成功。",
+  );
+}
+
+async function requestBackup() {
+  if (!state.token) {
+    showTokenProblem();
+    showToast("需要有效的控制台 token。", "error");
+    return;
+  }
+  if (state.backupRequest && !state.backupRequest.finished) {
+    showToast("已有备份请求在等待真实完成状态。");
+    return;
+  }
+  setInlineError(elements.backupError, "");
+  setBusy(elements.requestBackupButton, true);
+  try {
+    if (!state.backups) await loadBackups();
+    const payload = await requestJson("/api/backup", { method: "POST", body: {} });
+    const request = isPlainObject(payload?.request) ? payload.request : {};
+    state.backupRequest = {
+      acceptedAt: Date.now(),
+      jobId: typeof request.jobId === "string" ? request.jobId : null,
+      before: backupLineSuccessSnapshot(state.backups),
+      finished: false,
+    };
+    setNodeText(
+      elements.backupRequestState,
+      "手动备份请求已受理（202）。只有服务返回真实完成状态、或线路最近成功时间确实更新后，才会显示成功。",
+    );
+    scheduleBackupPoll();
+  } catch (error) {
+    setInlineError(elements.backupError, getErrorMessage(error));
+    showToast(getErrorMessage(error), "error");
+  } finally {
+    setBusy(elements.requestBackupButton, false);
+  }
+}
+
+function stripTopLevelDirectory(path) {
+  const parts = String(path ?? "")
+    .split("/")
+    .filter(Boolean);
+  if (parts.length <= 1) return parts[0] ?? "";
+  return parts.slice(1).join("/");
+}
+
+async function readFileAsBase64(file) {
+  const dataUrl = await readFileAsDataUrl(file);
+  const comma = String(dataUrl).indexOf(",");
+  return comma >= 0 ? String(dataUrl).slice(comma + 1) : "";
+}
+
+async function uploadBackupResource() {
+  if (!state.token) {
+    showTokenProblem();
+    showToast("需要有效的控制台 token。", "error");
+    return;
+  }
+  setInlineError(elements.backupUploadError, "");
+  const files = Array.from(elements.backupUploadFiles?.files ?? []);
+  if (!files.length) {
+    setInlineError(elements.backupUploadError, "请先选择一个备份目录或文件；网页只做受控上传，不执行恢复。");
+    return;
+  }
+  const totalBytes = files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+  if (totalBytes > BACKUP_UPLOAD_LIMIT_BYTES) {
+    setInlineError(
+      elements.backupUploadError,
+      `选中文件共 ${(totalBytes / 1024 / 1024).toFixed(1)} MiB，超过 64 MiB 的受控上传上限（Base64 编码后体积还会增大约三分之一）。请改用维护 CLI 在服务器侧上传。`,
+    );
+    return;
+  }
+  setBusy(elements.uploadBackupButton, true);
+  try {
+    const entries = [];
+    for (const file of files) {
+      const relative = file.webkitRelativePath || file.name;
+      entries.push({
+        path: stripTopLevelDirectory(relative),
+        name: file.name,
+        size: file.size,
+        data: await readFileAsBase64(file),
+      });
+    }
+    const payload = await requestJson("/api/backup/uploads", {
+      method: "POST",
+      body: { files: entries },
+    });
+    const resourceId = typeof payload?.resourceId === "string" ? payload.resourceId : "";
+    state.backupUploadResourceId = resourceId;
+    if (elements.backupResourceId) elements.backupResourceId.value = resourceId;
+    setNodeText(
+      elements.backupUploadNote,
+      resourceId
+        ? `已上传为资源 ${safeServerText(resourceId, "—")}；可填入下方 resourceId 做校验，网页不会执行恢复。`
+        : "服务未返回 resourceId，无法继续校验。",
+    );
+    if (!resourceId) {
+      setInlineError(elements.backupUploadError, "服务未返回 resourceId。");
+    } else {
+      showToast("备份资源已上传。");
+    }
+  } catch (error) {
+    setInlineError(elements.backupUploadError, getErrorMessage(error));
+    showToast(getErrorMessage(error), "error");
+  } finally {
+    setBusy(elements.uploadBackupButton, false);
+  }
+}
+
+function renderRestoreValidation(payload) {
+  const target = elements.validateRestoreResult;
+  if (!target) return;
+  target.replaceChildren();
+  const data = isPlainObject(payload) ? payload : {};
+  // server.js 用 {ok:true, result:<manager.validate()>} 包一层传输结果；判定与
+  // 错误明细必须取自内层 result.ok/valid/summary/errors，外层 ok 只代表 HTTP 成功。
+  const result = isPlainObject(data.result) ? data.result : data;
+  const verdict = firstDefined(result.valid, result.ok, null);
+  const line = document.createElement("p");
+  line.className = "field-note";
+  line.textContent =
+    verdict === true
+      ? "校验结果：服务返回通过（正式恢复仍只能用 CLI 执行）。"
+      : verdict === false
+        ? "校验结果：服务返回未通过（详见以下字段）。"
+        : "校验结果：服务未返回明确的通过/失败标记，以下为服务实际返回字段。";
+  target.append(line);
+
+  const summary = isPlainObject(result.summary) ? result.summary : null;
+  if (summary) {
+    for (const [path, value] of flattenConfig(summary)) {
+      const row = document.createElement("p");
+      row.className = "field-note";
+      row.textContent = `清单${formatPathLabel(path)}：${summarizeValue(value)}`;
+      target.append(row);
+    }
+  }
+
+  const errors = Array.isArray(result.errors) ? result.errors : [];
+  for (const item of errors) {
+    if (!isPlainObject(item)) continue;
+    const row = document.createElement("p");
+    row.className = "field-note";
+    row.textContent = `校验错误 ${safeServerText(item.code, "UNKNOWN")}：${safeServerText(item.message, "未说明")}`;
+    target.append(row);
+  }
+
+  const details = { ...result };
+  delete details.summary;
+  delete details.errors;
+  for (const [path, value] of flattenConfig(details)) {
+    const row = document.createElement("p");
+    row.className = "field-note";
+    row.textContent = `${formatPathLabel(path)}：${summarizeValue(value)}`;
+    target.append(row);
+  }
+}
+
+async function validateRestoreResource() {
+  if (!state.token) {
+    showTokenProblem();
+    showToast("需要有效的控制台 token。", "error");
+    return;
+  }
+  const resourceId = (elements.backupResourceId?.value ?? "").trim();
+  if (!resourceId) {
+    setInlineError(elements.backupUploadError, "需要 resourceId 才能调用校验接口。");
+    return;
+  }
+  setInlineError(elements.backupUploadError, "");
+  setBusy(elements.validateRestoreButton, true);
+  try {
+    const payload = await requestJson("/api/restore/validate", {
+      method: "POST",
+      body: { resourceId },
+    });
+    renderRestoreValidation(payload);
+  } catch (error) {
+    setInlineError(elements.backupUploadError, getErrorMessage(error));
+    showToast(getErrorMessage(error), "error");
+  } finally {
+    setBusy(elements.validateRestoreButton, false);
+  }
+}
+
+const DEBUG_POLL_MS = 5000;
+
+function extractDebugStatus(payload) {
+  const data = isPlainObject(payload) ? payload : {};
+  const session = isPlainObject(data.session)
+    ? data.session
+    : isPlainObject(data.current)
+      ? data.current
+      : null;
+  return {
+    available: data.available !== false,
+    reason: data.reason ?? "",
+    session,
+    closing: Boolean(data.closing ?? session?.closing),
+    version: firstDefined(data.version, session?.version, null),
+    raw: data,
+  };
+}
+
+function debugIsActive(status) {
+  return Boolean(status?.session);
+}
+
+function debugOverrideRows(status) {
+  const overrides = isPlainObject(status?.session?.overrides)
+    ? status.session.overrides
+    : {};
+  const normalValues = flattenConfig(state.settingsBaseline ?? {});
+  const rows = [];
+  for (const [path, value] of flattenConfig(overrides)) {
+    rows.push({
+      path,
+      normal: normalValues.get(path),
+      temporary: value,
+      effective: value,
+    });
+  }
+  return rows;
+}
+
+function setSettingsLocked(locked) {
+  state.settingsLocked = locked;
+  if (elements.debugLockNote) elements.debugLockNote.hidden = !locked;
+  if (elements.configForm) {
+    for (const control of elements.configForm.querySelectorAll("input, select, textarea")) {
+      if (control.dataset?.debugAllow === "true") continue;
+      control.disabled = locked;
+    }
+  }
+  if (elements.saveConfigButton) elements.saveConfigButton.disabled = locked;
+  for (const button of document.querySelectorAll("[data-preset]")) {
+    button.disabled = locked;
+  }
+}
+
+function renderDebugStatus() {
+  const status = state.debugStatus;
+  const active = debugIsActive(status);
+  if (!status) {
+    setNodeText(elements.debugState, "尚未读取调试状态。");
+  } else if (!status.available) {
+    setNodeText(
+      elements.debugState,
+      `调试能力当前不可用：${safeServerText(status.reason, "服务未说明原因。")}`,
+    );
+  } else if (status.session) {
+    const session = status.session;
+    setNodeText(
+      elements.debugState,
+      `调试会话进行中${status.closing ? "（正在撤销）" : ""}：范围 ${safeServerText(
+        firstDefined(session.scope, session.id, "未知"),
+        "未知",
+      )}；到期 ${formatTime(session.expiry) || "服务未返回"}；版本 ${
+        status.version ?? "服务未返回"
+      }。关闭网页不会停止调试。`,
+    );
+  } else {
+    setNodeText(elements.debugState, "当前没有调试会话；普通设置显示的是正常持久值。");
+  }
+
+  const details = elements.debugDetails;
+  if (details) {
+    details.replaceChildren();
+    const rows = [...flattenConfig(status?.raw ?? {})].filter(
+      ([path]) => path !== "ok" && path !== "reason",
+    );
+    if (!rows.length) {
+      const dd = document.createElement("dd");
+      dd.className = "field-note";
+      dd.textContent = "服务未返回调试明细。";
+      details.append(dd);
+    }
+    for (const [path, value] of rows.slice(0, 60)) {
+      const dt = document.createElement("dt");
+      dt.textContent = formatPathLabel(path);
+      const dd = document.createElement("dd");
+      dd.textContent = summarizeValue(value);
+      details.append(dt, dd);
+    }
+  }
+
+  const overrideBody = elements.debugOverrideBody;
+  if (overrideBody) {
+    overrideBody.replaceChildren();
+    const rows = debugOverrideRows(status);
+    if (!rows.length) {
+      const note = document.createElement("p");
+      note.className = "field-note";
+      note.textContent = active
+        ? "该调试会话没有覆盖任何字段；普通设置栏显示的是正常持久值。"
+        : "没有调试覆盖；普通设置显示的是正常持久值。";
+      overrideBody.append(note);
+    } else {
+      const { table, body } = createTable(["字段", "正常值", "临时值", "有效值"]);
+      for (const row of rows) {
+        appendTableRow(body, [
+          formatPathLabel(row.path),
+          summarizeValue(row.normal),
+          summarizeValue(row.temporary),
+          summarizeValue(row.effective),
+        ]);
+      }
+      overrideBody.append(table);
+    }
+  }
+
+  setSettingsLocked(active);
+  if (elements.stopDebugButton) elements.stopDebugButton.disabled = !status?.session;
+  if (elements.startDebugButton) {
+    elements.startDebugButton.disabled = Boolean(status?.session) || status?.available === false;
+  }
+  if (elements.updateDebugButton) {
+    // 只有存在活动会话且不在撤销中时才允许带版本更新；普通设置仍只读。
+    elements.updateDebugButton.disabled =
+      !status?.session || status?.closing === true || status?.available === false;
+  }
+}
+
+function ensureDebugPolling() {
+  const active = debugIsActive(state.debugStatus);
+  if (active && !state.debugPollTimer) {
+    state.debugPollTimer = window.setInterval(() => {
+      loadDebugStatus();
+    }, DEBUG_POLL_MS);
+  } else if (!active && state.debugPollTimer) {
+    window.clearInterval(state.debugPollTimer);
+    state.debugPollTimer = null;
+  }
+}
+
+async function loadDebugStatus({ notify = false } = {}) {
+  if (!state.token) return false;
+  setInlineError(elements.debugError, "");
+  try {
+    const payload = await requestJson("/api/debug/status");
+    state.debugStatus = extractDebugStatus(payload);
+    state.debugLoadedAt = Date.now();
+    renderDebugStatus();
+    ensureDebugPolling();
+    if (notify) showToast("调试状态已刷新。");
+    return true;
+  } catch (error) {
+    setInlineError(elements.debugError, getErrorMessage(error));
+    if (notify) showToast(getErrorMessage(error), "error");
+    return false;
+  }
+}
+
+async function startDebug() {
+  if (!state.token) {
+    showTokenProblem();
+    showToast("需要有效的控制台 token。", "error");
+    return;
+  }
+  setInlineError(elements.debugError, "");
+  const scope = (elements.debugScope?.value ?? "").trim();
+  const duration = Number.parseInt(elements.debugDurationMinutes?.value ?? "", 10);
+  if (!scope) {
+    setInlineError(elements.debugError, "请填写调试范围（scope），例如 ai.model 或 stickers。");
+    return;
+  }
+  if (!Number.isFinite(duration) || duration < 1) {
+    setInlineError(elements.debugError, "调试期限必须是不小于 1 分钟的整数。");
+    return;
+  }
+  if (!elements.debugConfirmed?.checked) {
+    setInlineError(elements.debugError, "需要先勾选“已了解费用与外发风险”，后端也会校验 confirmed。");
+    return;
+  }
+  const rawOverrides = (elements.debugOverridesInput?.value ?? "").trim();
+  let overrides = {};
+  if (rawOverrides) {
+    try {
+      overrides = JSON.parse(rawOverrides);
+    } catch {
+      setInlineError(elements.debugError, "临时覆盖必须是合法 JSON 对象。");
+      return;
+    }
+    if (!isPlainObject(overrides)) {
+      setInlineError(elements.debugError, "临时覆盖必须是 JSON 对象，例如 {\"ai\":{\"temperature\":0.2}}。");
+      return;
+    }
+  }
+  setBusy(elements.startDebugButton, true);
+  try {
+    const payload = await requestJson("/api/debug/start", {
+      method: "POST",
+      body: {
+        scope,
+        durationMinutes: duration,
+        ignoreCost: Boolean(elements.debugIgnoreCost?.checked),
+        overrides,
+        confirmed: true,
+      },
+    });
+    state.debugStatus = extractDebugStatus(payload);
+    renderDebugStatus();
+    ensureDebugPolling();
+    showToast("调试会话已开始；关闭网页不会停止，需在此停止或等待到期。");
+  } catch (error) {
+    setInlineError(elements.debugError, getErrorMessage(error));
+    showToast(getErrorMessage(error), "error");
+  } finally {
+    setBusy(elements.startDebugButton, false);
+  }
+}
+
+async function updateDebugSession() {
+  if (!state.token) {
+    showTokenProblem();
+    showToast("需要有效的控制台 token。", "error");
+    return;
+  }
+  const status = state.debugStatus;
+  const session = status?.session;
+  if (!session) {
+    setInlineError(elements.debugError, "当前没有可更新的调试会话。");
+    return;
+  }
+  if (status?.closing === true) {
+    setInlineError(elements.debugError, "调试会话正在撤销，暂不能更新；停止仍可用。");
+    return;
+  }
+  const version = Number.isInteger(status?.version) ? status.version : null;
+  if (version === null) {
+    setInlineError(
+      elements.debugError,
+      "服务未返回当前调试会话版本，无法安全更新；请先刷新状态。",
+    );
+    return;
+  }
+  const sessionId = firstDefined(session.sessionId, session.id, "");
+  if (!sessionId) {
+    setInlineError(elements.debugError, "服务未返回调试会话 id，无法调用更新接口。");
+    return;
+  }
+  const rawOverrides = (elements.debugOverridesInput?.value ?? "").trim();
+  let overrides = {};
+  if (rawOverrides) {
+    try {
+      overrides = JSON.parse(rawOverrides);
+    } catch {
+      setInlineError(elements.debugError, "临时覆盖必须是合法 JSON 对象。");
+      return;
+    }
+    if (!isPlainObject(overrides)) {
+      setInlineError(elements.debugError, "临时覆盖必须是 JSON 对象，例如 {\"ai\":{\"temperature\":0.2}}。");
+      return;
+    }
+  }
+  setInlineError(elements.debugError, "");
+  setBusy(elements.updateDebugButton, true);
+  try {
+    await requestJson(`/api/debug/${encodeURIComponent(String(sessionId))}`, {
+      method: "PATCH",
+      body: {
+        expectedVersion: version,
+        overrides,
+        ignoreCost: Boolean(elements.debugIgnoreCost?.checked),
+      },
+    });
+    const refreshed = await loadDebugStatus();
+    if (!refreshed) return;
+    showToast("调试临时覆盖已更新；普通设置仍只读，直到调试停止或到期。");
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409) {
+      const message = getErrorMessage(error);
+      const refreshed = await loadDebugStatus();
+      if (refreshed) {
+        // 版本冲突时不重发、不覆盖新值；刷新后让用户确认再试。
+        setInlineError(
+          elements.debugError,
+          `${message} 已刷新调试状态；新值未被覆盖，请确认版本后重试。`,
+        );
+      }
+    } else {
+      setInlineError(elements.debugError, getErrorMessage(error));
+      showToast(getErrorMessage(error), "error");
+    }
+  } finally {
+    setBusy(elements.updateDebugButton, false);
+  }
+}
+
+async function wait(ms) {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+async function stopDebug() {
+  const session = state.debugStatus?.session;
+  if (!session) {
+    showToast("当前没有调试会话。");
+    return;
+  }
+  const id = firstDefined(session.id, session.sessionId, "");
+  if (!id) {
+    setInlineError(elements.debugError, "服务未返回调试会话 id，无法调用停止接口。");
+    return;
+  }
+  setInlineError(elements.debugError, "");
+  setBusy(elements.stopDebugButton, true);
+  try {
+    await requestJson(`/api/debug/${encodeURIComponent(String(id))}/stop`, {
+      method: "POST",
+    });
+    setNodeText(
+      elements.debugState,
+      "已请求停止，等待服务确认撤销完成；在途回执与已经产生的费用不会回滚。",
+    );
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await wait(1000);
+      const ok = await loadDebugStatus();
+      if (!ok) return;
+      if (!state.debugStatus?.session) {
+        setNodeText(elements.debugState, "调试会话已撤销，临时覆盖已清除。");
+        showToast("调试会话已停止。");
+        return;
+      }
+    }
+    setNodeText(
+      elements.debugState,
+      "停止请求已发出，但服务仍显示调试会话存在；未确认撤销完成前不显示成功。",
+    );
+  } catch (error) {
+    setInlineError(elements.debugError, getErrorMessage(error));
+    showToast(getErrorMessage(error), "error");
+  } finally {
+    setBusy(elements.stopDebugButton, false);
   }
 }
 
@@ -2501,27 +3644,45 @@ async function updateStickerConfig(name, checked, input) {
     showTokenProblem();
     return;
   }
+  if (state.settingsLocked) {
+    input.checked = !checked;
+    showToast("调试会话进行中，表情库开关只读。", "error");
+    return;
+  }
   input.disabled = true;
   try {
-    await requestJson("/api/config", {
-      method: "POST",
-      body: { stickers: { [name]: checked } },
-    });
-    showToast(
-      name === "autoCollect"
-        ? checked
-          ? "已开启自动收藏。"
-          : "已关闭自动收藏。"
-        : checked
-          ? "表情库已启用。"
-          : "表情库已关闭。",
+    await patchSettings(
+      { stickers: { [name]: checked } },
+      {
+        successMessage:
+          name === "autoCollect"
+            ? checked
+              ? "已开启自动收藏。"
+              : "已关闭自动收藏。"
+            : checked
+              ? "表情库已启用。"
+              : "表情库已关闭。",
+      },
     );
     await loadStickers();
   } catch (error) {
     input.checked = !checked;
-    showToast(getErrorMessage(error), "error");
+    if (error instanceof ApiError && error.status === 409) {
+      await loadSettings();
+      showToast("开关保存冲突，已重新读取最新配置。", "error");
+    } else {
+      showToast(getErrorMessage(error), "error");
+    }
   } finally {
     input.disabled = false;
+  }
+}
+
+function isHttpsUrl(value) {
+  try {
+    return new URL(String(value)).protocol === "https:";
+  } catch {
+    return false;
   }
 }
 
@@ -2677,18 +3838,26 @@ async function updateQzoneAutoPublish(checked) {
     showToast("需要有效的控制台 token。", "error");
     return;
   }
+  if (state.settingsLocked) {
+    elements.qzoneAutoPublishToggle.checked = !checked;
+    showToast("调试会话进行中，空间发布开关只读。", "error");
+    return;
+  }
   elements.qzoneAutoPublishToggle.disabled = true;
   try {
-    await requestJson("/api/config", {
-      method: "POST",
-      body: { qzone: { autoPublish: checked } },
-    });
+    await patchSettings(
+      { qzone: { autoPublish: checked } },
+      { successMessage: checked ? "已允许空间手动发布和模型发布。" : "已关闭所有空间发布。" },
+    );
     elements.settingsQzoneAutoPublish.checked = checked;
-    showToast(checked ? "已允许空间手动发布和模型发布。" : "已关闭所有空间发布。");
-    await loadConfig();
   } catch (error) {
     elements.qzoneAutoPublishToggle.checked = !checked;
-    showToast(getErrorMessage(error), "error");
+    if (error instanceof ApiError && error.status === 409) {
+      await loadSettings();
+      showToast("空间发布开关保存冲突，已重新读取最新配置。", "error");
+    } else {
+      showToast(getErrorMessage(error), "error");
+    }
   } finally {
     elements.qzoneAutoPublishToggle.disabled = false;
   }
@@ -2739,120 +3908,20 @@ async function reconnect() {
   }
 }
 
-async function exportData() {
-  if (!state.token) {
-    showTokenProblem();
-    showToast("需要有效的控制台 token。", "error");
-    return;
-  }
-  setBusy(elements.exportButton, true);
-  setInlineError(elements.diagnosticError, "");
-  try {
-    const response = await requestResponse("/api/export", { method: "GET" });
-    const blob = await response.blob();
-    const objectUrl = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = objectUrl;
-    anchor.download = `xiaoyu-export-${new Date().toISOString().slice(0, 10)}.json`;
-    anchor.hidden = true;
-    document.body.append(anchor);
-    anchor.click();
-    anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-    displayOperation("导出已开始", "导出文件由当前浏览器下载。");
-  } catch (error) {
-    setInlineError(elements.diagnosticError, getErrorMessage(error));
-    showToast(getErrorMessage(error), "error");
-  } finally {
-    setBusy(elements.exportButton, false);
-  }
-}
-
-async function backupData() {
-  if (!state.token) {
-    showTokenProblem();
-    showToast("需要有效的控制台 token。", "error");
-    return;
-  }
-  setBusy(elements.backupButton, true);
-  setInlineError(elements.diagnosticError, "");
-  try {
-    const payload = await requestJson("/api/backup", { method: "POST" });
-    const result =
-      payload?.result ??
-      payload?.data?.result ??
-      (isPlainObject(payload?.data) ? payload.data : payload) ??
-      {};
-    const backupPath = firstDefined(result.backupPath, "");
-    displayOperation(
-      backupPath ? "备份已创建" : "备份请求已返回",
-      backupPath
-        ? `backupPath: ${safeServerText(backupPath, "")}`
-        : "服务没有返回 backupPath，无法确认备份位置。",
-    );
-    await Promise.allSettled([loadStatus(), loadMemories()]);
-  } catch (error) {
-    setInlineError(elements.diagnosticError, getErrorMessage(error));
-    showToast(getErrorMessage(error), "error");
-  } finally {
-    setBusy(elements.backupButton, false);
-  }
-}
-
-async function importData(file) {
-  if (!file) return;
-  if (!state.token) {
-    showTokenProblem();
-    showToast("需要有效的控制台 token。", "error");
-    return;
-  }
-  setInlineError(elements.diagnosticError, "");
-  try {
-    if (file.size > 10 * 1024 * 1024) {
-      throw new ApiError("导入文件不能超过 16 MB。");
-    }
-    const raw = await file.text();
-    let data;
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      throw new ApiError("所选文件不是有效的 JSON。");
-    }
-    if (!isPlainObject(data)) {
-      throw new ApiError("导入文件必须包含 JSON 对象。");
-    }
-    const payload = await requestJson("/api/import", {
-      method: "POST",
-      body: data,
-    });
-    const result =
-      payload?.result ??
-      payload?.data?.result ??
-      (isPlainObject(payload?.data) ? payload.data : payload) ??
-      {};
-    const backupPath = firstDefined(result.backupPath, "");
-    displayOperation(
-      "导入已完成",
-      backupPath
-        ? `导入前备份：${safeServerText(backupPath, "")}`
-        : "导入请求已返回。",
-    );
-    await Promise.allSettled([loadMemories(), loadStatus()]);
-  } catch (error) {
-    setInlineError(elements.diagnosticError, getErrorMessage(error));
-    showToast(getErrorMessage(error), "error");
-  } finally {
-    elements.importFile.value = "";
-  }
+async function loadDiagnosticsPage() {
+  await Promise.allSettled([loadBackups(), loadStatus()]);
 }
 
 const viewTitles = {
-  chat: "聊天",
-  space: "空间",
-  stickers: "表情库",
-  memories: "记忆",
+  overview: "概览",
+  identities: "身份与关系",
+  groups: "群与空间",
+  memories: "记忆与辅助资料",
+  ledger: "记录",
+  persona: "人格",
+  extensions: "扩展",
   settings: "设置",
-  diagnostics: "诊断",
+  diagnostics: "诊断与备份",
 };
 
 function activateView(name) {
@@ -2872,10 +3941,25 @@ function activateView(name) {
     section.hidden = !active;
   }
   setNodeText(elements.viewTitle, viewTitles[name]);
-  if (name === "settings" && state.token && !state.configLoaded) loadConfig();
-  if (name === "memories" && state.token && !state.memoriesLoaded) loadMemories();
-  if (name === "stickers" && state.token && !state.stickersLoaded) loadStickers();
-  if (name === "diagnostics" && state.token && !state.statusUpdatedAt) loadStatus();
+  if (!state.token) return;
+  if (name === "overview") {
+    loadRuntime();
+    if (!state.statusUpdatedAt) loadStatus();
+  } else if (name === "memories") {
+    if (!state.memoriesLoaded) loadMemories();
+  } else if (name === "extensions") {
+    if (!state.stickersLoaded) loadStickers();
+    loadConsole();
+  } else if (["identities", "groups", "persona"].includes(name)) {
+    loadConsole();
+  } else if (name === "ledger") {
+    loadLedger({ reset: true });
+  } else if (name === "settings") {
+    if (!state.configLoaded) loadSettings();
+    loadDebugStatus();
+  } else if (name === "diagnostics") {
+    loadDiagnosticsPage();
+  }
 }
 
 function bindEvents() {
@@ -2890,26 +3974,15 @@ function bindEvents() {
     changePause(!state.paused);
   });
 
-  elements.chatForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    sendChat();
+  elements.refreshOverviewButton.addEventListener("click", () => {
+    loadRuntime({ notify: true });
   });
-  elements.chatInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      sendChat();
-    }
+  elements.refreshIdentityButton.addEventListener("click", () => {
+    loadConsole({ notify: true });
   });
-  elements.addImageButton.addEventListener("click", addChatImage);
-  elements.chatImageUrl.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      addChatImage();
-    }
+  elements.refreshExtensionsButton.addEventListener("click", () => {
+    loadConsole({ notify: true });
   });
-  elements.refreshChatButton.addEventListener("click", () => loadStatus({ notify: true }));
-  elements.voiceInputButton.addEventListener("click", toggleVoiceInput);
-  elements.speakReplyButton.addEventListener("click", speakLastReply);
 
   elements.qzoneForm.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -2984,31 +4057,62 @@ function bindEvents() {
 
   elements.configForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    saveConfig();
+    saveSettings();
   });
-  elements.refreshConfigButton.addEventListener("click", () => {
-    loadConfig({ notify: true });
+  elements.refreshSettingsButton.addEventListener("click", () => {
+    loadSettings({ notify: true });
   });
+  for (const button of document.querySelectorAll("[data-preset]")) {
+    button.addEventListener("click", () => previewPreset(button.dataset.preset));
+  }
+  elements.applyPresetButton.addEventListener("click", () => {
+    applyPresetToForm();
+  });
+
+  const syncDebugConfirm = () => {
+    const busy = Boolean(state.debugStatus?.session);
+    const unavailable = state.debugStatus?.available === false;
+    elements.startDebugButton.disabled =
+      !elements.debugConfirmed.checked || busy || unavailable;
+  };
+  elements.debugConfirmed.addEventListener("change", syncDebugConfirm);
+  syncDebugConfirm();
+  elements.startDebugButton.addEventListener("click", startDebug);
+  elements.updateDebugButton.addEventListener("click", updateDebugSession);
+  elements.stopDebugButton.addEventListener("click", stopDebug);
   elements.reconnectAfterSaveButton.addEventListener("click", reconnect);
+
+  elements.ledgerForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    loadLedger({ notify: true, reset: true });
+  });
+  elements.ledgerNextButton.addEventListener("click", ledgerNextPage);
+  elements.ledgerPrevButton.addEventListener("click", ledgerPreviousPage);
+  elements.ledgerRefreshButton.addEventListener("click", () => {
+    loadLedger({ notify: true });
+  });
+  elements.exportLedgerButton.addEventListener("click", exportLedger);
+
+  elements.refreshBackupsButton.addEventListener("click", () => {
+    loadBackups({ notify: true });
+  });
+  elements.requestBackupButton.addEventListener("click", requestBackup);
+  elements.uploadBackupButton.addEventListener("click", uploadBackupResource);
+  elements.backupUploadFiles.addEventListener("change", () => {
+    uploadBackupResource();
+  });
+  elements.validateRestoreButton.addEventListener("click", validateRestoreResource);
 
   elements.refreshStatusButton.addEventListener("click", () => {
     loadStatus({ notify: true });
   });
   elements.reconnectButton.addEventListener("click", reconnect);
-  elements.exportButton.addEventListener("click", exportData);
-  elements.backupButton.addEventListener("click", backupData);
-  elements.importFile.addEventListener("change", () => {
-    importData(elements.importFile.files?.[0]);
-  });
 }
 
 async function initialize() {
   state.token = resolveConsoleToken();
   state.authInvalid = !state.token;
   bindEvents();
-  initializeSpeechInput();
-  renderAttachments();
-  renderChat();
   renderMemories();
   renderStickers();
   renderStatus();
@@ -3021,7 +4125,7 @@ async function initialize() {
   clearTokenProblem();
   const statusLoaded = await loadStatus();
   if (statusLoaded || !state.authInvalid) {
-    await Promise.allSettled([loadConfig(), loadMemories()]);
+    await Promise.allSettled([loadSettings(), loadRuntime()]);
   }
 }
 

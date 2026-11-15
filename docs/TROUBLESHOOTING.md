@@ -1,6 +1,6 @@
 # 常见问题
 
-完整维护说明见 `docs/MAINTENANCE.md`。
+完整维护说明见[维护指南](MAINTENANCE.md)。阶段8已完成代码与约定隔离验收，见[阶段8记录](STAGE-8.md)；未启动正式服务。配置或调试409应刷新版本后由人决定，不自动覆盖；旧聊天/配置写/导入导出410是退役不是连接故障；恢复验证看内层result，上传过期应重传，不以HTTP成功判备份有效。后文旧界面步骤须核对，不为排障自行启动账号、切根或绕过访问拒绝。
 
 ## 端口被占用
 
@@ -34,7 +34,7 @@ Client network socket disconnected before secure TLS connection was established
 1. 关闭 VPN/代理，或把 `*.qzone.qq.com` 配为直连。
 2. `ipconfig /flushdns`。
 3. 确认 `user.qzone.qq.com` 不再解析到 `198.18.x.x`。
-4. 再重试；上次失败若记录为 `failed`，同文重试通常安全。
+4. 仅在已明确证明请求未受理时考虑重试；仅凭 `failed` 或“不可重试”标签不能推断没付费/没发送。`unknown`、已受理或在途结果不得自动重放；遇到宿主安全/访问拒绝立即停止，不换域名、代理或其他工具绕过。
 
 ## 空间发布显示 unknown
 
@@ -42,17 +42,11 @@ Client network socket disconnected before secure TLS connection was established
 
 ## 启动后没有补发空间
 
-检查：
-
-- `autonomy.enabled`、`qzone.enabled`、`qzone.autoPublish` 是否开启。
-- 是否处于演示模式、暂停、AI Key 缺失或 OneBot 未 ready。
-- `data/autonomy.json` 的 `nextAt` 是否已经过期；`quietDeferred` 为 `true` 表示正常安静时段顺延，启动不会当作补发。
-- 网页“定时空间”是否显示 `catchUp` / 逾期状态。
-- 天气失败不会阻止补发；查看终端是否有 `Autonomy weather failed`。
+阶段7起，过期旧Autonomy任务不再启动补发，这是防止过时内容或未知发送被重放的设计，不要用旧`catchUp`界面/JSON记录要求补发。只检查新鲜候选的当前开关、暂停/作息、原始source/audience、账号能力与窗口资格；配置打开也不保证必发。
 
 ## 定时空间在半夜补发
 
-这是预期行为：启动时发现已逾期会立即补发，即使处于 23–8 点安静时段。正常运行中的下一次定时仍会顺延，不会半夜发。
+不能再视为“启动忽略安静时段”的预期行为。先排查是否有未交接的旧timer、重复进程或陈旧部署，保留真实sent/unknown事实，不手工改候选为pending再试。代码修复与正式重启分开授权，排障不得自行接真实账号。
 
 ## 表情没有自动收藏
 

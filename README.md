@@ -675,6 +675,7 @@ releases/                    历史发布包
 - [阶段5记录](<docs/STAGE-5.md>)：统一 gateway、逐单元送达、撤回补正与自消息接管。
 - [阶段6记录](<docs/STAGE-6.md>)：初见、群场景、统一回访与晚安；当前进度、验证结果和限制以记录为准。
 - [阶段7记录](<docs/STAGE-7.md>)：空间、授权资源与多媒体；当前进度、合成验证与真实未验证边界以记录为准。
+- [阶段8记录](<docs/STAGE-8.md>)：九视图、配置/debug版本保护、ReadGate安全时间线、三线30min/5+day/7+month/12完整备份与隔离迁移；代码及约定隔离验收完成，未正式上线。
 - `docs/TROUBLESHOOTING.md`：常见故障排查。
 - `docs/HUMANLIKE-CHECKLIST.md`：15 项拟人化目标的代码、测试与边界验收矩阵。
 

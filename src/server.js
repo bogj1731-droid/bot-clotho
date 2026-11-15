@@ -5,17 +5,23 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { publicConfig } from "./config.js";
+import { publicConfig, ConfigVersionConflictError } from "./config.js";
 import { redactSecrets } from "./adapters/shared.js";
 import { assertRoute } from "./core/contracts.js";
 import { routeKey } from "./core/keys.js";
 import { MEMORY_TYPES } from "./store.js";
+import {
+  CONFIG_SCHEMA_VERSION,
+  configMetadata,
+  configPresets,
+} from "./console/settings.js";
+import { createConsoleView } from "./console/view.js";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PUBLIC_DIR = path.resolve(MODULE_DIR, "..", "public");
 const OWNER_ID = "local-owner";
 const MAX_JSON_BYTES = 512 * 1024;
-const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
+const MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024;
 const MAX_STICKER_UPLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES = 20 * 1024;
 const STATIC_TYPES = new Map([
@@ -67,9 +73,10 @@ function securityHeaders(contentType) {
   };
 }
 
-function sendJson(res, status, payload, extraHeaders = {}) {
+function sendJson(res, status, payload, extraHeaders = {}, { redact = true } = {}) {
   if (res.writableEnded) return;
-  const body = Buffer.from(`${JSON.stringify(redactSecrets(payload))}\n`);
+  const safePayload = redact ? redactSecrets(payload) : payload;
+  const body = Buffer.from(`${JSON.stringify(safePayload)}\n`);
   res.writeHead(status, {
     ...securityHeaders("application/json; charset=utf-8"),
     "content-length": String(body.length),
@@ -177,6 +184,10 @@ async function readJsonBody(req, limit = MAX_JSON_BYTES) {
 }
 
 async function readOptionalJsonBody(req, limit = MAX_JSON_BYTES) {
+  const length = req.headers["content-length"];
+  if ((length === undefined || length === "0") && !req.headers["transfer-encoding"]) {
+    return {};
+  }
   try {
     return await readJsonBody(req, limit);
   } catch (error) {
@@ -324,28 +335,6 @@ async function memoryScopesWithMeta(store, config) {
   return scopes;
 }
 
-function normalizeChatAttachments(value) {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 4) {
-    throw new RequestError(400, "图片附件最多 4 个", "VALIDATION_ERROR");
-  }
-  return value.map((item) => {
-    if (!plainObject(item) || item.type !== "image") {
-      throw new RequestError(400, "聊天附件只支持 image", "VALIDATION_ERROR");
-    }
-    let url;
-    try {
-      url = new URL(String(item.url));
-    } catch {
-      throw new RequestError(400, "图片 URL 无效", "VALIDATION_ERROR");
-    }
-    if (url.protocol !== "https:" || url.toString().length > 2048) {
-      throw new RequestError(400, "图片只允许 HTTPS URL", "VALIDATION_ERROR");
-    }
-    return { type: "image", url: url.toString() };
-  });
-}
-
 function normalizeHttpsImages(value, { max = 9 } = {}) {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > max) {
@@ -487,6 +476,22 @@ export function generateConsoleToken() {
   return randomBytes(32).toString("base64url");
 }
 
+/**
+ * 控制台视图抛出的是带 status/code 的 ConsoleViewError；这里只做形状转换，
+ * 不把未知异常伪装成 4xx。
+ */
+function toRequestError(error) {
+  if (
+    error &&
+    Number.isInteger(error.status) &&
+    typeof error.code === "string" &&
+    typeof error.message === "string"
+  ) {
+    return new RequestError(error.status, error.message, error.code);
+  }
+  return error;
+}
+
 export function createWebServer({
   root,
   stateRoot = root,
@@ -496,7 +501,6 @@ export function createWebServer({
   saveConfig,
   store,
   engine,
-  chatService = null,
   adapters = {},
   qzone,
   qzoneComments,
@@ -508,6 +512,12 @@ export function createWebServer({
   configChanged,
   governance = null,
   debugSessions = null,
+  rhythm = null,
+  budget = null,
+  actions = null,
+  readGate = null,
+  storage = null,
+  backupManager = null,
   logger = console,
 } = {}) {
   if (typeof root !== "string" || !root) throw new TypeError("root is required");
@@ -533,6 +543,32 @@ export function createWebServer({
   ) {
     throw new TypeError("debugSessions must provide start/status");
   }
+
+  const extensionSources = Object.fromEntries(
+    Object.entries({ qzone, qzoneComments, stickers, autonomy, reconnect }).filter(
+      ([, value]) => value !== undefined && value !== null,
+    ),
+  );
+  const consoleView = createConsoleView({
+    getConfig,
+    storage,
+    ledger: store?.ledger ?? null,
+    readGate,
+    restoreGate: governance?.gate ?? null,
+    rhythm,
+    budget,
+    actions,
+    debugSessions,
+    backupManager,
+    extensions: extensionSources,
+  });
+
+  const requireBackupManager = () => {
+    if (!backupManager) {
+      throw new RequestError(503, "备份模块不可用", "BACKUP_UNAVAILABLE");
+    }
+    return backupManager;
+  };
 
   async function handleGovernanceApi(req, res, route, requestUrl) {
     if (!governance) {
@@ -779,6 +815,7 @@ export function createWebServer({
 
   const debugErrorStatus = (code) => {
     if (code === "SESSION_NOT_FOUND") return 404;
+    if (code === "VERSION_CONFLICT") return 409;
     if (["SESSION_ACTIVE", "SESSION_BUSY", "SESSION_EXPIRED", "INVALIDATION_FAILED"].includes(code)) {
       return 409;
     }
@@ -1036,6 +1073,13 @@ export function createWebServer({
         if (!plainObject(body)) {
           throw new RequestError(400, "debug 启动请求必须是对象", "VALIDATION_ERROR");
         }
+        if (body.confirmed !== true) {
+          throw new RequestError(
+            400,
+            "启动调试会话需要显式确认",
+            "CONFIRMATION_REQUIRED",
+          );
+        }
         const result = await requireDebugSessions().start({
           scope: debugScopeFrom(body),
           durationMinutes: body.durationMinutes,
@@ -1077,7 +1121,14 @@ export function createWebServer({
         if (!plainObject(body)) {
           throw new RequestError(400, "debug 更新请求必须是对象", "VALIDATION_ERROR");
         }
-        const changes = {};
+        if (!Number.isInteger(body.expectedVersion) || body.expectedVersion < 1) {
+          throw new RequestError(
+            400,
+            "debug 更新必须携带正整数 expectedVersion",
+            "VALIDATION_ERROR",
+          );
+        }
+        const changes = { expectedVersion: body.expectedVersion };
         for (const key of ["overrides", "ignoreCost", "durationMinutes"]) {
           if (Object.hasOwn(body, key)) changes[key] = body[key];
         }
@@ -1091,7 +1142,33 @@ export function createWebServer({
         return;
       }
 
-      if (route === "/api/config" && req.method === "POST") {
+      if (route === "/api/runtime" && req.method === "GET") {
+        sendJson(res, 200, await consoleView.runtime());
+        return;
+      }
+
+      if (route === "/api/settings" && req.method === "GET") {
+        const config = await getConfig();
+        // metadata.secret 是布尔可见性标记，不是秘密值；此响应只含公开配置与
+        // 静态元数据，跳过按键名脱敏，避免把 secret 标记本身替换成 [redacted]。
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            schemaVersion: CONFIG_SCHEMA_VERSION,
+            version: config.version,
+            config: publicConfig(config),
+            metadata: configMetadata(),
+            presets: configPresets(),
+          },
+          {},
+          { redact: false },
+        );
+        return;
+      }
+
+      if (route === "/api/settings" && req.method === "PATCH") {
         if (await debugIsActive()) {
           throw new RequestError(
             409,
@@ -1099,140 +1176,154 @@ export function createWebServer({
             "DEBUG_CONFIG_LOCKED",
           );
         }
-        const patch = await readJsonBody(req);
-        if (!plainObject(patch)) {
-          throw new RequestError(400, "配置更新必须是对象", "VALIDATION_ERROR");
+        const body = await readJsonBody(req);
+        if (!plainObject(body)) {
+          throw new RequestError(400, "配置更新请求必须是对象", "VALIDATION_ERROR");
         }
-        const saved = await saveConfig(stateRoot, patch);
+        if (!Number.isInteger(body.expectedVersion) || body.expectedVersion < 1) {
+          throw new RequestError(
+            400,
+            "expectedVersion 必须是正整数",
+            "VALIDATION_ERROR",
+          );
+        }
+        if (!plainObject(body.patch)) {
+          throw new RequestError(400, "patch 必须是对象", "VALIDATION_ERROR");
+        }
+        if (
+          Object.hasOwn(body.patch, "version") ||
+          Object.hasOwn(body.patch, "schemaVersion")
+        ) {
+          throw new RequestError(
+            400,
+            "patch 不能覆盖版本元数据",
+            "RESERVED_FIELD",
+          );
+        }
+        let saved;
+        try {
+          saved = await saveConfig(stateRoot, body.patch, {
+            expectedVersion: body.expectedVersion,
+          });
+        } catch (error) {
+          if (error instanceof ConfigVersionConflictError) {
+            throw new RequestError(409, error.message, "VERSION_CONFLICT");
+          }
+          if (error instanceof TypeError) {
+            throw new RequestError(400, error.message, "VALIDATION_ERROR");
+          }
+          throw error;
+        }
         await configChanged?.(saved);
         sendJson(res, 200, {
           ok: true,
+          version: saved.version,
           config: publicConfig(saved),
+          effectiveAt: new Date().toISOString(),
           transportRestartRequired:
-            Object.hasOwn(patch, "qq") || Object.hasOwn(patch, "onebot"),
+            Object.hasOwn(body.patch, "qq") || Object.hasOwn(body.patch, "onebot"),
         });
         return;
       }
 
-      if (route === "/api/chat" && req.method === "POST") {
+      if (route === "/api/console" && req.method === "GET") {
+        sendJson(res, 200, { ok: true, sections: await consoleView.sections() });
+        return;
+      }
+
+      if (
+        (route === "/api/ledger" || route === "/api/ledger/export") &&
+        req.method === "GET"
+      ) {
+        const query = {
+          routeId: requestUrl.searchParams.get("routeId") ?? undefined,
+          userId: requestUrl.searchParams.get("userId") ?? undefined,
+          from: requestUrl.searchParams.get("from") ?? undefined,
+          to: requestUrl.searchParams.get("to") ?? undefined,
+          cursor: requestUrl.searchParams.get("cursor") ?? undefined,
+          limit: requestUrl.searchParams.get("limit") ?? undefined,
+        };
+        try {
+          const page =
+            route === "/api/ledger/export"
+              ? await consoleView.ledgerExport(query)
+              : await consoleView.ledgerPage(query);
+          sendJson(res, 200, { ok: true, ...page });
+        } catch (error) {
+          throw toRequestError(error);
+        }
+        return;
+      }
+
+      if (route === "/api/backups" && req.method === "GET") {
+        const manager = requireBackupManager();
+        const status = await manager.status();
+        sendJson(res, 200, { ok: true, ...(plainObject(status) ? status : {}) });
+        return;
+      }
+
+      if (route === "/api/backup" && req.method === "POST") {
+        const manager = requireBackupManager();
+        const body = await readOptionalJsonBody(req);
+        if (!plainObject(body)) {
+          throw new RequestError(400, "备份请求必须是对象", "VALIDATION_ERROR");
+        }
+        if (body.kind !== undefined && body.kind !== "manual") {
+          throw new RequestError(400, "只支持手动备份 kind=manual", "VALIDATION_ERROR");
+        }
+        const result = await manager.request({ kind: "manual" });
+        sendJson(res, 202, { ok: true, ...(plainObject(result) ? result : {}) });
+        return;
+      }
+
+      if (route === "/api/backup/uploads" && req.method === "POST") {
+        const manager = requireBackupManager();
+        if (typeof manager.upload !== "function") {
+          throw new RequestError(503, "备份上传不可用", "BACKUP_UNAVAILABLE");
+        }
+        const body = await readJsonBody(req, MAX_BACKUP_UPLOAD_BYTES);
+        if (!plainObject(body) || !Array.isArray(body.files) || body.files.length === 0) {
+          throw new RequestError(400, "files 必须是非空数组", "VALIDATION_ERROR");
+        }
+        const result = await manager.upload({ files: body.files });
+        if (!plainObject(result) || typeof result.resourceId !== "string" || !result.resourceId) {
+          throw new RequestError(500, "备份上传返回无效资源 ID", "BACKUP_INVALID_RESULT");
+        }
+        sendJson(res, 200, { ok: true, resourceId: result.resourceId });
+        return;
+      }
+
+      if (route === "/api/restore/validate" && req.method === "POST") {
+        const manager = requireBackupManager();
+        if (typeof manager.validate !== "function") {
+          throw new RequestError(503, "备份校验不可用", "BACKUP_UNAVAILABLE");
+        }
         const body = await readJsonBody(req);
         if (!plainObject(body)) {
-          throw new RequestError(400, "聊天请求格式错误", "VALIDATION_ERROR");
+          throw new RequestError(400, "恢复校验请求必须是对象", "VALIDATION_ERROR");
         }
-        const text = requiredText(body.text, "消息");
-        const attachments = normalizeChatAttachments(body.attachments);
-        if (chatService) {
-          const prepared = await chatService.prepare({
-            id: randomUUID(),
-            text,
-            attachments,
-          });
-          if (res.destroyed || res.writableEnded) return;
-          if (typeof prepared.deliver === "function") {
-            // 本机响应的物理写出发送与 gateway 记录同一条事实：
-            // sendJson 真正 finish 后才 recordSent；写出前断开记为未执行，
-            // 写出后断开记为 unknown，均不提交 assistant 历史。
-            let written = false;
-            let outcome;
-            try {
-              outcome = await prepared.deliver(async (payload) => {
-                if (res.destroyed || res.writableEnded) {
-                  const error = new Error("本机响应在写出前已断开");
-                  error.code = "LOCAL_RESPONSE_CLOSED";
-                  error.confirmedNotExecuted = true;
-                  throw error;
-                }
-                let settleResponse;
-                const responseSettled = new Promise((resolve) => {
-                  settleResponse = resolve;
-                });
-                const onFinish = () => settleResponse(true);
-                const onUnfinished = () => settleResponse(false);
-                res.once("finish", onFinish);
-                res.once("close", onUnfinished);
-                res.once("error", onUnfinished);
-                try {
-                  sendJson(res, 200, redactSecrets(payload));
-                } catch (error) {
-                  res.off("finish", onFinish);
-                  res.off("close", onUnfinished);
-                  res.off("error", onUnfinished);
-                  if (!res.headersSent) error.confirmedNotExecuted = true;
-                  else error.dispatched = true;
-                  throw error;
-                }
-                written = true;
-                const delivered = await responseSettled;
-                res.off("finish", onFinish);
-                res.off("close", onUnfinished);
-                res.off("error", onUnfinished);
-                if (!delivered) {
-                  const error = new Error("本机响应未完成写出");
-                  error.code = "LOCAL_RESPONSE_CLOSED";
-                  error.dispatched = true;
-                  throw error;
-                }
-                return { message_id: null };
-              });
-            } catch (error) {
-              if (written || res.headersSent || res.destroyed || res.writableEnded) {
-                return;
-              }
-              throw error;
-            }
-            if (outcome?.status === "sent" || written) return;
-            if (!res.headersSent && !res.destroyed && !res.writableEnded) {
-              // gateway 在写出前抑制（例如暂停/计划过期）：仍给客户端一个
-              // 明确的空回复，不把未发送内容伪装成已发送。
-              sendJson(res, 200, redactSecrets({
-                ...prepared.payload,
-                text: "",
-                suppressed: true,
-                ...(outcome?.reason ? { reason: outcome.reason } : {}),
-              }));
-            }
-            return;
-          }
-          // 只有响应真正写出（finish）后才提交 recordSent/历史；
-          // 客户端在生成期间断开时 close/error 先于 finish，不记录为已发送。
-          let settleResponse;
-          const responseSettled = new Promise((resolve) => {
-            settleResponse = resolve;
-          });
-          const onFinish = () => settleResponse(true);
-          const onUnfinished = () => settleResponse(false);
-          res.once("finish", onFinish);
-          res.once("close", onUnfinished);
-          res.once("error", onUnfinished);
-          try {
-            sendJson(res, 200, redactSecrets(prepared.payload));
-          } catch (error) {
-            res.off("finish", onFinish);
-            res.off("close", onUnfinished);
-            res.off("error", onUnfinished);
-            throw error;
-          }
-          const delivered = await responseSettled;
-          res.off("finish", onFinish);
-          res.off("close", onUnfinished);
-          res.off("error", onUnfinished);
-          if (delivered && typeof prepared.finalize === "function") {
-            await prepared.finalize();
-          }
-          return;
-        }
-        const result = await engine.handle({
-          id: randomUUID(),
-          channel: "local",
-          userId: OWNER_ID,
-          scope: "private",
-          conversationId: OWNER_ID,
-          text,
-          attachments,
-          timestamp: Date.now(),
-        });
-        sendJson(res, 200, redactSecrets(result));
+        const resourceId = requiredText(body.resourceId, "resourceId", 200);
+        const result = await manager.validate({ resourceId });
+        sendJson(res, 200, { ok: true, result: result ?? null });
         return;
+      }
+
+      if (route === "/api/config" && req.method === "POST") {
+        req.resume();
+        throw new RequestError(
+          410,
+          "旧配置写入入口已退役，请使用 PATCH /api/settings",
+          "ENDPOINT_RETIRED",
+        );
+      }
+
+      if (route === "/api/chat" && req.method === "POST") {
+        req.resume();
+        throw new RequestError(
+          410,
+          "本机网页聊天入口已退役",
+          "ENDPOINT_RETIRED",
+        );
       }
 
       if (route === "/api/memories" && req.method === "GET") {
@@ -1328,27 +1419,20 @@ export function createWebServer({
       }
 
       if (route === "/api/export" && req.method === "GET") {
-        const data = await store.exportData();
-        sendJson(res, 200, data, {
-          "content-disposition": 'attachment; filename="xiaoyu-export.json"',
-        });
-        return;
+        throw new RequestError(
+          410,
+          "旧导出入口已退役，请使用 /api/ledger/export 与备份服务",
+          "ENDPOINT_RETIRED",
+        );
       }
 
       if (route === "/api/import" && req.method === "POST") {
-        const body = await readJsonBody(req, MAX_IMPORT_BYTES);
-        const imported = plainObject(body) && plainObject(body.data) ? body.data : body;
-        const result = await store.importData(imported);
-        await conversationState?.resetAll?.();
-        await userUnderstanding?.resetAll?.();
-        sendJson(res, 200, { ok: true, ...result });
-        return;
-      }
-
-      if (route === "/api/backup" && req.method === "POST") {
-        const backupPath = await store.backup();
-        sendJson(res, 200, { ok: true, backupPath });
-        return;
+        req.resume();
+        throw new RequestError(
+          410,
+          "旧导入入口已退役，请使用隔离迁移 CLI",
+          "ENDPOINT_RETIRED",
+        );
       }
 
       if (route === "/api/qzone/comments/status" && req.method === "GET") {

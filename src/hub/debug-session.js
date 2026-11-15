@@ -350,11 +350,11 @@ export class DebugSessionService {
    * 后才启用新版本。范围不可通过 update 修改。
    *
    * @param {string} sessionId
-   * @param {{overrides?: object, ignoreCost?: boolean, durationMinutes?: number}} [changes]
+   * @param {{overrides?: object, ignoreCost?: boolean, durationMinutes?: number, expectedVersion?: number}} [changes]
    */
   async update(
     sessionId,
-    { overrides, ignoreCost, durationMinutes } = {},
+    { overrides, ignoreCost, durationMinutes, expectedVersion } = {},
   ) {
     if (!isNonEmptyString(sessionId)) {
       return fail("INVALID_SESSION_ID", "sessionId 必须是非空字符串");
@@ -366,6 +366,18 @@ export class DebugSessionService {
     const current = this.#session;
     if (current === null || current.sessionId !== sessionId) {
       return fail("SESSION_NOT_FOUND", "没有匹配的活动调试会话");
+    }
+    if (
+      expectedVersion !== undefined &&
+      (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)
+    ) {
+      return fail("INVALID_EXPECTED_VERSION", "expectedVersion 必须是正整数");
+    }
+    if (expectedVersion !== undefined && expectedVersion !== current.version) {
+      return fail(
+        "VERSION_CONFLICT",
+        `调试会话版本已变化：期望 ${expectedVersion}，当前 ${current.version}`,
+      );
     }
 
     let nextOverrides = current.overrides;

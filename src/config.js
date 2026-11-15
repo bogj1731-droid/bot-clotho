@@ -160,6 +160,8 @@ export const userUnderstandingDefaults = Object.freeze({
 });
 
 export const defaultConfig = deepFreeze({
+  // 配置修订号：每次经 saveConfig 持久化 +1，用于 PATCH 的乐观并发控制。
+  version: 1,
   port: 3210,
   inputDelayMs: 2000,
   maxToolCallsPerTurn: 6,
@@ -205,6 +207,16 @@ export const defaultConfig = deepFreeze({
       },
       models: {},
     },
+  },
+  // 阶段8三线自动备份。interval 线每 intervalMinutes 一次；daily/monthly
+  // 分别按本地自然日 00:00、每月 1 日 00:00 触发，各自独立保留。
+  backup: {
+    enabled: true,
+    timezone: "Asia/Shanghai",
+    intervalMinutes: 30,
+    intervalKeep: 5,
+    dailyKeep: 7,
+    monthlyKeep: 12,
   },
   qq: {
     enabled: false,
@@ -1019,8 +1031,38 @@ function validateMediaGeneration(config) {
   return media;
 }
 
+function validateBackup(backup) {
+  if (!isPlainObject(backup)) throw new TypeError("backup 必须是对象");
+  if (typeof backup.enabled !== "boolean") {
+    throw new TypeError("backup.enabled 必须是布尔值");
+  }
+  if (typeof backup.timezone !== "string" || !backup.timezone.trim()) {
+    throw new TypeError("backup.timezone 必须是非空字符串");
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: backup.timezone }).format();
+  } catch {
+    throw new TypeError("backup.timezone 必须是有效 IANA 时区");
+  }
+  for (const [key, min, max] of [
+    ["intervalMinutes", 1, 1440],
+    ["intervalKeep", 1, 10000],
+    ["dailyKeep", 1, 10000],
+    ["monthlyKeep", 1, 10000],
+  ]) {
+    if (
+      !Number.isInteger(backup[key]) ||
+      backup[key] < min ||
+      backup[key] > max
+    ) {
+      throw new TypeError(`backup.${key} 必须是 ${min}..${max} 的整数`);
+    }
+  }
+}
+
 function validateConfig(config) {
   for (const key of [
+    "version",
     "port",
     "inputDelayMs",
     "maxToolCallsPerTurn",
@@ -1052,9 +1094,14 @@ function validateConfig(config) {
     "identityLinks",
     "access",
     "friendRequests",
+    "backup",
   ]) {
     if (!(key in config)) throw new TypeError(`配置缺少 ${key}`);
   }
+  if (!Number.isInteger(config.version) || config.version < 1) {
+    throw new TypeError("version 必须是正整数");
+  }
+  validateBackup(config.backup);
   if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
     throw new TypeError("port 必须是 1..65535 的整数");
   }
@@ -1683,14 +1730,34 @@ export async function loadConfig(root) {
   return readConfig(path.resolve(root));
 }
 
-export async function saveConfig(root, patch) {
+export class ConfigVersionConflictError extends Error {
+  constructor(expectedVersion, actualVersion) {
+    super(`配置版本冲突：期望 ${expectedVersion}，当前 ${actualVersion}`);
+    this.name = "ConfigVersionConflictError";
+    this.code = "VERSION_CONFLICT";
+    this.expectedVersion = expectedVersion;
+    this.actualVersion = actualVersion;
+  }
+}
+
+export async function saveConfig(root, patch, { expectedVersion } = {}) {
   if (!isPlainObject(patch)) throw new TypeError("配置更新必须是对象");
+  if (
+    expectedVersion !== undefined &&
+    (!Number.isInteger(expectedVersion) || expectedVersion < 1)
+  ) {
+    throw new TypeError("expectedVersion 必须是正整数");
+  }
   const resolvedRoot = path.resolve(root);
   const operation = async () => {
     const previous = await readConfig(resolvedRoot);
-    const next = validateConfig(
-      preserveBlankSecrets(deepMerge(previous, patch), previous),
-    );
+    if (expectedVersion !== undefined && previous.version !== expectedVersion) {
+      throw new ConfigVersionConflictError(expectedVersion, previous.version);
+    }
+    const { version: _ignoredVersion, ...patchWithoutVersion } = patch;
+    const candidate = deepMerge(previous, patchWithoutVersion);
+    candidate.version = previous.version + 1;
+    const next = validateConfig(preserveBlankSecrets(candidate, previous));
     await atomicWrite(configPath(resolvedRoot), `${JSON.stringify(next, null, 2)}\n`);
     return next;
   };
