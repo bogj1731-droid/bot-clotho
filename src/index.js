@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { OneBotAdapter } from "./adapters/onebot.js";
+import { createBridgeManager } from "./bridges/manager.js";
 import { QQAdapter } from "./adapters/qq.js";
 import { chat as aiChat } from "./ai.js";
 import { Autonomy } from "./autonomy.js";
@@ -1520,12 +1520,15 @@ async function main() {
     return { allowed: true, reason: "governed" };
   };
   const qq = new QQAdapter({ getConfig, logger, guardSend: sendGuard });
-  const onebot = new OneBotAdapter({
+  // 唯一 OneBot 传输由 BridgeManager 持有；旧 config.onebot 在这里投影为
+  // legacy-napcat 实例，其余消费者继续拿同一个 adapter，避免第二客户端/第二权威。
+  const bridges = createBridgeManager({
     getConfig,
     logger,
     guardSend: sendGuard,
     guardAction: actionGuard,
   });
+  const onebot = bridges.primary;
   // 空间/定时工作没有入站事件，只能使用真实 bot 账号构造的合法 qzone route；
   // selfId 在 OneBot 连接/首事件后才可用，未连接时保留空字段由 facade 明确 skip。
   const botRoute = {
@@ -1556,7 +1559,7 @@ async function main() {
     activity: stage3Activity,
     isRouteBlocked: (routeId) => hub.isRouteBlocked(routeId) === true,
     isPlatformReady: (route) => {
-      if (route?.platform === "onebot") return onebot.status().ready === true;
+      if (route?.platform === "onebot") return bridges.status().ready === true;
       return true;
     },
     isRestoreReady: () => gate.isBusinessReadEnabled() === true,
@@ -2527,9 +2530,9 @@ async function main() {
     }
   }
 
-  async function startAdapter(adapter, name) {
+  async function startAdapter(adapter, name, eventAdapter = adapter) {
     try {
-      await adapter.start((event) => receive(adapter, event));
+      await adapter.start((event) => receive(eventAdapter, event));
     } catch (error) {
       safeLog(logger, "error", `${name} adapter failed to start`, error);
     }
@@ -2537,10 +2540,10 @@ async function main() {
 
   async function reconnect() {
     typing.stopAll();
-    await Promise.allSettled([qq.stop(), onebot.stop()]);
+    await Promise.allSettled([qq.stop(), bridges.stop()]);
     const results = await Promise.allSettled([
       qq.start((event) => receive(qq, event)),
-      onebot.start((event) => receive(onebot, event)),
+      bridges.start((event) => receive(onebot, event)),
     ]);
     const errors = results
       .map((result, index) =>
@@ -2553,7 +2556,7 @@ async function main() {
       status: errors.length ? "partial" : "ok",
       errors,
       qq: await qq.status(),
-      onebot: await onebot.status(),
+      onebot: await bridges.status(),
     };
   }
 
@@ -2595,7 +2598,7 @@ async function main() {
       saveConfig: persistConfig,
       store,
       engine: runtimeEngine,
-      adapters: { qq, onebot },
+      adapters: { qq, onebot: bridges },
       qzone,
       qzoneComments,
       autonomy,
@@ -2639,7 +2642,7 @@ async function main() {
     console.log("控制台仅监听 127.0.0.1。上面的随机令牌只保存在当前浏览器会话。");
   }
 
-  await Promise.all([startAdapter(qq, "QQ"), startAdapter(onebot, "OneBot")]);
+  await Promise.all([startAdapter(qq, "QQ"), startAdapter(bridges, "OneBot", onebot)]);
   await followUp.start();
   await scenarioScheduler.start();
   await userUnderstanding.start();
@@ -2671,7 +2674,7 @@ async function main() {
       scenarioScheduler.stop(),
       followUp.stop(),
       qq.stop(),
-      onebot.stop(),
+      bridges.stop(),
       qzone.stop(),
     ]);
     await Promise.allSettled([...inflightEvents.values()]);

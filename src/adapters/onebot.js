@@ -14,11 +14,8 @@ import {
   redactSecrets,
 } from "./shared.js";
 import { normalizeOneBotEvent, normalizeOneBotFriendRequest } from "./onebot-normalize.js";
-import {
-  interactionCapabilities,
-  supportedCapability,
-  unsupportedCapability,
-} from "./interaction-capabilities.js";
+import { interactionCapabilities, unsupportedCapability } from "./interaction-capabilities.js";
+import { napcatProfile } from "../bridges/napcat.js";
 
 const RECONNECT_DELAYS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const RATE_LIMIT_BLOCK_MS = 60_000;
@@ -39,6 +36,23 @@ const CHAT_ACTION_POLICY = new Set([
 const FRIEND_REQUEST_TTL_MS = 24 * 60 * 60 * 1_000;
 const FRIEND_REQUEST_MEMORY_LIMIT = 256;
 const RESTRICTION_RANK = { "rate-limit": 1, "permission-disabled": 2, "risk-control": 3 };
+/**
+ * 已知的 NapCat 扩展动作。非 extension 动作（OneBot 标准查询/发送）不受
+ * profile 白名单限制；未知后端不能借 call() 继承这些扩展。
+ */
+const BRIDGE_EXTENSION_ACTIONS = new Set([
+  "set_input_status",
+  "delete_msg",
+  "friend_poke",
+  "group_poke",
+  "set_msg_emoji_like",
+  "get_friend_msg_history",
+  "get_group_msg_history",
+  "send_qzone_msg",
+  "get_cookies",
+  "send_like",
+  "set_friend_add_request",
+]);
 
 export class OneBotAdapter {
   constructor({
@@ -49,6 +63,10 @@ export class OneBotAdapter {
     random = Math.random,
     guardSend = null,
     guardAction = null,
+    profile = null,
+    moduleId = null,
+    instanceId = null,
+    instanceConfig = null,
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig must be a function");
     if (guardSend !== null && typeof guardSend !== "function") {
@@ -58,6 +76,19 @@ export class OneBotAdapter {
       throw new TypeError("guardAction must be a function or null");
     }
     if (typeof socketFactory !== "function") throw new TypeError("socketFactory must be a function");
+    if (
+      profile !== null &&
+      (typeof profile !== "object" || typeof profile.interactionCapabilities !== "function")
+    ) {
+      throw new TypeError("profile must be a bridge profile object or null");
+    }
+    if (
+      instanceConfig !== null &&
+      typeof instanceConfig !== "function" &&
+      typeof instanceConfig !== "object"
+    ) {
+      throw new TypeError("instanceConfig must be an object, a function or null");
+    }
 
     this.getConfig = getConfig;
     this.logger = logger;
@@ -66,6 +97,10 @@ export class OneBotAdapter {
     this.socketFactory = socketFactory;
     this.timers = timers;
     this.random = random;
+    this.profile = profile ?? napcatProfile;
+    this.moduleId = moduleId ?? this.profile.moduleId ?? "napcat";
+    this.instanceId = instanceId ?? null;
+    this._instanceConfig = instanceConfig;
     this._running = false;
     this._state = "stopped";
     this._connected = false;
@@ -87,6 +122,15 @@ export class OneBotAdapter {
     this._blockedReason = null;
     this._blockedUntil = null;
     this._namespace = "default";
+    this._verification = {
+      required: false,
+      expectedAccountId: null,
+      state: "not-required",
+      verified: true,
+      observedAccountId: null,
+      mismatch: false,
+      error: null,
+    };
     this._epoch = randomUUID();
     this._sequence = 0;
     this._friendRequests = new Map();
@@ -94,7 +138,12 @@ export class OneBotAdapter {
   }
 
   get supportsFriendRequests() {
-    return true;
+    return this.profile?.friendRequestsSupported !== false;
+  }
+
+  /** 该实例声明的完整能力表（旧消费者仍走 interactionCapabilities）。 */
+  capabilities() {
+    return this.profile.capabilities();
   }
 
   /**
@@ -142,6 +191,8 @@ export class OneBotAdapter {
     this._clearActionBlock();
 
     const config = this._readConfig();
+    this._namespace = config.namespace;
+    this._resetVerification(config);
     if (!config.enabled) {
       this._state = "disabled";
       return;
@@ -173,6 +224,14 @@ export class OneBotAdapter {
     this._good = null;
     this._socketOpenedAt = 0;
     this._friendRequests.clear();
+    this._verification = {
+      ...this._verification,
+      state: this._verification.required ? "pending" : "not-required",
+      verified: this._verification.required !== true,
+      observedAccountId: null,
+      mismatch: false,
+      error: null,
+    };
     this._clearReconnectTimer();
     this._rejectPending(
       new AdapterError("OneBot adapter stopped", "ONEBOT_DISCONNECTED", {
@@ -227,9 +286,9 @@ export class OneBotAdapter {
   }
 
   /**
-   * 互动能力声明。全部动作由 NapCat 扩展提供，不是通用 OneBot 11 保证；
-   * typing 只在真实 NapCat 支持的单聊输入状态上声明。官方 QQ 走
-   * QQAdapter 的全量 unsupported 声明。
+   * 互动能力声明。具体声明由注入的 bridge profile 决定：默认 NapCat 保持
+   * 旧声明，未知后端只能返回 unknown/unsupported，不能继承 NapCat 扩展。
+   * 官方 QQ 走 QQAdapter 的全量 unsupported 声明。
    */
   interactionCapabilities(event) {
     if (event?.channel && event.channel !== "onebot") {
@@ -241,25 +300,7 @@ export class OneBotAdapter {
         reaction: unsupported("onebot_channel_mismatch"),
       });
     }
-    return interactionCapabilities({
-      typing: supportedCapability({
-        action: "set_input_status",
-        label: "NapCat set_input_status（仅私聊）",
-        scopes: ["private"],
-      }),
-      recall: supportedCapability({
-        action: "delete_msg",
-        label: "NapCat delete_msg",
-      }),
-      poke: supportedCapability({
-        action: "friend_poke/group_poke",
-        label: "NapCat friend_poke / group_poke",
-      }),
-      reaction: supportedCapability({
-        action: "set_msg_emoji_like",
-        label: "NapCat set_msg_emoji_like",
-      }),
-    });
+    return this.profile.interactionCapabilities(event);
   }
 
   /**
@@ -279,6 +320,13 @@ export class OneBotAdapter {
         { category: "unsupported" },
       );
     }
+    if (!this.recallCapability(event).supported) {
+      throw new AdapterError(
+        "OneBot recall is not supported by this bridge profile",
+        "ONEBOT_RECALL_UNSUPPORTED",
+        { category: "unsupported" },
+      );
+    }
     const raw = String(messageId ?? "").trim();
     if (!raw) {
       throw new AdapterError("OneBot recall needs a message id", "ONEBOT_RECALL_ID_INVALID", {
@@ -293,6 +341,9 @@ export class OneBotAdapter {
   async setInputStatus(event) {
     if (!event || event.scope !== "private") return { status: "skipped" };
     if (event.channel && event.channel !== "onebot") return { status: "skipped" };
+    if (!this.interactionCapabilities(event).typing.supported) {
+      return { status: "unsupported" };
+    }
     const policy = normalizePolicy(this._currentPolicy());
     if (policy.paused) return { status: "paused" };
     const userId = String(event.userId ?? "").trim();
@@ -313,6 +364,13 @@ export class OneBotAdapter {
     if (!event || event.channel !== "onebot") {
       throw new AdapterError(
         "OneBot poke is not supported for this channel",
+        "ONEBOT_POKE_UNSUPPORTED",
+        { category: "unsupported" },
+      );
+    }
+    if (!this.interactionCapabilities(event).poke.supported) {
+      throw new AdapterError(
+        "OneBot poke is not supported by this bridge profile",
         "ONEBOT_POKE_UNSUPPORTED",
         { category: "unsupported" },
       );
@@ -357,6 +415,13 @@ export class OneBotAdapter {
         { category: "unsupported" },
       );
     }
+    if (!this.interactionCapabilities(event).reaction.supported) {
+      throw new AdapterError(
+        "OneBot reaction is not supported by this bridge profile",
+        "ONEBOT_REACTION_UNSUPPORTED",
+        { category: "unsupported" },
+      );
+    }
     const raw = String(messageId ?? "").trim();
     const emoji = String(emojiId ?? "").trim();
     if (!raw || !/^\d+$/.test(emoji)) {
@@ -382,6 +447,7 @@ export class OneBotAdapter {
   ) {
     if (!event || event.channel !== "onebot") return [];
     if (!["private", "group"].includes(event.scope)) return [];
+    if (this.capabilities().history.support !== "supported") return [];
     if (this._refreshRestrictionState()) return [];
 
     const currentTime = typeof now === "function" ? Number(now()) : Number(now);
@@ -525,6 +591,7 @@ export class OneBotAdapter {
         category: "validation",
       });
     }
+    this._assertProfileAction(name);
     if (this.guardAction) {
       const decision = await this.guardAction(name, params);
       if (decision === false || decision?.allowed === false) {
@@ -537,6 +604,13 @@ export class OneBotAdapter {
     }
     this._assertActionAllowed(name);
     this._assertCallPolicy(name);
+    if (!READ_ONLY_ACTIONS.has(name) && !this._accountAccessAllowed()) {
+      throw new AdapterError(
+        "OneBot account has not passed login verification; side-effect action is blocked",
+        "ONEBOT_ACCOUNT_UNVERIFIED",
+        { category: "account", retryable: true },
+      );
+    }
     if (!this._connected || !this._socket || this._socket.readyState !== 1) {
       throw new AdapterError("OneBot is not connected", "ONEBOT_DISCONNECTED", {
         category: "network",
@@ -604,7 +678,11 @@ export class OneBotAdapter {
       online: this._online,
       good: this._good,
       connected: this._connected && this._online === true,
-      ready: this._connected && this._online === true && this._good !== false,
+      ready:
+        this._connected &&
+        this._online === true &&
+        this._good !== false &&
+        this._accountAccessAllowed(),
       restricted,
       actionBlocked: restricted,
       blockedReason: restricted ? this._blockedReason : null,
@@ -612,6 +690,16 @@ export class OneBotAdapter {
       url: redactUrl(this._lastConfig?.url),
       hasToken: Boolean(this._lastConfig?.token),
       selfId: maskId(this._selfId),
+      moduleId: this.moduleId,
+      instanceId: this.instanceId,
+      account: {
+        required: this._verification.required === true,
+        verification: this._verification.state,
+        verified: this._verification.verified === true,
+        expectedId: maskId(this._verification.expectedAccountId),
+        observedId: maskId(this._verification.observedAccountId),
+        mismatch: this._verification.mismatch === true,
+      },
       reconnectAttempts: this._reconnectAttempts,
       pendingRequests: this._pending.size,
       lastEventAt: this._lastEventAt,
@@ -627,6 +715,24 @@ export class OneBotAdapter {
 
   _readConfig() {
     const config = this.getConfig() ?? {};
+    const instance =
+      typeof this._instanceConfig === "function"
+        ? this._instanceConfig(config)
+        : this._instanceConfig;
+    if (instance) {
+      const transport = instance.transport ?? {};
+      return {
+        enabled: instance.enabled === true,
+        url: String(transport.url ?? "").trim(),
+        token: String(transport.token ?? ""),
+        timeoutMs: positive(instance.timeoutMs, 10_000),
+        maxReconnectAttempts: nonNegative(instance.maxReconnectAttempts, 8),
+        botUserIds: (Array.isArray(instance.botUserIds) ? instance.botUserIds : []).map(String),
+        namespace: String(instance.namespace ?? "default"),
+        verification: normalizeVerificationConfig(instance.verification),
+        policy: config.policy ?? {},
+      };
+    }
     const onebot = config.onebot ?? {};
     return {
       enabled: onebot.enabled === true,
@@ -635,6 +741,8 @@ export class OneBotAdapter {
       timeoutMs: positive(onebot.timeoutMs, 10_000),
       maxReconnectAttempts: nonNegative(onebot.maxReconnectAttempts, 8),
       botUserIds: (Array.isArray(onebot.botUserIds) ? onebot.botUserIds : []).map(String),
+      namespace: "default",
+      verification: { required: false, expectedAccountId: null },
       policy: config.policy ?? {},
     };
   }
@@ -674,7 +782,7 @@ export class OneBotAdapter {
       this._good = null;
       this._socketOpenedAt = Date.now();
       this._state = "transport-connected";
-      this._refreshOnlineStatus().catch((error) => {
+      this._refreshOnlineStatus(generation).catch((error) => {
         this._reportError(error);
       });
     });
@@ -703,6 +811,14 @@ export class OneBotAdapter {
       this._connected = false;
       this._online = null;
       this._good = null;
+      this._verification = {
+        ...this._verification,
+        state: this._verification.required ? "pending" : "not-required",
+        verified: this._verification.required !== true,
+        observedAccountId: null,
+        mismatch: false,
+        error: null,
+      };
       if (this._socketOpenedAt > 0 && Date.now() - this._socketOpenedAt >= 5_000) {
         this._reconnectAttempts = 0;
       }
@@ -782,6 +898,11 @@ export class OneBotAdapter {
 
   async _handleEvent(payload) {
     this._selfId = String(payload.self_id ?? this._selfId ?? "");
+    // 账号未通过只读登录核验前，事实不能进入业务层；连接本身不算 ready。
+    if (!this._accountAccessAllowed()) {
+      logSafely(this.logger, "debug", "OneBot inbound fact dropped: account is not verified");
+      return;
+    }
     // Restriction gates stay transport-level: no fact is emitted while a
     // side-effect ban is active, matching the existing action-block behavior.
     if (this._refreshRestrictionState()) return;
@@ -822,6 +943,10 @@ export class OneBotAdapter {
 
   async _handleFriendRequest(payload) {
     this._selfId = String(payload.self_id ?? this._selfId ?? "");
+    if (!this._accountAccessAllowed()) {
+      logSafely(this.logger, "debug", "OneBot friend request dropped: account is not verified");
+      return;
+    }
     if (this._refreshRestrictionState()) return;
     const fact = normalizeOneBotFriendRequest(payload, {
       namespace: this._namespace,
@@ -939,15 +1064,121 @@ export class OneBotAdapter {
     return !reason;
   }
 
-  async _refreshOnlineStatus() {
+  async _refreshOnlineStatus(generation = this._generation) {
     try {
       const data = await this.call("get_status", {});
       this._applyAccountStatus(data);
     } catch (error) {
       this._online = null;
       this._good = null;
+      if (this._verification.required) this._failVerification(error);
       if (!["ONEBOT_API_ERROR", "ONEBOT_API_TIMEOUT"].includes(error?.code)) throw error;
+      return;
     }
+    if (this._verification.required) await this._verifyAccount(generation);
+  }
+
+  /**
+   * 账号核验只读：get_login_info 返回的 user_id 必须存在；配置了预期账号时
+   * 必须完全一致。核验完成前 ready=false、入站事实丢弃、非只读动作被拒绝。
+   */
+  async _verifyAccount(generation) {
+    const verification = this._verification;
+    if (!verification.required || verification.verified) return;
+    if (!this._running || generation !== this._generation) return;
+    verification.state = "verifying";
+
+    let data;
+    try {
+      data = await this.call("get_login_info", {});
+    } catch (error) {
+      if (!this._running || generation !== this._generation) return;
+      this._failVerification(error);
+      if (error?.code !== "ONEBOT_ACCOUNT_OFFLINE") {
+        this._reportError(
+          asAdapterError(error, "ONEBOT_ACCOUNT_VERIFICATION_FAILED", { category: "account" }),
+        );
+      }
+      return;
+    }
+    if (!this._running || generation !== this._generation) return;
+
+    const observed = data?.user_id;
+    if (observed === undefined || observed === null || String(observed).trim() === "") {
+      this._failVerification(
+        new AdapterError(
+          "OneBot get_login_info did not return a user id",
+          "ONEBOT_ACCOUNT_UNVERIFIED",
+          { category: "account" },
+        ),
+      );
+      if (this._verification.error) this._reportError(this._verification.error);
+      return;
+    }
+
+    verification.observedAccountId = String(observed);
+    this._selfId = verification.observedAccountId;
+    if (
+      verification.expectedAccountId &&
+      verification.observedAccountId !== verification.expectedAccountId
+    ) {
+      verification.state = "mismatch";
+      verification.mismatch = true;
+      verification.verified = false;
+      if (this._connected) this._state = "account-mismatch";
+      this._reportError(
+        new AdapterError(
+          "OneBot login account does not match the configured account binding",
+          "ONEBOT_ACCOUNT_MISMATCH",
+          { category: "account" },
+        ),
+      );
+      return;
+    }
+
+    verification.verified = true;
+    verification.state = "verified";
+    verification.error = null;
+    this._applyAccountStatus({ online: this._online, good: this._good });
+  }
+
+  _failVerification(error) {
+    const verification = this._verification;
+    if (!verification.required) return;
+    verification.state = "failed";
+    verification.verified = false;
+    verification.error = error ?? null;
+    if (this._connected && this._online !== false) {
+      this._state = "account-verification-failed";
+    }
+  }
+
+  _resetVerification(config) {
+    const required = config.verification?.required === true;
+    this._verification = {
+      required,
+      expectedAccountId: config.verification?.expectedAccountId ?? null,
+      state: required ? "pending" : "not-required",
+      verified: !required,
+      observedAccountId: null,
+      mismatch: false,
+      error: null,
+    };
+  }
+
+  _accountAccessAllowed() {
+    return this._verification.required !== true || this._verification.verified === true;
+  }
+
+  _assertProfileAction(action) {
+    if (!BRIDGE_EXTENSION_ACTIONS.has(action)) return;
+    if (typeof this.profile?.allowsAction !== "function") return;
+    if (this.profile.allowsAction(action)) return;
+    throw new AdapterError(
+      `OneBot extension action ${action} is not declared by module ${this.moduleId}`,
+      "ONEBOT_CAPABILITY_UNAVAILABLE",
+      { category: "unsupported" },
+    );
   }
 
   _applyAccountStatus(status) {
@@ -958,7 +1189,11 @@ export class OneBotAdapter {
     if (this._online === false) {
       this._state = "account-offline";
     } else if (this._online === true) {
-      this._state = this._good === false ? "account-unhealthy" : "ready";
+      if (this._verification.required && !this._verification.verified) {
+        this._state = adapterStateForVerification(this._verification.state);
+      } else {
+        this._state = this._good === false ? "account-unhealthy" : "ready";
+      }
     } else {
       this._state = "transport-connected";
     }
@@ -1203,4 +1438,19 @@ function positive(value, fallback) {
 function nonNegative(value, fallback) {
   const number = Number(value);
   return Number.isInteger(number) && number >= 0 ? number : fallback;
+}
+
+function normalizeVerificationConfig(value) {
+  if (!value || value.required !== true) {
+    return { required: false, expectedAccountId: null };
+  }
+  const raw = value.expectedAccountId;
+  const expected = raw === null || raw === undefined ? null : String(raw).trim() || null;
+  return { required: true, expectedAccountId: expected };
+}
+
+function adapterStateForVerification(state) {
+  if (state === "mismatch") return "account-mismatch";
+  if (state === "failed") return "account-verification-failed";
+  return "account-verifying";
 }

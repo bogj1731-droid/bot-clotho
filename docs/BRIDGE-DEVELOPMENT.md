@@ -1,6 +1,6 @@
 # Bridge 模块化开发方案：NapCat、LuckyLilliaBot、Lagrange
 
-> 状态：开发方案，尚未实施。日期：2026-11-16。代码核对基线：`89005996161eb4fe6fdf07b3cdc4a4f5e3885f27`。
+> 状态：开发方案；P0+P1 已实施（仅合成假 socket 验证，P0 外部版本证据仍为 unknown），P2–P6 未完成。日期：2026-11-16。代码核对基线：`89005996161eb4fe6fdf07b3cdc4a4f5e3885f27`；P1 实施基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`。
 > 本文不是安装成功证明，也不表示三个后端当前均能登录 QQ。实施与真实账号联调须另行确认。
 
 ## 1. 目标、范围与决策
@@ -378,3 +378,29 @@ createBridge({ instanceConfig, logger, guards, clock, socketFactory })
 建议开工范围先冻结 **P0 + P1 + 首个可用替代后端的 P2/P3**，随后完成 P4，避免等全部扩展成熟才恢复聊天。用户要的三个模块仍是整体目标，不能因为先接一个就把另一个悄悄取消。
 
 本文交付不自动启动实施，不自动派发编码子代理，不启动真实 QQ、不 push。下一次实施确认应明确首个替代后端优先级、基础功能范围，以及是否允许 P6 的真实最小联调。
+
+## 11. 实施进度（P0 部分证据、P1 已完成，2026-11-16）
+
+本节只记录已经发生的代码与合成验证，不改变前文方案；详细接口与交接见 `docs/BRIDGE-IMPLEMENTATION.md`。
+
+### 11.1 已完成
+
+- 新增静态 Bridge 边界：`src/bridges/contract.js`（能力三态与 profile）、`napcat.js`（保留现有 NapCat 扩展声明）、`placeholders.js`（LLBot/Lagrange 全 unknown 占位）、`registry.js`（固定三模块注册）、`manager.js`（旧 `config.onebot` 投影为唯一活动实例）。
+- `src/adapters/onebot.js` 接受可选 `profile`、`moduleId`、`instanceId`、`instanceConfig`；未注入时仍默认 NapCat profile 与旧 `config.onebot` 读取路径。传输、队列、echo、发送门与守卫未复制。
+- `src/index.js` 改为由 `createBridgeManager(...)` 产生唯一 OneBot 客户端；启动、重连、`/api/status`、shutdown 走 manager，其余业务消费者继续持有同一 adapter。
+- 旧 `platform: "onebot"`、`namespace: "default"`、route 五元组、去重键、`send_private_msg`/`send_group_msg` 与 NapCat 扩展动作保留。
+- 账号核验：management 投影的 legacy 实例要求先只读 `get_status` 再只读 `get_login_info`；核验前 `ready=false`、入站事实丢弃、非只读动作拒绝；预期账号不符进入 `account-mismatch` 且不激活。WS open 本身不等于 ready。
+- 停止/重连递增代次；旧 socket 回调按 `connectionGeneration` 忽略。发送超时保持 unknown、不自动重发；成功回执只产生一次请求。
+
+### 11.2 验证结果（仅合成假 socket）
+
+- `node --test test/bridge-p1.test.js`：6/6 通过（旧键单实例、能力不串、核验前后状态、账号不符、成功/超时不重发、旧代次隔离与 disabled）。
+- 直接受影响旧样本：`test/adapters.test.js` 23/23、`test/gateway-interactions.test.js` 3/3、`test/typing.test.js` 8/8、`test/gateway-correction.test.js` 8/8；改动文件 `node --check` 通过。
+- 未运行全量测试，不把上述子集当作全项目或真实可用证明。详见任务目录 `.harness/bridge-implementation/P0-P1/self-test.md`。
+
+### 11.3 仍未完成 / 仍为 unknown
+
+- P0 外部证据未补齐：LLBot 仓库归属与版本、Lagrange.OneBot 具体 WS 配置/版本、官方文档正文均未取到；不是“三后端 P0 全通过”。
+- P2（LLBot 基础）与 P3（Lagrange 基础）未实现：两个 profile 全部能力 unknown，registry 标记 `implemented: false`，不能作为 legacy 实例启动。
+- P4 账号所有权/人工切换/配置迁移、P5 管理 UI/CAS 接入、P6 真实账号与外发均未做；P1 只有唯一 legacy 实例，没有自动故障转移、历史回灌、同账号双活。
+- 真实 NapCat/LLBot/Lagrange 连接、登录、消息 ID 与发送回执均未验证；真实账号探测与安装不属于本阶段。
