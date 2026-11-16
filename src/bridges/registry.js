@@ -2,11 +2,13 @@
  * 静态 Bridge 模块注册表。
  *
  * 这里只登记代码里真实存在、已声明的 profile；不是插件市场，也不扫描
- * 文件系统。未实现的后端保留 unknown 占位，禁止当作 NapCat 启动。
+ * 文件系统。替代后端从 P2/P3 起注册 OneBot 11 标准 profile，但仍需显式
+ * 实例配置才能构造/启动，默认活动实例仍是 legacy NapCat。
  */
 import { MODULE_IDS } from "./contract.js";
+import { LAGRANGE_EVIDENCE, lagrangeProfile } from "./lagrange.js";
+import { LUCKYLILLIA_EVIDENCE, luckylilliaProfile } from "./luckylillia.js";
 import { napcatProfile } from "./napcat.js";
-import { lagrangeProfile, luckylilliaProfile } from "./placeholders.js";
 
 export const DEFAULT_MODULE_ID = MODULE_IDS.NAPCAT;
 
@@ -29,31 +31,23 @@ const DEFINITIONS = Object.freeze({
   [MODULE_IDS.LUCKYLILLIA]: Object.freeze({
     moduleId: MODULE_IDS.LUCKYLILLIA,
     label: "LLBot",
-    implemented: false,
+    implemented: true,
     legacy: false,
-    transport: Object.freeze({ mode: "unknown" }),
+    transport: Object.freeze({ mode: "forward-ws", authentication: "bearer" }),
     accountVerification: "required",
-    evidence: Object.freeze({
-      backendVersion: null,
-      source: "docs/BRIDGE-DEVELOPMENT.md 外部索引摘要（正文未取）",
-      verification: "unverified",
-    }),
-    note: "P1 仅 unknown 占位；连接/发送/扩展动作均未实现。",
+    evidence: Object.freeze({ ...LUCKYLILLIA_EVIDENCE }),
+    note: "P2 基础 profile：OneBot 11 标准最小集；上游版本/真实后端未验，必须显式实例配置才能启动。",
     createProfile: () => luckylilliaProfile,
   }),
   [MODULE_IDS.LAGRANGE]: Object.freeze({
     moduleId: MODULE_IDS.LAGRANGE,
     label: "Lagrange.OneBot",
-    implemented: false,
+    implemented: true,
     legacy: false,
-    transport: Object.freeze({ mode: "unknown" }),
+    transport: Object.freeze({ mode: "forward-ws", authentication: "bearer" }),
     accountVerification: "required",
-    evidence: Object.freeze({
-      backendVersion: null,
-      source: "docs/BRIDGE-DEVELOPMENT.md 外部索引摘要（正文未取）",
-      verification: "unverified",
-    }),
-    note: "P1 仅 unknown 占位；未锁定上游版本与 WS 配置。",
+    evidence: Object.freeze({ ...LAGRANGE_EVIDENCE }),
+    note: "P3 基础 profile：对接外部 OneBot 11 服务；WS 配置正文/版本未锁，必须显式实例配置才能启动。",
     createProfile: () => lagrangeProfile,
   }),
 });
@@ -86,7 +80,7 @@ export function listBridgeModules() {
   );
 }
 
-/** 内部/测试入口：取得该模块的静态 profile（占位模块也有 unknown profile）。 */
+/** 内部/测试入口：取得该模块的静态 profile。 */
 export function createBridgeProfileFor(moduleId) {
   const definition = DEFINITIONS[String(moduleId)];
   if (!definition) throw new TypeError(`未知 Bridge moduleId：${moduleId}`);

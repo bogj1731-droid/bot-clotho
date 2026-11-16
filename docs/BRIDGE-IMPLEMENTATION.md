@@ -1,7 +1,9 @@
 # Bridge P1 实现与交接
 
-> 状态：P1 已实现并经合成假 socket 验证；P0 外部证据仍不完整，P2–P6 未完成。日期：2026-11-16。基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`。
+> 状态：P1 已实现并经合成假 socket 验证；P0 外部证据仍不完整，P2/P3 后续已完成
+> （见 `docs/BRIDGE-IMPLEMENTATION-P2-P3.md`），P4–P6 未完成。日期：2026-11-16。基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`。
 > 本文不是真实后端可用证明，也不改变 `docs/BRIDGE-DEVELOPMENT.md` 中批准的范围与阶段出口。
+> P2/P3 增量以 `docs/BRIDGE-IMPLEMENTATION-P2-P3.md` 为准；本文 §8 的 P2/P3 待办已被取代，P1 历史内容保留。
 
 ## 1. 本阶段做了什么
 
@@ -50,8 +52,8 @@
 - `getBridgeModule(moduleId)`：返回冻结的公开描述（含 `implemented`、`legacy`、
   `transport`、`accountVerification`、`evidence`、`note`、`capabilities`）；未知模块返回
   `null`，不降级到 NapCat。
-- `listBridgeModules()`：固定返回三个模块；当前 `implemented` 为
-  `[true, false, false]`。
+- `listBridgeModules()`：固定返回三个模块；P1 当时 `implemented` 为
+  `[true, false, false]`，P2/P3 后为 `[true, true, true]`（见 P2-P3 文档）。
 - `createBridgeProfileFor(moduleId)`：内部/测试入口，未知 moduleId 抛 `TypeError`。
 
 ### `src/bridges/manager.js`

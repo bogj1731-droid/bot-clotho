@@ -176,7 +176,7 @@ test("P1 legacy 配置仍只有单客户端、旧 route 键与旧发送动作", 
   await h.manager.stop();
 });
 
-test("P1 profile 能力不串：NapCat 旧声明保留，unknown 占位不能执行扩展动作", async () => {
+test("P1 profile 能力不串：NapCat 旧声明保留，替代后端只声明 OneBot 11 标准最小集", async () => {
   const defaultAdapter = new OneBotAdapter({
     getConfig: () => ({ onebot: { enabled: false }, policy: {} }),
     logger: quiet,
@@ -198,9 +198,11 @@ test("P1 profile 能力不串：NapCat 旧声明保留，unknown 占位不能执
   });
   assert.equal(placeholder.supportsFriendRequests, false);
   const caps = placeholder.capabilities();
-  assert.equal(caps.typing.support, "unknown");
-  assert.equal(caps.text.support, "unknown");
-  assert.match(caps.typing.reason, /luckylillia_profile_not_implemented_p1/);
+  assert.equal(caps.typing.support, "unsupported");
+  assert.equal(caps.recall.support, "unknown");
+  assert.equal(caps.text.support, "supported");
+  assert.equal(caps.image.support, "supported");
+  assert.match(caps.typing.reason, /luckylillia_typing_not_in_onebot11_standard/);
   assert.equal(
     placeholder.interactionCapabilities({ channel: "onebot" }).typing.reason,
     caps.typing.reason,
@@ -241,9 +243,9 @@ test("P1 profile 能力不串：NapCat 旧声明保留，unknown 占位不能执
   );
   assert.deepEqual(
     modules.map((item) => item.implemented),
-    [true, false, false],
+    [true, true, true],
   );
-  assert.equal(getBridgeModule("lagrange").implemented, false);
+  assert.equal(getBridgeModule("lagrange").implemented, true);
   assert.equal(getBridgeModule("unknown-backend"), null);
 });
 
