@@ -25,6 +25,7 @@ bot-clotho 把对话、来源授权、持久记忆、动作预算、媒体与控
 - [维护指南](docs/MAINTENANCE.md)：升级、备份、恢复及兼容项
 - [架构](docs/ARCHITECTURE.md) · [排障](docs/TROUBLESHOOTING.md)
 - [开发历史](docs/DEVELOPMENT-HISTORY.md)：阶段记录和实际验证边界
+- [Bridge 模块化开发方案](docs/BRIDGE-DEVELOPMENT.md)：保留 NapCat，规划 LuckyLilliaBot / Lagrange 接入、迁移步骤与分阶段验收（尚未实施）
 - [许可](docs/LICENSING.md) · [源码发布](docs/PUBLISHING.md)
 
 > 当前代码交付不等于真实账号、浏览器、模型账单或所有 NapCat 版本已验证。具体历史检查见阶段文档；不要把合成子集通过称为全量或线上成功。
