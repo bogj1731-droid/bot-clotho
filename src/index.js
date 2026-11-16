@@ -1530,20 +1530,13 @@ async function main() {
   });
   const onebot = bridges.primary;
   // 空间/定时工作没有入站事件，只能使用真实 bot 账号构造的合法 qzone route；
-  // selfId 在 OneBot 连接/首事件后才可用，未连接时保留空字段由 facade 明确 skip。
-  const botRoute = {
-    platform: "onebot",
-    namespace: "default",
-    botAccountId: "",
-    conversationType: "qzone_thread",
-    conversationId: "",
-  };
+  // managed 模式必须使用绑定的 NapCat provider route，不能从当前默认实例猜。
+  const botRoute = bridges.qzoneRoute();
   const refreshBotRoute = () => {
-    const selfId = onebot.selfId;
-    if (!selfId) return false;
-    botRoute.botAccountId = String(selfId);
-    botRoute.conversationId = String(selfId);
-    return true;
+    const route = bridges.qzoneRoute();
+    botRoute.botAccountId = route.botAccountId;
+    botRoute.conversationId = route.conversationId;
+    return Boolean(route.botAccountId);
   };
   refreshBotRoute();
   stage3State.instance = new Stage3Hub({
@@ -1559,7 +1552,7 @@ async function main() {
     activity: stage3Activity,
     isRouteBlocked: (routeId) => hub.isRouteBlocked(routeId) === true,
     isPlatformReady: (route) => {
-      if (route?.platform === "onebot") return bridges.status().ready === true;
+      if (route?.platform === "onebot") return bridges.canServe(route);
       return true;
     },
     isRestoreReady: () => gate.isBusinessReadEnabled() === true,
@@ -1672,11 +1665,12 @@ async function main() {
     return result;
   });
   const typing = new TypingIndicator({ getConfig, adapter: onebot, logger });
-  const qzoneEdge = createQzoneEdge({ onebot, logger });
+  const qzoneAdapter = bridges.qzoneAdapter();
+  const qzoneEdge = createQzoneEdge({ onebot: qzoneAdapter, logger });
   const qzoneComments = new QzoneCommentsManager({
     root: stateRoot,
     getConfig,
-    onebot,
+    onebot: qzoneAdapter,
     edge: qzoneEdge,
     chat: budgetedChat,
     stage3,
@@ -1698,7 +1692,7 @@ async function main() {
     root: stateRoot,
     getConfig,
     logger,
-    onebot,
+    onebot: qzoneAdapter,
     edge: qzoneEdge,
     stage3,
     route: botRoute,
@@ -2107,6 +2101,22 @@ async function main() {
     },
     silentMs: getConfig().inputDelayMs,
     logger,
+  });
+
+  // 人工切换 fence：只取消该真实账号尚未开始的合并批次；生成/传输中的
+  // 工作保留原 adapter/原超时/原 Hub 槽，不提前退费或改投新实例。
+  bridges.setFenceHandler(async ({ accountId, namespace }) => ({
+    cancelled: batcher.cancelAccount(accountId, { namespace }),
+  }));
+  // owner 变化（首次核验或人工切换）后，空间 Cookie 会话必须作废并按新
+  // provider 刷新 route；旧 NapCat Cookie 不会跨实例/账号继续使用。
+  bridges.setOwnerChangeHandler(() => {
+    try {
+      qzoneEdge.invalidateSession?.();
+    } catch (error) {
+      safeLog(logger, "warn", "qzone session invalidate after owner change failed", error);
+    }
+    refreshBotRoute();
   });
 
   const routeTakeover = createRouteTakeoverService({
@@ -2552,6 +2562,12 @@ async function main() {
           : null,
       )
       .filter(Boolean);
+    try {
+      qzoneEdge.invalidateSession?.();
+    } catch (error) {
+      safeLog(logger, "warn", "qzone session invalidate after reconnect failed", error);
+    }
+    refreshBotRoute();
     return {
       status: errors.length ? "partial" : "ok",
       errors,
@@ -2582,6 +2598,8 @@ async function main() {
     controller.setConfig(next);
     if (!policyOnly) {
       await qzoneScenario.reconcile();
+      await bridges.reconcile();
+      refreshBotRoute();
     }
   }
 
@@ -2643,6 +2661,7 @@ async function main() {
   }
 
   await Promise.all([startAdapter(qq, "QQ"), startAdapter(bridges, "OneBot", onebot)]);
+  refreshBotRoute();
   await followUp.start();
   await scenarioScheduler.start();
   await userUnderstanding.start();

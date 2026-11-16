@@ -229,6 +229,14 @@ export const defaultConfig = deepFreeze({
     url: "ws://127.0.0.1:3001",
     token: "",
   },
+  // P4 显式 Bridge 配置。mode 缺省/legacy 时仍只由旧 config.onebot 提供
+  // 唯一 NapCat 实例；managed 时完全忽略 config.onebot，即使 instances 为空
+  // 也不隐式回退，避免出现第二个配置权威。
+  bridges: {
+    mode: "legacy",
+    qzoneInstanceId: "",
+    instances: [],
+  },
   autonomy: {
     enabled: false,
     intervalMinutes: 240,
@@ -1060,6 +1068,124 @@ function validateBackup(backup) {
   }
 }
 
+const BRIDGE_MODULE_IDS = new Set(["napcat", "luckylillia", "lagrange"]);
+
+function validateBridges(bridges) {
+  if (!isPlainObject(bridges)) throw new TypeError("bridges 必须是对象");
+  if (!["legacy", "managed"].includes(bridges.mode)) {
+    throw new TypeError("bridges.mode 必须是 legacy 或 managed");
+  }
+  if (typeof bridges.qzoneInstanceId !== "string") {
+    throw new TypeError("bridges.qzoneInstanceId 必须是字符串");
+  }
+  if (!Array.isArray(bridges.instances)) {
+    throw new TypeError("bridges.instances 必须是数组");
+  }
+  if (bridges.instances.length > 32) {
+    throw new TypeError("bridges.instances 最多 32 个实例");
+  }
+  const ids = new Set();
+  for (const [index, item] of bridges.instances.entries()) {
+    const label = `bridges.instances[${index}]`;
+    if (!isPlainObject(item)) throw new TypeError(`${label} 必须是对象`);
+    const instanceId = String(item.instanceId ?? "").trim();
+    if (!instanceId) throw new TypeError(`${label}.instanceId 必须是非空字符串`);
+    if (ids.has(instanceId)) {
+      throw new TypeError(`${label}.instanceId 重复：${instanceId}`);
+    }
+    ids.add(instanceId);
+    const moduleId = String(item.moduleId ?? "").trim();
+    if (!BRIDGE_MODULE_IDS.has(moduleId)) {
+      throw new TypeError(
+        `${label}.moduleId 必须是 napcat、luckylillia 或 lagrange`,
+      );
+    }
+    if (item.enabled !== undefined && typeof item.enabled !== "boolean") {
+      throw new TypeError(`${label}.enabled 必须是布尔值`);
+    }
+    if (
+      item.namespace !== undefined &&
+      (typeof item.namespace !== "string" || !item.namespace.trim())
+    ) {
+      throw new TypeError(`${label}.namespace 必须是非空字符串`);
+    }
+    if (!isPlainObject(item.transport)) {
+      throw new TypeError(`${label}.transport 必须是对象`);
+    }
+    const transportMode = String(item.transport.mode ?? "forward-ws").trim();
+    if (transportMode !== "forward-ws") {
+      throw new TypeError(`${label}.transport.mode 只支持 forward-ws`);
+    }
+    if (typeof item.transport.url !== "string") {
+      throw new TypeError(`${label}.transport.url 必须是字符串`);
+    }
+    const url = item.transport.url.trim();
+    if (url) assertUrl(url, `${label}.transport.url`, ["ws:", "wss:"]);
+    if (item.enabled === true && !url) {
+      throw new TypeError(`${label}.transport.url 在启用时不能为空`);
+    }
+    if (typeof item.transport.token !== "string") {
+      throw new TypeError(`${label}.transport.token 必须是字符串`);
+    }
+    if (item.accountBinding !== undefined) {
+      if (!isPlainObject(item.accountBinding)) {
+        throw new TypeError(`${label}.accountBinding 必须是对象`);
+      }
+      if (
+        item.accountBinding.botAccountId !== undefined &&
+        typeof item.accountBinding.botAccountId !== "string"
+      ) {
+        throw new TypeError(`${label}.accountBinding.botAccountId 必须是字符串`);
+      }
+    }
+    if (item.verification !== undefined) {
+      if (!isPlainObject(item.verification)) {
+        throw new TypeError(`${label}.verification 必须是对象`);
+      }
+      if (item.verification.required === false) {
+        throw new TypeError(`${label}.verification.required 不能为 false`);
+      }
+      if (
+        item.verification.mode !== undefined &&
+        typeof item.verification.mode !== "string"
+      ) {
+        throw new TypeError(`${label}.verification.mode 必须是字符串`);
+      }
+      if (
+        item.verification.expectedAccountId !== undefined &&
+        typeof item.verification.expectedAccountId !== "string"
+      ) {
+        throw new TypeError(`${label}.verification.expectedAccountId 必须是字符串`);
+      }
+    }
+    if (
+      item.timeoutMs !== undefined &&
+      (!Number.isFinite(item.timeoutMs) || item.timeoutMs <= 0)
+    ) {
+      throw new TypeError(`${label}.timeoutMs 必须是正数`);
+    }
+    if (
+      item.maxReconnectAttempts !== undefined &&
+      (!Number.isInteger(item.maxReconnectAttempts) || item.maxReconnectAttempts < 0)
+    ) {
+      throw new TypeError(`${label}.maxReconnectAttempts 必须是非负整数`);
+    }
+    if (item.botUserIds !== undefined) {
+      assertStringArray(item.botUserIds, `${label}.botUserIds`);
+    }
+  }
+  if (bridges.qzoneInstanceId.trim()) {
+    const selected = bridges.instances.find(
+      (item) => String(item.instanceId).trim() === bridges.qzoneInstanceId.trim(),
+    );
+    if (!selected || String(selected.moduleId).trim() !== "napcat") {
+      throw new TypeError(
+        "bridges.qzoneInstanceId 必须指向一个已声明的 napcat 实例",
+      );
+    }
+  }
+}
+
 function validateConfig(config) {
   for (const key of [
     "version",
@@ -1072,6 +1198,7 @@ function validateConfig(config) {
     "ai",
     "qq",
     "onebot",
+    "bridges",
     "autonomy",
     "policy",
     "qzone",
@@ -1189,6 +1316,7 @@ function validateConfig(config) {
   if (typeof config.onebot.enabled !== "boolean" || typeof config.onebot.token !== "string") {
     throw new TypeError("onebot 配置格式不正确");
   }
+  validateBridges(config.bridges);
   if (!isPlainObject(config.autonomy)) throw new TypeError("autonomy 必须是对象");
   if (typeof config.autonomy.enabled !== "boolean") {
     throw new TypeError("autonomy.enabled 必须是布尔值");
@@ -1675,6 +1803,21 @@ function preserveBlankSecrets(next, previous) {
   if (!next.ai.apiKey.trim()) next.ai.apiKey = previous.ai.apiKey;
   if (!next.qq.secret.trim()) next.qq.secret = previous.qq.secret;
   if (!next.onebot.token.trim()) next.onebot.token = previous.onebot.token;
+  if (Array.isArray(next.bridges?.instances)) {
+    const previousInstances = Array.isArray(previous.bridges?.instances)
+      ? previous.bridges.instances
+      : [];
+    const previousById = new Map(
+      previousInstances.map((item) => [String(item?.instanceId ?? ""), item]),
+    );
+    for (const [index, item] of next.bridges.instances.entries()) {
+      if (!item?.transport || typeof item.transport.token !== "string") continue;
+      if (item.transport.token.trim()) continue;
+      const prior =
+        previousById.get(String(item.instanceId ?? "")) ?? previousInstances[index];
+      item.transport.token = String(prior?.transport?.token ?? "");
+    }
+  }
   if (!next.webSearch.apiKey.trim()) {
     next.webSearch.apiKey = previous.webSearch?.apiKey ?? "";
   }

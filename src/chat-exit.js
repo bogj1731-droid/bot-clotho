@@ -175,6 +175,29 @@ function provenanceForTermination(event, scope, at) {
   };
 }
 
+function normalizeBridgeTarget(raw) {
+  if (!isPlainObject(raw)) return null;
+  const instanceId = typeof raw.instanceId === "string" ? raw.instanceId.trim() : "";
+  const moduleId = typeof raw.moduleId === "string" ? raw.moduleId.trim() : "";
+  if (!instanceId || !moduleId) return null;
+  return {
+    instanceId,
+    moduleId,
+    namespace:
+      typeof raw.namespace === "string" && raw.namespace
+        ? raw.namespace
+        : "default",
+    accountId:
+      typeof raw.accountId === "string" && raw.accountId ? raw.accountId : null,
+    generation:
+      Number.isSafeInteger(raw.generation) && raw.generation >= 0
+        ? raw.generation
+        : null,
+    epoch: typeof raw.epoch === "string" && raw.epoch ? raw.epoch : null,
+    domain: typeof raw.domain === "string" && raw.domain ? raw.domain : null,
+  };
+}
+
 function normalizeEntry(key, raw) {
   const parts = parseKeyParts(key);
   if (!parts || !isPlainObject(raw)) {
@@ -228,6 +251,7 @@ function normalizeEntry(key, raw) {
     conversationId,
     route,
     routeId: routeIdOf(route),
+    bridgeTarget: normalizeBridgeTarget(raw.bridgeTarget),
     followUpAt,
     expiresAt,
     followUpMinutes,
@@ -441,6 +465,9 @@ export class ChatExitState {
         conversationKey,
         route,
         routeId: routeIdOf(route),
+        bridgeTarget: normalizeBridgeTarget(
+          settings.bridgeTarget ?? event.target ?? null,
+        ),
         channel: event.channel,
         scope: "private",
         userId: String(event.userId),
@@ -1298,6 +1325,7 @@ export class ChatExitManager {
         followupShouldFollowUp: declined ? false : decision.shouldFollowUp,
         lastError,
         provenance: provenanceForTermination(event, scope, at),
+        bridgeTarget: event.target ?? null,
       });
     } catch (error) {
       this._warn("记录聊天终止时间失败", error);

@@ -2,7 +2,8 @@
 
 > 状态：LLBot（P2）与 Lagrange.OneBot（P3）的 OneBot 11 标准 profile、静态注册与
 > 显式单实例构造入口已实现，仅经合成假 socket 验证；P0 外部版本/配置正文仍为
-> unknown，P4–P6 未完成。日期：2026-11-16。基线/检查点：`1829717ad585a79a8231b8e9434ff2dcad575fea`。
+> unknown，P4 代码边界后续已完成（见 `docs/BRIDGE-IMPLEMENTATION-P4.md`），P5–P6 未完成。
+> 日期：2026-11-16。基线/检查点：`1829717ad585a79a8231b8e9434ff2dcad575fea`。
 > 本文不表示替代后端当前可登录/可外发；真实连接、登录、消息 ID 与回执均未验证。
 
 ## 1. 本阶段做了什么
@@ -176,13 +177,13 @@ P4 仍需实现，且不能把上面的构造入口当成完整答案：
   两个后端的维护状态与真实登录成功率均未知。
 - 未证明任一替代后端能被本客户端成功连接；`forward-ws` + Bearer 只是批准方案
   的索引表述与代码边界。
-- 未做 P4 多实例/owner/切换/迁移，未做 P5 UI/CAS，未做 P6 真实账号与外发。
+- P4 多实例/owner/切换/迁移代码边界后续已完成，见 `docs/BRIDGE-IMPLEMENTATION-P4.md`；
+  P5 UI/CAS、P6 真实账号与外发未做。
 - 未验证跨后端 `message_id` 域、撤回/引用、好友审批、群通知逐项差异。
 - `placeholders.js` 仅为兼容 re-export；后续消费者应直接从模块文件导入。
 
 ## 7. 下一阶段入口
 
-- P4：以 `projectExplicitBridgeInstance` + 现有 `accountBinding/verification` 为基础，
-  建多实例活动所有权与人工切换；切换必须复用现有 settle/代次边界。
+- P4：已完成，入口与配置见 `docs/BRIDGE-IMPLEMENTATION-P4.md`；真实切换仍待 P6。
 - P5：在 `status().instance` 与能力表上接管理 UI/CAS；状态仍不得输出 token。
 - P6：真实后端/账号/消息/外发验收另行授权；之前只能写“合成对接通过”。

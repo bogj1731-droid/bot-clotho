@@ -16,6 +16,11 @@ import {
 import { normalizeOneBotEvent, normalizeOneBotFriendRequest } from "./onebot-normalize.js";
 import { interactionCapabilities, unsupportedCapability } from "./interaction-capabilities.js";
 import { napcatProfile } from "../bridges/napcat.js";
+import {
+  claimAccountOwner,
+  releaseAccountOwner,
+  releaseAllAccountOwners,
+} from "../bridges/account-lock.js";
 
 const RECONNECT_DELAYS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const RATE_LIMIT_BLOCK_MS = 60_000;
@@ -132,9 +137,31 @@ export class OneBotAdapter {
       error: null,
     };
     this._epoch = randomUUID();
+    this._ownerToken = randomUUID();
+    this._fenced = false;
+    this._sentMessageIds = new Set();
+    this._sentMessageOrder = [];
     this._sequence = 0;
     this._friendRequests = new Map();
     this._onFriendRequest = null;
+  }
+
+  get connectionGeneration() {
+    return this._generation;
+  }
+
+  get processEpoch() {
+    return this._epoch;
+  }
+
+  get observedAccountId() {
+    return this._verification.verified === true && this._selfId ? String(this._selfId) : null;
+  }
+
+  get accountKey() {
+    const accountId = this.observedAccountId;
+    if (!accountId) return null;
+    return `${this._namespace}:${accountId}`;
   }
 
   get supportsFriendRequests() {
@@ -189,6 +216,7 @@ export class OneBotAdapter {
     if (typeof onMessage !== "function") throw new TypeError("onMessage must be a function");
     if (this._running) return;
     this._clearActionBlock();
+    this._fenced = false;
 
     const config = this._readConfig();
     this._namespace = config.namespace;
@@ -219,11 +247,13 @@ export class OneBotAdapter {
     this._running = false;
     this._generation += 1;
     this._state = "stopped";
+    this._fenced = false;
     this._connected = false;
     this._online = null;
     this._good = null;
     this._socketOpenedAt = 0;
     this._friendRequests.clear();
+    releaseAllAccountOwners(this._ownerToken);
     this._verification = {
       ...this._verification,
       state: this._verification.required ? "pending" : "not-required",
@@ -251,12 +281,47 @@ export class OneBotAdapter {
     }
   }
 
+  /**
+   * 人工切换的旧实例围栏：拒绝新的入站、发送与扩展动作，但已经发出的 RPC
+   * 继续保留原监听/原超时，由真实回执或 unknown 结束。围栏不撤销发送事实，
+   * 也不代表传输已关闭。
+   */
+  fence() {
+    this._fenced = true;
+  }
+
+  /**
+   * 等待已发出 RPC 真实 settle（或各自原有超时）。只等待，不提前 reject、
+   * 不重发。超时返回 false 时 in-flight 仍是 unknown。
+   */
+  async drain({ timeoutMs = 15_000 } = {}) {
+    if (this._pending.size === 0) return true;
+    const limit = Math.max(0, Number(timeoutMs) || 0);
+    const startedAt = Date.now();
+    return new Promise((resolve) => {
+      const tick = () => {
+        if (this._pending.size === 0) {
+          resolve(true);
+          return;
+        }
+        if (Date.now() - startedAt >= limit) {
+          resolve(false);
+          return;
+        }
+        const timer = this.timers.setTimeout(tick, 25);
+        timer?.unref?.();
+      };
+      tick();
+    });
+  }
+
   async send(event, reply) {
     if (!event || !["private", "group"].includes(event.scope)) {
       throw new AdapterError("Invalid OneBot event", "ONEBOT_EVENT_INVALID", {
         category: "validation",
       });
     }
+    this._assertTarget(event);
     const policy = normalizePolicy(this._currentPolicy());
     if (policy.paused) {
       throw new AdapterError("OneBot policy is paused", "POLICY_PAUSED", { category: "policy" });
@@ -274,15 +339,19 @@ export class OneBotAdapter {
 
     const message = bodyFromOneBotReply(reply);
     if (event.scope === "private") {
-      return this.call("send_private_msg", {
+      const result = await this.call("send_private_msg", {
         user_id: normalizeOneBotId(event.userId),
         message,
       });
+      this._rememberSentMessageId(result);
+      return result;
     }
-    return this.call("send_group_msg", {
+    const result = await this.call("send_group_msg", {
       group_id: normalizeOneBotId(event.groupId ?? event.conversationId),
       message,
     });
+    this._rememberSentMessageId(result);
+    return result;
   }
 
   /**
@@ -313,6 +382,7 @@ export class OneBotAdapter {
 
   /** 仅撤回当前 bot 自己已发送的消息；ID 必须来自持久投递单元。 */
   async recall(event, messageId) {
+    this._assertTarget(event);
     if (event?.channel !== "onebot") {
       throw new AdapterError(
         "OneBot recall is not supported for this channel",
@@ -333,13 +403,15 @@ export class OneBotAdapter {
         category: "validation",
       });
     }
-    const numeric = /^\d+$/.test(raw) ? Number(raw) : NaN;
-    const paramsId = Number.isSafeInteger(numeric) ? numeric : raw;
+    const rawId = this._rawRecallId(raw);
+    const numeric = /^\d+$/.test(rawId) ? Number(rawId) : NaN;
+    const paramsId = Number.isSafeInteger(numeric) ? numeric : rawId;
     return this.call("delete_msg", { message_id: paramsId });
   }
 
   async setInputStatus(event) {
     if (!event || event.scope !== "private") return { status: "skipped" };
+    this._assertTarget(event);
     if (event.channel && event.channel !== "onebot") return { status: "skipped" };
     if (!this.interactionCapabilities(event).typing.supported) {
       return { status: "unsupported" };
@@ -361,6 +433,7 @@ export class OneBotAdapter {
    * 自己触发自己的循环。
    */
   async poke(event, targetId = event?.userId) {
+    this._assertTarget(event);
     if (!event || event.channel !== "onebot") {
       throw new AdapterError(
         "OneBot poke is not supported for this channel",
@@ -408,6 +481,7 @@ export class OneBotAdapter {
    * 消息，调用方不得用模型猜测的平台 ID。
    */
   async react(event, messageId, emojiId) {
+    this._assertTarget(event);
     if (!event || event.channel !== "onebot") {
       throw new AdapterError(
         "OneBot reaction is not supported for this channel",
@@ -446,6 +520,7 @@ export class OneBotAdapter {
     } = {},
   ) {
     if (!event || event.channel !== "onebot") return [];
+    this._assertTarget(event);
     if (!["private", "group"].includes(event.scope)) return [];
     if (this.capabilities().history.support !== "supported") return [];
     if (this._refreshRestrictionState()) return [];
@@ -591,6 +666,13 @@ export class OneBotAdapter {
         category: "validation",
       });
     }
+    if (this._fenced && !READ_ONLY_ACTIONS.has(name)) {
+      throw new AdapterError(
+        "OneBot instance is fenced for a manual owner switch",
+        "ONEBOT_FENCED",
+        { category: "state", retryable: false },
+      );
+    }
     this._assertProfileAction(name);
     if (this.guardAction) {
       const decision = await this.guardAction(name, params);
@@ -692,6 +774,9 @@ export class OneBotAdapter {
       selfId: maskId(this._selfId),
       moduleId: this.moduleId,
       instanceId: this.instanceId,
+      connectionGeneration: this._generation,
+      epoch: this._epoch,
+      fenced: this._fenced,
       account: {
         required: this._verification.required === true,
         verification: this._verification.state,
@@ -898,6 +983,10 @@ export class OneBotAdapter {
 
   async _handleEvent(payload) {
     this._selfId = String(payload.self_id ?? this._selfId ?? "");
+    if (this._fenced) {
+      logSafely(this.logger, "debug", "OneBot inbound fact dropped: instance is fenced");
+      return;
+    }
     // 账号未通过只读登录核验前，事实不能进入业务层；连接本身不算 ready。
     if (!this._accountAccessAllowed()) {
       logSafely(this.logger, "debug", "OneBot inbound fact dropped: account is not verified");
@@ -915,6 +1004,7 @@ export class OneBotAdapter {
       receivedAt: Date.now(),
     });
     if (!fact) return;
+    this._applyMessageDomain(fact);
     this._sequence = sequence;
     this._lastEventAt = new Date().toISOString();
 
@@ -931,6 +1021,10 @@ export class OneBotAdapter {
           : this._factLegacyEvent(fact);
     event.fact = fact;
     event.interactionEligible = interactionEligible;
+    event.target = this._targetFor(fact);
+    event.rawMessageId =
+      fact.metadata?.rawPlatformEventId ?? fact.platformEventId ?? null;
+    event.messageDomain = event.target.domain;
     if (!interactionEligible) {
       logSafely(
         this.logger,
@@ -953,6 +1047,7 @@ export class OneBotAdapter {
       receivedAt: Date.now(),
     });
     if (!fact) return;
+    fact.target = this._targetFor(fact);
     this._lastEventAt = new Date().toISOString();
     const flag = typeof payload.flag === "string" && payload.flag ? payload.flag : null;
     this._rememberFriendRequest(fact.requestId, flag);
@@ -970,6 +1065,125 @@ export class OneBotAdapter {
     while (this._friendRequests.size > FRIEND_REQUEST_MEMORY_LIMIT) {
       const oldest = this._friendRequests.keys().next().value;
       this._friendRequests.delete(oldest);
+    }
+  }
+
+  /**
+   * 新后端的稳定 ID 域：内部 dedupe/source 用带实现的域 ID，调用 OneBot API
+   * 时永远还原为 raw message_id。NapCat 保持旧 raw ID（不改旧 dedupe/history
+   * 键），其他实现才编码。连接代次不进 ID 域，重连不改变持久去重域。
+   */
+  _applyMessageDomain(fact) {
+    if (!fact || this.moduleId === "napcat") return fact;
+    const raw = fact.platformEventId;
+    if (raw === null || raw === undefined || String(raw) === "") return fact;
+    const accountId = fact.route?.botAccountId || this._selfId || "";
+    fact.metadata = {
+      ...(fact.metadata ?? {}),
+      rawPlatformEventId: String(raw),
+    };
+    fact.platformEventId = `${this.moduleId}:${accountId}:${raw}`;
+    if (fact.replyToKey !== null && fact.replyToKey !== undefined) {
+      fact.metadata.rawReplyToKey = String(fact.replyToKey);
+      fact.replyToKey = `${this.moduleId}:${accountId}:${fact.replyToKey}`;
+    }
+    return fact;
+  }
+
+  _messageDomain(accountId = this.observedAccountId) {
+    if (this.moduleId === "napcat") return "napcat";
+    return `${this.moduleId}:${accountId ?? ""}`;
+  }
+
+  _targetFor(fact) {
+    const accountId = fact?.route?.botAccountId || this.observedAccountId || null;
+    const namespace = fact?.route?.namespace || this._namespace;
+    return {
+      instanceId: this.instanceId,
+      moduleId: this.moduleId,
+      namespace,
+      accountId,
+      generation: this._generation,
+      epoch: this._epoch,
+      domain: this._messageDomain(accountId),
+    };
+  }
+
+  _assertTarget(event) {
+    if (this._fenced) {
+      throw new AdapterError(
+        "OneBot instance is fenced for a manual owner switch",
+        "ONEBOT_FENCED",
+        { category: "state", retryable: false },
+      );
+    }
+    const target = event?.target;
+    if (!target) return;
+    if (
+      target.instanceId !== this.instanceId ||
+      target.moduleId !== this.moduleId
+    ) {
+      throw new AdapterError(
+        "Bridge target belongs to another instance",
+        "ONEBOT_TARGET_MISMATCH",
+        { category: "state", retryable: false },
+      );
+    }
+    if (
+      target.generation !== this._generation ||
+      target.epoch !== this._epoch
+    ) {
+      throw new AdapterError(
+        "Bridge target is stale after reconnect or owner change",
+        "ONEBOT_TARGET_STALE",
+        { category: "state", retryable: false },
+      );
+    }
+    const observed = this.observedAccountId;
+    if (target.accountId && observed && String(target.accountId) !== String(observed)) {
+      throw new AdapterError(
+        "Bridge target account is not the verified account",
+        "ONEBOT_TARGET_MISMATCH",
+        { category: "account", retryable: false },
+      );
+    }
+  }
+
+  _rawRecallId(messageId) {
+    const value = String(messageId ?? "").trim();
+    if (this.moduleId === "napcat") {
+      if (/^(luckylillia|lagrange):/.test(value)) {
+        throw new AdapterError(
+          "Message id belongs to a different implementation and cannot be recalled via NapCat",
+          "ONEBOT_MESSAGE_ID_DOMAIN_MISMATCH",
+          { category: "unsupported" },
+        );
+      }
+      return value;
+    }
+    const accountId = this.observedAccountId ?? "";
+    const prefix = `${this.moduleId}:${accountId}:`;
+    if (value.startsWith(prefix)) {
+      const raw = value.slice(prefix.length);
+      if (raw) return raw;
+    }
+    if (this._sentMessageIds.has(value)) return value;
+    throw new AdapterError(
+      "Message id is not in this implementation/account domain or a verified sent message",
+      "ONEBOT_MESSAGE_ID_DOMAIN_MISMATCH",
+      { category: "unsupported" },
+    );
+  }
+
+  _rememberSentMessageId(result) {
+    const raw = result?.message_id ?? result?.data?.message_id;
+    if (raw === null || raw === undefined || String(raw) === "") return;
+    const value = String(raw);
+    this._sentMessageIds.add(value);
+    this._sentMessageOrder.push(value);
+    while (this._sentMessageOrder.length > 256) {
+      const oldest = this._sentMessageOrder.shift();
+      this._sentMessageIds.delete(oldest);
     }
   }
 
@@ -1125,12 +1339,32 @@ export class OneBotAdapter {
       verification.state = "mismatch";
       verification.mismatch = true;
       verification.verified = false;
+      releaseAllAccountOwners(this._ownerToken);
       if (this._connected) this._state = "account-mismatch";
       this._reportError(
         new AdapterError(
           "OneBot login account does not match the configured account binding",
           "ONEBOT_ACCOUNT_MISMATCH",
           { category: "account" },
+        ),
+      );
+      return;
+    }
+
+    releaseAllAccountOwners(this._ownerToken);
+    const claimed = claimAccountOwner(this._ownerToken, {
+      namespace: this._namespace,
+      accountId: verification.observedAccountId,
+    });
+    if (!claimed) {
+      verification.state = "account-in-use";
+      verification.verified = false;
+      if (this._connected) this._state = "account-in-use";
+      this._reportError(
+        new AdapterError(
+          "Another active bridge instance already owns this real account",
+          "ONEBOT_ACCOUNT_IN_USE",
+          { category: "account", retryable: false },
         ),
       );
       return;
@@ -1452,5 +1686,6 @@ function normalizeVerificationConfig(value) {
 function adapterStateForVerification(state) {
   if (state === "mismatch") return "account-mismatch";
   if (state === "failed") return "account-verification-failed";
+  if (state === "account-in-use") return "account-in-use";
   return "account-verifying";
 }

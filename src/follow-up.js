@@ -881,6 +881,33 @@ export class FollowUpScheduler {
     if (live.terminatedAt !== claimed.terminatedAt) {
       return { key: entry.key, status: "cancelled", reason: "state_changed" };
     }
+    // managed Bridge 的回访必须使用创建时捕获的精确实例目标。旧条目没有
+    // target，或目标实例已不在当前启用配置中，都在生成/发送前保守跳过；
+    // 不得在发送时改选当前默认实例，也不得把旧 unknown 重放到新 owner。
+    if (config?.bridges?.mode === "managed") {
+      const target = live.bridgeTarget;
+      const configured =
+        target &&
+        Array.isArray(config.bridges.instances) &&
+        config.bridges.instances.some(
+          (item) =>
+            String(item?.instanceId ?? "") === target.instanceId &&
+            item.enabled === true,
+        );
+      const reason = !target
+        ? "missing_bridge_target"
+        : configured
+          ? null
+          : "stale_bridge_target";
+      if (reason) {
+        await this.state.markFollowUpSkipped(
+          entry.key,
+          reason,
+          claimed.terminatedAt,
+        );
+        return { key: entry.key, status: "skipped", reason };
+      }
+    }
     const claimExpiry = this._expiryFor(entry, settings);
     if (claimExpiry !== null && this._now().getTime() > claimExpiry) {
       await this.state.markFollowUpExpired(
@@ -1037,6 +1064,7 @@ export class FollowUpScheduler {
       conversationId: entry.conversationId,
       text: "",
       timestamp: now.toISOString(),
+      target: live.bridgeTarget ?? entry.bridgeTarget ?? null,
       ...(route ? { fact: { route } } : {}),
     };
     const origin = scope?.origin ?? null;

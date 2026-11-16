@@ -151,11 +151,34 @@ export class QzoneWebClient {
     this.friendCache = null;
   }
 
+  _sessionScope() {
+    return typeof this.onebot.sessionScope === "function"
+      ? this.onebot.sessionScope()
+      : null;
+  }
+
+  _expectedAccountId() {
+    if (typeof this.onebot.target === "function") {
+      const target = this.onebot.target();
+      if (target?.accountId) return String(target.accountId);
+    }
+    if (this.onebot.observedAccountId) return String(this.onebot.observedAccountId);
+    if (this.onebot.selfId) return String(this.onebot.selfId);
+    return null;
+  }
+
   invalidateSession() {
     this.session = null;
+    this.friendCache = null;
   }
 
   async ensureSession({ maxAgeMs = 10 * 60_000, force = false } = {}) {
+    const scope = this._sessionScope();
+    if (this.session && this.session.scope !== scope) {
+      // 实例/连接代次/真实账号变化后，旧 Cookie 不能继续沿用。
+      this.invalidateSession();
+      force = true;
+    }
     if (
       !force &&
       this.session &&
@@ -182,12 +205,22 @@ export class QzoneWebClient {
         auth: true,
       });
     }
+    const expectedAccountId = this._expectedAccountId();
+    if (expectedAccountId && String(uin) !== String(expectedAccountId)) {
+      this.invalidateSession();
+      throw new QzoneWebError("空间 Cookie 账号与当前 Bridge owner 不一致", {
+        code: "COOKIE_ACCOUNT_MISMATCH",
+        auth: true,
+      });
+    }
     this.session = {
       uin,
       skey,
       pSkey,
       gtk: calcGtk(pSkey || skey),
       fetchedAt: this.now(),
+      scope,
+      accountId: String(uin),
       cookie: `uin=o0${uin}; skey=${skey}; p_skey=${pSkey}`,
     };
     return this.session;

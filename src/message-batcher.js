@@ -319,6 +319,32 @@ export class MessageBatcher {
     return cancelled;
   }
 
+  /**
+   * 人工切换/停用某真实账号时的 fence：取消该账号所有尚未开始的合并批次。
+   * 已经开始生成/发送的批次只中止后续步骤；真实在途结果仍由原调用方等待，
+   * 这里不重发、不迁移到新实例。
+   */
+  cancelAccount(accountId, { namespace = "default" } = {}) {
+    if (this._stopped) return 0;
+    const targetAccount = String(accountId ?? "").trim();
+    const targetNamespace = String(namespace ?? "default").trim() || "default";
+    if (!targetAccount) return 0;
+    let cancelled = 0;
+    for (const [key, state] of this._states) {
+      let route;
+      try {
+        route = JSON.parse(key);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(route) || route.length < 3) continue;
+      if (String(route[1] ?? "default") !== targetNamespace) continue;
+      if (String(route[2] ?? "") !== targetAccount) continue;
+      cancelled += this.cancelRoute(key);
+    }
+    return cancelled;
+  }
+
   stop() {
     this._stopped = true;
     for (const state of this._states.values()) {

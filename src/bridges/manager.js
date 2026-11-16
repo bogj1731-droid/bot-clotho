@@ -7,6 +7,7 @@
  */
 import { OneBotAdapter } from "../adapters/onebot.js";
 import { DEFAULT_MODULE_ID, createBridgeProfileFor, getBridgeModule } from "./registry.js";
+import { BridgeFleet } from "./fleet.js";
 
 export const LEGACY_INSTANCE_ID = "legacy-napcat";
 
@@ -147,6 +148,51 @@ export class BridgeManager {
     this.#getConfig = getConfig;
     const explicitConfig =
       instanceConfig !== null && instanceConfig !== undefined ? instanceConfig : null;
+    this._qzoneRoute = {
+      platform: "onebot",
+      namespace: "default",
+      botAccountId: "",
+      conversationType: "qzone_thread",
+      conversationId: "",
+    };
+    this._onOwnerChange = null;
+    this._onFence = null;
+
+    // managed 是配置驱动的多实例模式。只有调用方没有显式给单实例参数时才
+    // 启用；显式构造（P2/P3 测试与调用方）继续走原来的单适配器路径。
+    const currentConfig = getConfig() ?? {};
+    const managed =
+      explicitConfig === null &&
+      moduleId === null &&
+      instanceId === null &&
+      currentConfig?.bridges?.mode === "managed";
+    if (managed) {
+      this.legacy = false;
+      this.moduleId = null;
+      this.profile = null;
+      this.instanceId = null;
+      this.expectedAccountId = null;
+      this._explicitInstanceConfig = null;
+      this.adapter = null;
+      this.fleet = new BridgeFleet({
+        getConfig,
+        logger,
+        socketFactory,
+        timers,
+        random,
+        guardSend,
+        guardAction,
+        adapterFactory,
+        projectInstance: (source) =>
+          projectExplicitBridgeInstance(source, {
+            moduleId: source?.moduleId,
+            instanceId: source?.instanceId,
+          }),
+      });
+      this.primary = this.fleet;
+      return;
+    }
+
     const resolvedModuleId = String(
       moduleId ?? (explicitConfig === null ? DEFAULT_MODULE_ID : ""),
     ).trim();
@@ -202,7 +248,12 @@ export class BridgeManager {
     this.primary = this.adapter;
   }
 
-  instanceConfig() {
+  instanceConfig(instanceId = null) {
+    if (this.fleet) {
+      return instanceId
+        ? this.fleet.instanceConfig(instanceId)
+        : this.fleet.configEffective();
+    }
     if (this._explicitInstanceConfig !== null) {
       const source =
         typeof this._explicitInstanceConfig === "function"
@@ -219,22 +270,27 @@ export class BridgeManager {
   }
 
   start(onEvent) {
+    if (this.fleet) return this.fleet.start(onEvent);
     return this.adapter.start(onEvent);
   }
 
   stop() {
+    if (this.fleet) return this.fleet.stop();
     return this.adapter.stop();
   }
 
-  capabilities() {
+  capabilities(instanceId = null) {
+    if (this.fleet) return this.fleet.capabilities(instanceId);
     return this.profile.capabilities();
   }
 
-  descriptor() {
+  descriptor(instanceId = null) {
+    if (this.fleet) return this.fleet.descriptor(instanceId);
     return getBridgeModule(this.moduleId);
   }
 
   status() {
+    if (this.fleet) return this.fleet.status();
     const projected = this.instanceConfig();
     return {
       ...this.adapter.status(),
@@ -254,6 +310,86 @@ export class BridgeManager {
       },
       capabilities: this.capabilities(),
     };
+  }
+
+  async reconcile() {
+    if (this.fleet) return this.fleet.reconcile();
+    return this.status();
+  }
+
+  async startInstance(instanceId) {
+    if (!this.fleet) {
+      throw new TypeError("startInstance 只适用于 managed Bridge 配置");
+    }
+    return this.fleet.startInstance(instanceId);
+  }
+
+  async stopInstance(instanceId) {
+    if (!this.fleet) {
+      throw new TypeError("stopInstance 只适用于 managed Bridge 配置");
+    }
+    return this.fleet.stopInstance(instanceId);
+  }
+
+  async switchTo(instanceId, options = {}) {
+    if (!this.fleet) {
+      throw new TypeError("人工切换只适用于 managed Bridge 配置");
+    }
+    return this.fleet.switchTo(instanceId, options);
+  }
+
+  listInstances() {
+    return this.fleet ? this.fleet.listInstances() : [this.status()];
+  }
+
+  configEffective() {
+    return this.fleet ? this.fleet.configEffective() : this.instanceConfig();
+  }
+
+  canServe(route) {
+    if (this.fleet) return this.fleet.canServe(route);
+    if (route?.platform !== "onebot") return false;
+    const status = this.adapter.status();
+    if (!status.ready) return false;
+    const observed = this.adapter.observedAccountId;
+    if (route.botAccountId && observed && String(route.botAccountId) !== String(observed)) {
+      return false;
+    }
+    return true;
+  }
+
+  qzoneAdapter() {
+    return this.fleet ? this.fleet.qzoneAdapter() : this.adapter;
+  }
+
+  qzoneAccountId() {
+    return this.qzoneAdapter()?.selfId ?? null;
+  }
+
+  qzoneRoute() {
+    const selfId = this.qzoneAccountId();
+    this._qzoneRoute.botAccountId = selfId ? String(selfId) : "";
+    this._qzoneRoute.conversationId = selfId ? String(selfId) : "";
+    return this._qzoneRoute;
+  }
+
+  refreshQzoneRoute() {
+    return this.qzoneRoute();
+  }
+
+  setOwnerChangeHandler(handler) {
+    this._onOwnerChange = handler;
+    if (this.fleet) this.fleet.setOwnerChangeHandler(handler);
+  }
+
+  setFenceHandler(handler) {
+    this._onFence = handler;
+    if (this.fleet) this.fleet.setFenceHandler(handler);
+  }
+
+  get selfId() {
+    if (this.fleet) return this.fleet.selfId;
+    return this.adapter.selfId;
   }
 }
 

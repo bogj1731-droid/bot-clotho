@@ -1,7 +1,8 @@
 # Bridge P1 实现与交接
 
 > 状态：P1 已实现并经合成假 socket 验证；P0 外部证据仍不完整，P2/P3 后续已完成
-> （见 `docs/BRIDGE-IMPLEMENTATION-P2-P3.md`），P4–P6 未完成。日期：2026-11-16。基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`。
+> （见 `docs/BRIDGE-IMPLEMENTATION-P2-P3.md`），P4 代码边界已完成（见
+> `docs/BRIDGE-IMPLEMENTATION-P4.md`），P5/P6 未完成。日期：2026-11-16。基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`。
 > 本文不是真实后端可用证明，也不改变 `docs/BRIDGE-DEVELOPMENT.md` 中批准的范围与阶段出口。
 > P2/P3 增量以 `docs/BRIDGE-IMPLEMENTATION-P2-P3.md` 为准；本文 §8 的 P2/P3 待办已被取代，P1 历史内容保留。
 
@@ -71,6 +72,11 @@
   `status()` 在 adapter 状态上附加 `moduleId`、`instanceId`、`instance`
   （含 `legacy/enabled/namespace/accountBinding/verification`）与 `capabilities`。
 - `createBridgeManager(options)`：构造工厂。
+- P4 增量：无 `moduleId`/`instanceId`/显式 `instanceConfig` 且配置为
+  `bridges.mode="managed"` 时，manager 的 `primary` 是 `BridgeFleet`，按配置创建多个真实
+  adapter；新增 `reconcile()`、`listInstances()`、`startInstance()`、`stopInstance()`、
+  `switchTo()`、`canServe(route)`、`qzoneAdapter()`/`qzoneRoute()`、`setOwnerChangeHandler()`、
+  `setFenceHandler()`。legacy 与 P2/P3 显式单实例构造入口保持原行为。
 
 ### `src/adapters/onebot.js` 新增注入
 
@@ -87,6 +93,11 @@
 - `status()` 新增 `moduleId`、`instanceId`、`account`
   `{required,verification,verified,expectedId,observedId,mismatch}`；`expectedId/observedId`
   经 `maskId` 掩码。`ready` 还要求 `accountAccessAllowed`。
+- P4 增量：入站/好友申请附带 `target`；非 NapCat 内部 `platformEventId` 编码为
+  `${moduleId}:${accountId}:${raw}`，raw ID 另存 `metadata.rawPlatformEventId` 与
+  `event.rawMessageId`；`fence()`/`drain()` 支持人工切换先挡新工作再等真实在途结算；
+  `_sentMessageIds` 只允许撤回本连接成功发送过的 raw ID；status 增加
+  `connectionGeneration`/`epoch`/`fenced`；账号锁失败进入 `account-in-use` 且不 ready。
 
 ## 3. 装配点（`src/index.js`）
 
@@ -96,10 +107,14 @@
 - `actionGuard`、`sendGuard`、Hub、Gateway、Ingress、ReadGate 仍是唯一业务权威；Bridge 不加第二套。
 - 启动：`startAdapter(bridges, "OneBot", onebot)`，事件回调仍交给同一个 `receive(onebot, event)`。
 - 重连：先 `qq.stop()` 与 `bridges.stop()`，再 `bridges.start((event)=>receive(onebot,event))`。
-- 状态：`/api/status` 的 `adapters.onebot` 是 manager；`isPlatformReady("onebot")` 读
-  `bridges.status().ready`。管理状态不返回 token/Cookie。
+- 状态：`/api/status` 的 `adapters.onebot` 是 manager；managed 模式按 route 的
+  `bridges.canServe(route)` 判断，而不是全局一个布尔 ready。管理状态不返回 token/Cookie。
 - shutdown：`bridges.stop()`。FriendRequestService、TypingIndicator、Qzone Edge、
   QzoneComments、QzonePublisher 等继续持有同一 adapter，未另起客户端。
+- P4 增量：Qzone Edge/Comments/Publisher 持有 `bridges.qzoneAdapter()` 的受限句柄，
+  只允许空间必要的只读/空间 action，且只在当前真实账号 owner 是声明的 NapCat 实例时可用；
+  `onConfigChanged` 调用 `bridges.reconcile()`；切换 fence 取消该账号待合并批次，
+  owner 变化使旧空间会话失效；后台回访事件携带创建时 `bridgeTarget`，旧 target 不投新 owner。
 
 ## 4. 账号核验与状态语义
 
@@ -150,10 +165,15 @@
 
 - 新增 `test/bridge-p1.test.js`：6/6 通过，覆盖旧键单实例、能力不串、核验前不 ready/
   不投递/不放行、账号不符、成功与 unknown 不重发、stop→start 旧回调隔离、disabled。
-- 直接受影响旧样本：`test/adapters.test.js` 23/23、`test/gateway-interactions.test.js` 3/3、
-  `test/typing.test.js` 8/8、`test/gateway-correction.test.js` 8/8。
+- P4 新增 `test/bridge-p4.test.js`：6/6 通过，覆盖 managed 空配置不回落、同账号跨模块互斥、
+  人工切换 pending/inflight/unknown、旧 target 失效、ID 域/raw 撤回、Qzone 精确 target 与
+  Cookie 账号校验、配置校验/空 token 保留/CAS，以及 batcher 按账号 fence。
+- 直接受影响旧样本：`test/adapters.test.js` 23/23、`test/config.test.js` 8/8、
+  `test/bridge-p1.test.js` + `test/bridge-p2-p3.test.js` 11/11、直接相关 gateway/follow-up/
+  qzone 9 个文件 108 通过/0 失败/16 旧跳过、`test/message-batcher.test.js` 20/20。
 - 改动文件 `node --check` 通过；未跑全量测试，不能把子集当全项目通过。
-- 完整命令、退出码与未测项见 `.harness/bridge-implementation/P0-P1/self-test.md`。
+- 完整命令、退出码与未测项见 `.harness/bridge-implementation/P0-P1/self-test.md` 与
+  `.harness/bridge-implementation/P4/self-test.md`。
 
 ## 8. 未完成与下一阶段入口
 
@@ -162,10 +182,11 @@
   profile。占位 profile 不能直接改成 supported 来“完成”P2。
 - P3：同 P2，为 `MODULE_IDS.LAGRANGE` 增加 Lagrange.OneBot profile；不能把
   Lagrange.Core 当作 WS 服务端。
-- P4：在现有 `accountBinding`/`verification` 基础上做账号活动所有权、人工切换、
-  旧配置迁移；切换必须等 in-flight settle，unknown 不重放。
-- P5：在现有状态字段基础上接管理 UI/CAS；不要新增任意 action 调试台。
+- P4：账号活动所有权、人工切换、managed 配置与后台 target 捕获已实现；真实后端切换、
+  真实在途结算与空间 Cookie 失效仍待 P6。
+- P5：在现有状态字段基础上接管理 UI/CAS；不要新增任意 action 调试台。P4 只提供
+  `listInstances/status/configEffective/switchTo` 等管理入口，没有新增 Web 页面。
 - P6：真实后端、真实账号、真实消息与外发验收另行授权；当前所有“可用”声明仅为合成验证。
 
-未完成项：多实例、自动故障转移、历史回灌、跨后端消息 ID 映射、真实 Cookie/空间联调、
-多账号同时运行、完整 UI 与配置迁移。
+未完成项：P5 管理 UI、P6 真实联调、自动故障转移、历史回灌、跨后端消息 ID 映射、
+真实 Cookie/空间联调、多账号同时运行。

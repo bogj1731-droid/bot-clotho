@@ -1,6 +1,6 @@
 # Bridge 模块化开发方案：NapCat、LuckyLilliaBot、Lagrange
 
-> 状态：开发方案；P0 部分证据、P1–P3 已实施（仅合成假 socket 验证，P0 外部版本证据仍为 unknown），P4–P6 未完成。日期：2026-11-16。代码核对基线：`89005996161eb4fe6fdf07b3cdc4a4f5e3885f27`；P1 实施基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`；P1 检查点：`1829717ad585a79a8231b8e9434ff2dcad575fea`（P2/P3 基于该工作区实现，未提交）。
+> 状态：开发方案；P0 部分证据、P1–P4 已实施（仅合成假 socket 验证，P0 外部版本证据仍为 unknown），P5–P6 未完成。日期：2026-11-16。代码核对基线：`89005996161eb4fe6fdf07b3cdc4a4f5e3885f27`；P1 实施基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`；P1 检查点：`1829717ad585a79a8231b8e9434ff2dcad575fea`（P2/P3 基于该工作区实现，未提交）。
 > 本文不是安装成功证明，也不表示三个后端当前均能登录 QQ。实施与真实账号联调须另行确认。
 
 ## 1. 目标、范围与决策
@@ -379,7 +379,7 @@ createBridge({ instanceConfig, logger, guards, clock, socketFactory })
 
 本文交付不自动启动实施，不自动派发编码子代理，不启动真实 QQ、不 push。下一次实施确认应明确首个替代后端优先级、基础功能范围，以及是否允许 P6 的真实最小联调。
 
-## 11. 实施进度（P0 部分证据、P1–P3 已完成，2026-11-16）
+## 11. 实施进度（P0 部分证据、P1–P4 已完成，2026-11-16）
 
 本节只记录已经发生的代码与合成验证，不改变前文方案；详细接口与交接见 `docs/BRIDGE-IMPLEMENTATION.md`。
 
@@ -400,9 +400,40 @@ createBridge({ instanceConfig, logger, guards, clock, socketFactory })
 - 直接受影响旧样本：`test/adapters.test.js` 23/23、`test/gateway-interactions.test.js` 3/3、`test/typing.test.js` 8/8、`test/gateway-correction.test.js` 8/8；改动文件 `node --check` 通过。
 - 未运行全量测试，不把上述子集当作全项目或真实可用证明。详见任务目录 `.harness/bridge-implementation/P0-P1/self-test.md`。
 
-### 11.3 仍未完成 / 仍为 unknown
+### 11.3 P4 已完成（2026-11-16，仅合成假 socket）
+
+P4 代码边界已按批准范围实现，详细接口、配置 schema 与调用方式见
+`docs/BRIDGE-IMPLEMENTATION-P4.md`；本节只记录实际发生的事实。
+
+- 新增 `src/bridges/account-lock.js`：以 `namespace:真实账号` 为键的进程内所有权锁，键不包含
+  `moduleId`，跨模块重复启动不能绕过；adapter 在真实 `get_login_info` 核验后认领，停止/关闭释放。
+- 新增 `src/bridges/fleet.js`：`config.bridges.mode="managed"` 时按实例创建真实
+  `OneBotAdapter`，提供实例列表/状态、`startInstance`/`stopInstance`、人工 `switchTo`、
+  `canServe(route)`、`qzoneAdapter()`、配置生效视图。managed 空列表/全停用不会回落旧
+  `config.onebot`；新实例默认 `enabled:false`。
+- `src/adapters/onebot.js` 增加创建时目标 `{instanceId,moduleId,namespace,accountId,generation,epoch,domain}`、
+  `fence()/drain()`、成功发送 raw ID 记录、跨 ID 域撤回拒绝、连接代次/进程 epoch 状态；
+  旧回调只能结算原 attempt，unknown 不重发。
+- `src/config.js` 新增 `bridges` 配置与校验；`legacy` 只读旧 `config.onebot`，`managed`
+  完全忽略旧 onebot；公开状态/配置脱敏 token，空白 token 保存时按 instanceId 保留，继续复用
+  现有 CAS 保存队列与版本冲突。
+- `src/index.js`：后台空间改用 `bridges.qzoneAdapter()` 精确 target；`isPlatformReady`
+  改为按 route 的 `bridges.canServe(route)`；配置变更触发 `bridges.reconcile()`；
+  fence 钩子取消该账号待合并批次，owner 变更使空间会话失效并刷新 route。
+- `src/chat-exit.js`/`src/follow-up.js` 把人工作者创建时的 target 持久化为 `bridgeTarget`；
+  managed 下旧任务缺 target 或被停用/换代后，在生成/发送前保守跳过，不投到新 owner。
+- `src/qzone-web.js` 增加会话 scope 与 Cookie `uin` 账号校验，账号/代次变化使旧会话失效；
+  `src/gateway/self-message.js` 用 raw platform ID 对账，内部去重键仍保留新 ID 域。
+- 验证：`test/bridge-p4.test.js` 6/6；P1/P2-P3 11/11；`test/adapters.test.js` +
+  `test/config.test.js` 31/31；直接相关 gateway/follow-up/qzone 12 个文件 108 通过/0 失败/
+  16 旧跳过；`test/message-batcher.test.js` 20/20；11 个产品改动文件 `node --check` 通过。
+  未运行全量测试。真实 LLBot/Lagrange/NapCat 连接、登录、外发与真实空间 Cookie 仍未验证。
+
+### 11.4 仍未完成 / 仍为 unknown
 
 - P0 外部证据未补齐：LLBot 仓库归属与版本、Lagrange.OneBot 具体 WS 配置/版本、官方文档正文均未取到；不是“三后端 P0 全通过”。
 - P2/P3 代码边界已实现，但真实 LLBot/Lagrange 连接、登录、消息 ID 与发送回执未验证；P0 版本/配置正文仍 unknown，不能宣称替代后端可用。
-- P4 账号所有权/人工切换/配置迁移、P5 管理 UI/CAS 接入、P6 真实账号与外发均未做；P1 只有唯一 legacy 实例，P2/P3 只有显式单实例构造入口，没有自动故障转移、历史回灌、同账号双活。
+- P4 代码边界已实现，但真实后端切换、真实账号在途结算、后台晚安/回访的实际运行、
+  真实空间 Cookie 失效与人工回滚演练仍未验证；P5 管理 UI/CAS 接入、P6 真实账号与外发未做。
+  P4 没有自动故障转移、历史回灌、跨后端 ID 映射或同账号双活；人工切换仍是显式操作。
 - 真实 NapCat/LLBot/Lagrange 连接、登录、消息 ID 与发送回执均未验证；真实账号探测与安装不属于本阶段。

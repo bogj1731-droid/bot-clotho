@@ -170,13 +170,14 @@ const backends = [
 ];
 
 for (const backend of backends) {
-  test(`${backend.label} 显式实例：Bearer、账号核验、私群文本图片、未知扩展零请求`, async () => {
+  test(`${backend.label} 显式实例：Bearer、账号核验、私群文本图片、未知扩展零请求`, async (t) => {
     const instance = instanceFor(backend.moduleId);
     const h = harness({
       moduleId: backend.moduleId,
       instance,
       passFunction: backend.moduleId === "lagrange",
     });
+    t.after(() => h.manager.stop());
     const { socket, events } = await startAndVerify(h);
 
     assert.equal(socket.url, instance.transport.url);
@@ -236,8 +237,20 @@ for (const backend of backends) {
     );
     assert.equal(
       dedupeKey(events[0].fact),
-      JSON.stringify(["onebot", "default", "9000", "private", "1234", "message", "in", "101"]),
+      JSON.stringify([
+        "onebot",
+        "default",
+        "9000",
+        "private",
+        "1234",
+        "message",
+        "in",
+        `${backend.moduleId}:9000:101`,
+      ]),
     );
+    assert.equal(events[0].rawMessageId, "101");
+    assert.equal(events[0].id, `${backend.moduleId}:9000:101`);
+    assert.equal(events[0].fact.metadata.rawPlatformEventId, "101");
 
     const groupEvent = groupMessage();
     socket.receive(groupEvent);
@@ -300,10 +313,11 @@ for (const backend of backends) {
     assert.equal(socket.requests("set_friend_add_request").length, 0);
   });
 
-  test(`${backend.label} 显式新实例默认 disabled，不回落旧 config.onebot`, async () => {
+  test(`${backend.label} 显式新实例默认 disabled，不回落旧 config.onebot`, async (t) => {
     const instance = instanceFor(backend.moduleId);
     delete instance.enabled;
     const h = harness({ moduleId: backend.moduleId, instance });
+    t.after(() => h.manager.stop());
     const events = [];
     await h.manager.start((event) => events.push(event));
     await settle();
@@ -316,11 +330,12 @@ for (const backend of backends) {
   });
 }
 
-test("LLBot 显式 expected account 与登录账号不符时不 ready、不投递、不放行发送", async () => {
+test("LLBot 显式 expected account 与登录账号不符时不 ready、不投递、不放行发送", async (t) => {
   const instance = instanceFor("luckylillia", {
     accountBinding: { botAccountId: "777777" },
   });
   const h = harness({ moduleId: "luckylillia", instance });
+  t.after(() => h.manager.stop());
   const { socket, events } = await startAndVerify(h, { selfId: 9000 });
 
   const status = h.manager.status();
