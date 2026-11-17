@@ -122,6 +122,31 @@ export class BridgeQzoneHandle {
         "unsupported",
       );
     }
+    const captured = options?.target ?? null;
+    if (captured) {
+      const current = this.target();
+      if (
+        captured.instanceId !== current.instanceId ||
+        captured.moduleId !== current.moduleId
+      ) {
+        throw targetError(
+          "QZONE_TARGET_MISMATCH",
+          "空间发布目标实例已变化，旧工作不得改投其他实现",
+          "account",
+        );
+      }
+      if (
+        captured.generation !== current.generation ||
+        captured.epoch !== current.epoch ||
+        String(captured.accountId ?? "") !== String(current.accountId ?? "")
+      ) {
+        throw targetError(
+          "QZONE_TARGET_STALE",
+          "空间发布目标连接代次已失效；旧工作不得改投新连接",
+          "state",
+        );
+      }
+    }
     const entry = this.#fleet.qzoneEntry();
     return entry.adapter.call(name, params, options);
   }
@@ -159,11 +184,22 @@ export class BridgeFleet {
     this._friendRequestAdapters = new Map();
     this._friendRequestHandler = null;
     this._lastError = null;
+    this._restartRequired = null;
     this._qzoneHandle = new BridgeQzoneHandle(this);
   }
 
   _config() {
     return readManagedConfig(this.getConfig);
+  }
+
+  _assertNoRestart() {
+    if (this._restartRequired) {
+      throw targetError(
+        "BRIDGE_RESTART_REQUIRED",
+        "Bridge 模式配置已变更，旧模式不再接受新工作；请手动重启服务后生效",
+        "state",
+      );
+    }
   }
 
   _setError(error) {
@@ -299,6 +335,7 @@ export class BridgeFleet {
   }
 
   _entryForEvent(event, { required = true } = {}) {
+    this._assertNoRestart();
     this._syncOwners();
     const target = event?.target;
     if (!target) {
@@ -480,7 +517,29 @@ export class BridgeFleet {
     await this.sync({ start: true });
   }
 
+  /**
+   * Configuration saved a different Bridge mode while this process still owns
+   * the old mode. Stop accepting new work, let already-sent RPCs settle or
+   * time out on their original connection, then stop the old mode. The real
+   * switch happens only by restarting the process.
+   */
+  async requireRestart(configuredMode = "legacy") {
+    this._restartRequired = {
+      effectiveMode: "managed",
+      configuredMode: configuredMode === "managed" ? "managed" : "legacy",
+    };
+    for (const entry of this.instances.values()) {
+      entry.adapter.fence?.();
+      const timeoutMs =
+        Math.max(1_000, Number(entry.normalized?.timeoutMs) || 10_000) + 1_000;
+      await entry.adapter.drain?.({ timeoutMs });
+    }
+    await this.stop();
+    return this.status();
+  }
+
   async startInstance(instanceId) {
+    this._assertNoRestart();
     const entry = this._entry(instanceId);
     if (!entry) throw targetError("BRIDGE_INSTANCE_NOT_FOUND", "实例不存在", "config");
     if (!entry.normalized.enabled) {
@@ -491,6 +550,7 @@ export class BridgeFleet {
   }
 
   async stopInstance(instanceId) {
+    this._assertNoRestart();
     const entry = this._entry(instanceId);
     if (!entry) throw targetError("BRIDGE_INSTANCE_NOT_FOUND", "实例不存在", "config");
     await this._stopEntry(entry);
@@ -498,6 +558,7 @@ export class BridgeFleet {
   }
 
   async switchTo(instanceId, { expectedAccountId = null, timeoutMs = null } = {}) {
+    this._assertNoRestart();
     await this.sync({ start: false });
     this._syncOwners();
     const target = this._entry(instanceId);
@@ -769,6 +830,7 @@ export class BridgeFleet {
   }
 
   qzoneEntry() {
+    this._assertNoRestart();
     this._syncOwners();
     const config = this._config();
     if (!config) {
@@ -929,16 +991,23 @@ export class BridgeFleet {
     );
     const lastError =
       instances.find((item) => item.lastError)?.lastError ?? this._lastError ?? null;
+    const requiresRestart = Boolean(this._restartRequired);
     return {
       channel: "onebot",
       mode: "managed",
-      running: instances.some((item) => item.running),
-      ready: active.length > 0,
-      connected: active.length > 0,
-      state: active.length > 0 ? "ready" : "stopped",
-      selfId: active.length === 1 ? active[0].selfId : null,
+      effectiveMode: "managed",
+      configuredMode: this._restartRequired?.configuredMode ?? "managed",
+      requiresRestart,
+      restartMessage: requiresRestart
+        ? "Bridge 模式配置已保存但未生效；旧模式已停止接收新工作，请手动重启服务。"
+        : null,
+      running: !requiresRestart && instances.some((item) => item.running),
+      ready: !requiresRestart && active.length > 0,
+      connected: !requiresRestart && active.length > 0,
+      state: requiresRestart ? "restart-required" : active.length > 0 ? "ready" : "stopped",
+      selfId: !requiresRestart && active.length === 1 ? active[0].selfId : null,
       instances,
-      activeAccounts: active.length,
+      activeAccounts: requiresRestart ? 0 : active.length,
       pendingRequests,
       qzoneInstanceId: this._config()?.qzoneInstanceId ?? null,
       lastError: lastError

@@ -2,7 +2,7 @@
 
 > 状态：P1 已实现并经合成假 socket 验证；P0 外部证据仍不完整，P2/P3 后续已完成
 > （见 `docs/BRIDGE-IMPLEMENTATION-P2-P3.md`），P4 代码边界已完成（见
-> `docs/BRIDGE-IMPLEMENTATION-P4.md`），P5/P6 未完成。日期：2026-11-16。基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`。
+> `docs/BRIDGE-IMPLEMENTATION-P4.md`），P5 已交付代码与约定合成样本（见 `BRIDGE-IMPLEMENTATION-P5.md`）；P6 未授权/未验证。基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`。
 > 本文不是真实后端可用证明，也不改变 `docs/BRIDGE-DEVELOPMENT.md` 中批准的范围与阶段出口。
 > P2/P3 增量以 `docs/BRIDGE-IMPLEMENTATION-P2-P3.md` 为准；本文 §8 的 P2/P3 待办已被取代，P1 历史内容保留。
 
@@ -98,6 +98,13 @@
   `event.rawMessageId`；`fence()`/`drain()` 支持人工切换先挡新工作再等真实在途结算；
   `_sentMessageIds` 只允许撤回本连接成功发送过的 raw ID；status 增加
   `connectionGeneration`/`epoch`/`fenced`；账号锁失败进入 `account-in-use` 且不 ready。
+- FINAL-FIXES 增量：普通重连也创建新连接代次，旧 target 在最终发送前返回
+  `ONEBOT_TARGET_STALE`；非 NapCat 成功发送回执对内部返回实现域 `message_id`，同时保留
+  `raw_message_id`，NapCat 旧 raw 回执形状不变；内部送达账本与 `message_sent` 分类使用实现域
+  ID，只有 OneBot API 调用使用 raw。空间发布在创建工作时捕获 target，异步 `beforeSend` 后
+  直到最终 `send_qzone_msg` 前仍复核实例/模块/账号/代次/epoch。
+- FINAL-FIXES 模式门：保存的 `bridges.mode` 与进程实际模式不一致时只返回
+  `requiresRestart:true` 并围栏旧模式，不热重建 manager；手动重启后新进程才按保存模式装配。
 
 ## 3. 装配点（`src/index.js`）
 
@@ -131,7 +138,8 @@
   `ONEBOT_ACCOUNT_UNVERIFIED`；只读 `get_status`/`get_login_info` 仍可执行。
 - `stop()` 与 socket `close` 重置核验状态；每次启动/重连递增代次，旧 socket 回调被忽略。
 - 发送语义未变：只有明确成功回执才落到调用方；超时/断线保持 unknown，
-  `ONEBOT_API_TIMEOUT` 不自动重发，`pendingRequests` 归零。
+  `ONEBOT_API_TIMEOUT` 不自动重发，`pendingRequests` 归零。成功回执的内部 ID 域随实现
+  而定：NapCat 保持 raw，非 NapCat 使用实现域 ID 并附带 raw 供追溯。
 
 ## 5. 能力边界
 

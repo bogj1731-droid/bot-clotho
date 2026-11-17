@@ -164,6 +164,32 @@ export class OneBotAdapter {
     return `${this._namespace}:${accountId}`;
   }
 
+  /**
+   * Trusted target snapshot for work created against this adapter. The
+   * generation changes on every real reconnect, so queued work captured with
+   * this snapshot cannot silently move to a newer connection.
+   */
+  target() {
+    return {
+      instanceId: this.instanceId,
+      moduleId: this.moduleId,
+      namespace: this._namespace,
+      accountId: this.observedAccountId,
+      generation: this._generation,
+      epoch: this._epoch,
+      domain: this._messageDomain(),
+    };
+  }
+
+  sessionScope() {
+    return [
+      this.instanceId ?? this.moduleId,
+      this._generation,
+      this.observedAccountId ?? "",
+      this._epoch,
+    ].join(":");
+  }
+
   get supportsFriendRequests() {
     return this.profile?.friendRequestsSupported !== false;
   }
@@ -342,16 +368,38 @@ export class OneBotAdapter {
       const result = await this.call("send_private_msg", {
         user_id: normalizeOneBotId(event.userId),
         message,
-      });
+      }, { target: event.target });
       this._rememberSentMessageId(result);
-      return result;
+      return this._deliveryReceipt(result, event);
     }
     const result = await this.call("send_group_msg", {
       group_id: normalizeOneBotId(event.groupId ?? event.conversationId),
       message,
-    });
+    }, { target: event.target });
     this._rememberSentMessageId(result);
-    return result;
+    return this._deliveryReceipt(result, event);
+  }
+
+  /**
+   * Persisted delivery identities stay in this implementation's domain. Only
+   * the platform receipt keeps the raw id for traceability; NapCat keeps its
+   * historical raw receipt shape.
+   */
+  _deliveryReceipt(result, event) {
+    if (this.moduleId === "napcat") return result;
+    const raw = result?.message_id ?? result?.data?.message_id;
+    if (raw === undefined || raw === null || raw === "") return result;
+    const accountId =
+      event?.route?.botAccountId || this.observedAccountId || this._selfId || "";
+    const receipt = {
+      ...result,
+      message_id: `${this.moduleId}:${accountId}:${String(raw)}`,
+      raw_message_id: String(raw),
+    };
+    if (result?.data && typeof result.data === "object") {
+      receipt.data = { ...result.data, raw_message_id: String(raw) };
+    }
+    return receipt;
   }
 
   /**
@@ -654,7 +702,7 @@ export class OneBotAdapter {
    * Internal integration API. Callers trusted by the application may invoke
    * OneBot actions through the existing echo correlation and error checks.
    */
-  async call(action, params = {}, { bestEffort = false } = {}) {
+  async call(action, params = {}, { bestEffort = false, target = null } = {}) {
     const name = String(action ?? "").trim();
     if (!name) {
       throw new AdapterError("OneBot action is required", "ONEBOT_ACTION_INVALID", {
@@ -706,6 +754,9 @@ export class OneBotAdapter {
         { category: "control", retryable: true },
       );
     }
+    // Final target check immediately before dispatch. A work item captured on
+    // an older connection/owner must fail here instead of reaching a new RPC.
+    this._assertTarget({ target });
 
     const socket = this._socket;
     const echo = `ob-${(this._echoCounter += 1)}-${Math.floor(this.random() * 1_000_000)}`;
@@ -1513,7 +1564,10 @@ export class OneBotAdapter {
     this._reconnectTimer = this.timers.setTimeout(() => {
       this._reconnectTimer = null;
       if (!this._running || generation !== this._generation) return;
-      this._connect(generation);
+      // A real new socket is a new connection generation. Work captured with
+      // the previous generation must fail _assertTarget, not reach this link.
+      this._generation += 1;
+      this._connect(this._generation);
     }, delay);
     this._reconnectTimer?.unref?.();
   }

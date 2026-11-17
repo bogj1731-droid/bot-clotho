@@ -423,7 +423,8 @@ P4 代码边界已按批准范围实现，详细接口、配置 schema 与调用
 - `src/chat-exit.js`/`src/follow-up.js` 把人工作者创建时的 target 持久化为 `bridgeTarget`；
   managed 下旧任务缺 target 或被停用/换代后，在生成/发送前保守跳过，不投到新 owner。
 - `src/qzone-web.js` 增加会话 scope 与 Cookie `uin` 账号校验，账号/代次变化使旧会话失效；
-  `src/gateway/self-message.js` 用 raw platform ID 对账，内部去重键仍保留新 ID 域。
+  `src/gateway/self-message.js` 用实现域 `platformEventId` 对账，原始平台 ID 只保留在
+  `metadata.rawPlatformEventId` 供追溯；非 NapCat 回执也写入实现域 ID，NapCat 历史 raw 回执不变。
 - 验证：`test/bridge-p4.test.js` 6/6；P1/P2-P3 11/11；`test/adapters.test.js` +
   `test/config.test.js` 31/31；直接相关 gateway/follow-up/qzone 12 个文件 108 通过/0 失败/
   16 旧跳过；`test/message-batcher.test.js` 20/20；11 个产品改动文件 `node --check` 通过。
@@ -455,3 +456,36 @@ P5 管理界面、CAS/debug 锁、脱敏与业务失败提示已接入现有设�
 - P5 管理 UI/CAS/脱敏已实现并有合成与直接 handler 证据，但真实浏览器 DOM、完整 index 启动、
   真实后端账号核验/切换/停用与页面交互仍未验证；不把 `node --check` 当浏览器或真实后端通过。
 - 真实 NapCat/LLBot/Lagrange 连接、登录、消息 ID 与发送回执均未验证；真实账号探测与安装不属于本阶段。
+
+### 11.6 FINAL-FIXES 收敛（2026-11-17，仅合成假 socket）
+
+本节只记录本轮针对唯一 review 的 F1–F4 修复与合成证据，不扩大产品范围。
+
+- F1 连接代次：普通断开后的自动重连现在创建新连接代次；创建旧工作捕获的
+  `{instanceId,moduleId,generation,epoch,...}` target 在重连后返回 `ONEBOT_TARGET_STALE`，
+  不会把旧工作发到新连接。进程级 `epoch` 与消息 ID 域不变，旧 RPC 仍按原监听/原超时
+  结算或进入 unknown，不迁移、不重放。
+- F2 实现域：非 NapCat 的发送回执返回实现域 `messageId`（`moduleId:accountId:raw`），并在
+  `raw_message_id`/`data.raw_message_id` 保留原始平台 ID 供追溯；NapCat 继续返回原来的 raw
+  回执形状。内部送达账本、内存回执与 `message_sent` 分类使用实现域 ID，只有实际 OneBot
+  API 调用使用 raw；同一 raw 数字在不同实现之间不会互相命中。既有 NapCat 路由、历史与
+  原始回执不改写。
+- F3 模式生效：`bridges.mode` 发生变化而进程仍以旧模式运行时，管理面返回
+  `requiresRestart:true`、`configuredMode`、`effectiveMode` 与 `restartMessage`，并把
+  `ready` 置 false；旧模式的 adapter/fleet 进入围栏，拒绝新的发送/空间发布/实例操作，
+  已发出 RPC 由原连接结算或超时（unknown 不重放）。保存成功只表示配置已落盘，不表示
+  热切换生效。设置页显示“保存的/生效的”模式及待重启提示。
+- 手动重启步骤：在维护窗口停止 bot-clotho 进程，再按正常方式启动；OneBot 后端与真实
+  账号登录仍由运维完成。重启后打开管理面确认 `effectiveMode` 与保存的 `bridges.mode`
+  一致、`requiresRestart:false` 且实例 ready，再恢复业务。不要依赖热重载插件或自动
+  重建 manager。
+- F4 空间发布目标：`QzonePublisher` 在创建发布工作时捕获可信 target，异步 `beforeSend`
+  之后仍把该 target 传到 `QzoneEdge.publish`，并在最终 `send_qzone_msg` 前由 adapter/
+  handle 再次校验实例、模块、账号、连接代次与 epoch。target 失效时拒绝或如实结算，
+  不在发送时重新选择 provider，不从用户请求 body 取得目标。`QzoneWeb` Cookie/uin 继续
+  绑定实例/连接代次/真实账号 scope；同一账号的读取、评论父级、来源与受众门保持不变。
+- 合成验证：新增 `test/bridge-final-fixes.test.js` 4/4（F1–F4）；既有
+  `test/bridge-p4.test.js` 6/6 回归通过；上述改动 JS 文件 `node --check` 全部通过。
+  未运行全量测试，未启动应用/浏览器/真实后端，未做 TCP 监听，未连接真实 QQ/空间，
+  真实 LLBot/Lagrange/NapCat 行为与版本仍未验证。详细命令、退出码与偏差见任务目录
+  `.harness/bridge-implementation/FINAL-FIXES/self-test.md`。

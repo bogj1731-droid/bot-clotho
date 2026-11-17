@@ -255,6 +255,12 @@ export function bridgeStatusView(payload) {
   const declared = isPlainObject(data.declared) ? data.declared : {};
   const mode =
     data.mode === "managed" || status.mode === "managed" ? "managed" : "legacy";
+  const requiresRestart =
+    status.requiresRestart === true || data.requiresRestart === true;
+  const configuredMode = trimOr(
+    status.configuredMode ?? data.configuredMode,
+    mode,
+  );
   const declaredList = declaredInstances(declared);
   const modules = (Array.isArray(data.modules) ? data.modules : []).map(
     bridgeModuleView,
@@ -313,9 +319,10 @@ export function bridgeStatusView(payload) {
         ? `${trimOr(lastError.code, "ERROR")}: ${trimOr(lastError.message)}`
         : "",
       capabilityLines: capabilities,
-      managementAvailable: mode === "managed",
-      actionHint:
-        mode !== "managed"
+      managementAvailable: mode === "managed" && !requiresRestart,
+      actionHint: requiresRestart
+        ? `配置已保存为 ${configuredMode} 模式，当前仍以 ${mode} 模式运行；请手动重启服务后生效。`
+        : mode !== "managed"
           ? "legacy 模式不提供实例启动/停止/切换。"
           : !declaredItem?.enabled && item.enabled !== true
             ? "未声明启用：先保存启用意图，再显式启动。"
@@ -330,6 +337,8 @@ export function bridgeStatusView(payload) {
       data.reason,
       "服务端未装配 Bridge manager",
     )}。`;
+  } else if (requiresRestart) {
+    note = `配置已保存为 ${configuredMode} 模式，但当前进程仍以 ${mode} 模式运行；旧模式已停止接收新工作，在途请求按原连接结算或超时，请手动重启服务后生效。`;
   } else if (mode === "managed" && rows.length === 0) {
     note =
       "managed 模式当前没有声明实例：新实例默认关闭；空态不会回落到 legacy OneBot，也不会自动启动账号。";
@@ -343,6 +352,8 @@ export function bridgeStatusView(payload) {
   return {
     available: data.available !== false,
     mode,
+    configuredMode,
+    requiresRestart,
     note,
     globalError: isPlainObject(status.lastError)
       ? `${trimOr(status.lastError.code, "ERROR")}: ${trimOr(

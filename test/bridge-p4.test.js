@@ -11,9 +11,9 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 
 import { createBridgeManager } from "../src/bridges/manager.js";
-import { classifyMessageSent } from "../src/gateway/self-message.js";
+import { classifyMessageSent, createSentMessageRegistry } from "../src/gateway/self-message.js";
 import { QzoneWebClient } from "../src/qzone-web.js";
-import { dedupeKey } from "../src/core/keys.js";
+import { dedupeKey, routeKey } from "../src/core/keys.js";
 import { MessageBatcher } from "../src/message-batcher.js";
 import {
   defaultConfig,
@@ -386,13 +386,9 @@ test("P4 人工切换：在途按原连接 settle，unknown 不重发，旧 targ
   await waitFor(() => events.length === 3, { label: "self message sent" });
   const sentFact = events[2].fact;
   assert.equal(sentFact.platformEventId, "luckylillia:9000:88");
-  const seen = [];
-  const registry = {
-    has(routeId, platformMessageId) {
-      seen.push({ routeId, platformMessageId });
-      return true;
-    },
-  };
+  const routeId = routeKey(sentFact.route);
+  const registry = createSentMessageRegistry();
+  registry.remember(routeId, "luckylillia:9000:88");
   const classified = await classifyMessageSent({
     journal: { hasRoute: () => true },
     fact: sentFact,
@@ -400,7 +396,31 @@ test("P4 人工切换：在途按原连接 settle，unknown 不重发，旧 targ
     registry,
   });
   assert.equal(classified.status, "program_confirmed");
-  assert.equal(seen[0].platformMessageId, "88");
+  assert.equal(classified.source, "memory_receipt");
+
+  // 同一原始 ID 来自另一种实现时，查询必须用各自的实现域 ID；账本不能
+  // 因为 raw 数字相同而命中 luckylillia 的送达记录。
+  const queried = [];
+  const otherFact = {
+    ...sentFact,
+    platformEventId: "lagrange:9000:88",
+    metadata: { ...sentFact.metadata, rawPlatformEventId: "88" },
+  };
+  const other = await classifyMessageSent({
+    journal: {
+      hasRoute: () => true,
+      findSentMessageUnitByPlatformId({ platformMessageId }) {
+        queried.push(platformMessageId);
+        return null;
+      },
+      earliestMessagePlanCreatedAt: () => 0,
+    },
+    fact: otherFact,
+    adapter: { selfId: "9000" },
+    registry,
+  });
+  assert.equal(other.status, "external_self");
+  assert.deepEqual(queried, ["lagrange:9000:88"]);
 });
 
 test("P4 Qzone 只绑定当前 NapCat owner；账号/代次变化失效，未知扩展零请求", async (t) => {

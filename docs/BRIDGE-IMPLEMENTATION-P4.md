@@ -142,12 +142,14 @@ event.messageDomain = domain;
 - 非 NapCat：内部 `platformEventId` 编为 `${moduleId}:${realAccountId}:${raw}`；
   `fact.metadata.rawPlatformEventId` 与 `event.rawMessageId` 保留 raw；`replyToKey` 同样编码。
   连接代次不进入持久 dedupe 域，重连不会把同一消息重新记账；`dedupeKey` 使用编码后的内部 ID。
-- 发送/撤回 API 始终接收 raw ID。新实现的 `recall` 只接受本域编码 ID 或本连接成功发送过的
+- 发送动作本身不带消息 ID；撤回 API 调用前把内部域 ID 解为 raw。非 NapCat 的成功发送回执
+  对内部返回 `${moduleId}:${accountId}:${raw}`，并在 `raw_message_id` 保留原始平台 ID；
+  NapCat 继续返回旧 raw 回执形状。新实现的 `recall` 只接受本域编码 ID 或本连接成功发送过的
   raw ID；跨域（例如 NapCat 事件撤回 LLBot ID）抛 `ONEBOT_MESSAGE_ID_DOMAIN_MISMATCH`，
   不发任何请求。
-- `gateway/self-message.js` 用 `metadata.rawPlatformEventId ?? platformEventId` 做
-  ledger/receipt 匹配，避免编码后的内部 ID 破坏成功回执对账；ledger 的
-  `platform_message_id` 仍保存内部域 ID。
+- `gateway/self-message.js` 统一用实现域 `platformEventId` 做 ledger/receipt 匹配；原始
+  `metadata.rawPlatformEventId` 只作追溯，不再作为跨实现对账键。ledger 的
+  `platform_message_id` 保存内部域 ID，只有实际 OneBot API 调用使用 raw。
 - 旧 NapCat 历史仍按旧 raw ID 可读；LLBot/Lagrange 的旧引用没有同域证据时显示不可用，
   不自动映射、不伪造自身记忆。
 
@@ -159,6 +161,9 @@ event.messageDomain = domain;
   `get_cookies`/`send_qzone_msg`/`get_login_info`/`get_status`/`get_friend_list`；
   其他 action 抛 `QZONE_ACTION_NOT_ALLOWED`，不落网络请求。
 - 句柄绑定 `instanceId + generation + account + epoch`；owner/代次变化使旧会话失效。
+- `QzonePublisher` 在创建发布工作时捕获可信 target，异步 `beforeSend` 后仍把该 target 带到
+  `QzoneEdge.publish`，并在最终 `send_qzone_msg` 前由 adapter/handle 再次核对实例、模块、
+  账号、连接代次与 epoch；目标失效时拒绝或按真实结果结算，不在发送时重新选择 provider。
 - `QzoneWebClient` 额外记录 session scope 与 cookie `uin`；scope 变化强制重取，
   `uin` 与当前真实账号不一致抛 `COOKIE_ACCOUNT_MISMATCH` 并清空内存 session。
 - Cookie 仍只在内存；配置/状态/日志/导出不出现 Cookie 或 token。
@@ -189,9 +194,16 @@ managed 新增/委托：
 transportConnected/selfId/account/connectionGeneration/epoch/fenced/owner/lastError`；
 不返回 token。`configEffective()` 只返回 `hasToken` 与 `expectedAccountIdConfigured`。
 
+保存的 `bridges.mode` 与当前进程实际模式不一致时，`status()` 额外返回
+`effectiveMode`、`configuredMode`、`requiresRestart:true` 与 `restartMessage`，并把
+`ready`/`connected` 置 false、`state` 标为 `restart-required`。旧模式会围栏拒绝新的发送/
+空间发布/实例操作，已发出 RPC 仍在原连接结算或超时；保存成功不等于热切换生效，需手动重启
+进程后重新确认状态。
+
 ### `src/index.js`
 
-- 启动/重连/停止仍由 manager 负责；reconcile 在配置变更时执行。
+- 启动/重连/停止仍由 manager 负责；reconcile 在配置变更时执行。`bridges.mode` 的变更不会
+  热重建 manager，只进入待重启状态；实例列表变更仍由 reconcile 处理。
 - `isPlatformReady` 用 `bridges.canServe(route)`；不再用一个全局 ready 代表所有 route。
 - 空间 Edge/Comments/Publisher 用 `bridges.qzoneAdapter()`；owner 变化时
   `qzoneEdge.invalidateSession()` 并刷新 `botRoute`。

@@ -1,9 +1,10 @@
 # Bridge P5 实施记录：最小管理体验与 CAS/脱敏接入
 
-> 阶段末状态：尚未通过整体验收。唯一新增边界核对发现重连target代次、跨实现回执关联、模式保存生效/重启门、空间发布捕获target四处缺口；用户已准追加1次定向修复（总预算6→7），未修复前不宣称可用，未新增全量测试/整体review/真实QQ联调。
->
-> 以下为修复前P5代码与合成检查点（2026-11-17）。设置页 Bridge 管理、实例启停/切换、
-> 能力/连接/核验/owner 分栏、CAS 与 debug 锁、token 保留与脱敏已接入现有控制台。
+> 阶段末状态：FINAL-FIXES 已按用户批准的定向范围收敛四处缺口（重连target代次、跨实现回执
+> 关联、模式保存生效/重启门、空间发布捕获target），合成样本 4/4 且既有 P4 回归 6/6；仍未做
+> 真实浏览器/完整应用/真实 QQ 联调，不宣称真实后端已可用。唯一新增边界核对及F1–F4定点收敛已完成；主补齐发送异步授权门后的target传递，原4项受影响样本再通过。以下为修复前 P5 代码与合成检查点
+> （2026-11-17）：设置页 Bridge 管理、实例启停/切换、能力/连接/核验/owner 分栏、CAS 与 debug
+> 锁、token 保留与脱敏已接入现有控制台。
 > **未打开真实浏览器、未启动完整应用、未连接真实 LLBot/Lagrange/NapCat、未做真实账号核验或外发。**
 > 本文只记录实际发生的事实，不把 `node --check`、fake manager 或直接 handler 调用当作真实后端/浏览器通过。
 
@@ -50,8 +51,10 @@ P5 按 `docs/BRIDGE-DEVELOPMENT.md` 的 P5 范围实现：复用既有设置页�
   - switch 必须 `data.ok === true` 且 `result.status !== "failed"`；失败显示原因，
     `oldInFlightUnknown` 时明确“未重放”。
   - HTTP 200 从不单独作为成功依据；动作后重新拉取状态。
-- 保存后不把 `enabled` 当已启动：真实 `src/index.js:2597–2603` 的 `configChanged` 会调用
-  `bridges.reconcile()` 尝试对齐，但页面以 `running/ready/owner/verification` 实际状态为准。
+- 保存后不把 `enabled` 当已启动，也不把保存的 `bridges.mode` 当已生效。`src/index.js:2597–2603`
+  的 `configChanged` 会调用 `bridges.reconcile()`；模式变化只进入待重启门，页面以
+  `running/ready/owner/verification` 实际状态为准。`status.requiresRestart` 为 true 时显示
+  “配置已保存但未生效，请手动重启服务”，旧模式拒绝新动作，不显示 ready。
 - 409 保存冲突（`public/app.js:2025`）：重新 `loadSettings()` 并提示“冲突：已重新读取最新配置”、
   “未覆盖他人的修改，请重新确认后再保存。”，不盲覆盖。
 - 移除实例只从配置删除；已有历史、审计与在途事实不删除、不重放（页面文案与 P4 边界一致）。
@@ -107,7 +110,8 @@ P5 按 `docs/BRIDGE-DEVELOPMENT.md` 的 P5 范围实现：复用既有设置页�
   `src/index.js:1531` 把 `bridges.primary` 作为唯一 OneBot adapter。
 - `src/index.js:2612–2637` 创建 Web 服务时注入 `adapters: { qq, onebot: bridges }` 与
   `configChanged: onConfigChanged`（`src/index.js:2627`）。
-- `src/index.js:2597–2603` 配置变更时执行 `bridges.reconcile()` 并刷新 qzone route；
+- `src/index.js:2597–2603` 配置变更时执行 `bridges.reconcile()`（实例对齐、模式变化待重启门）
+  并刷新 qzone route；
   `src/index.js:2551–2576` 重连/状态也走 manager。
 - 因此管理 API 的 manager 与生产 OneBot 传输是同一对象，不是只给 fake manager 开的路由；
   该结论来自代码核对，**未启动真实应用验证**。

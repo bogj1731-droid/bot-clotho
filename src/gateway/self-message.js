@@ -118,10 +118,9 @@ export async function classifyMessageSent({ journal, fact, adapter = null, regis
   if (!fact || fact.kind !== MESSAGE_SENT_KIND) {
     return uncertain("not_message_sent");
   }
-  // 新后端平台原始 ID 与内部去重域分离：账本/回执按原始协议 ID 关联，
-  // route/dedupe 仍使用带实现域的内部 ID；绝不能把编码 ID 发回 OneBot。
-  const platformMessageId =
-    fact.metadata?.rawPlatformEventId ?? fact.platformEventId;
+  // 内部送达账本/内存回执按实现域 ID 关联；只有平台 API 调用才使用原始
+  // 协议 ID。metadata.rawPlatformEventId 仅用于追溯，不能拿来做跨实现匹配。
+  const platformMessageId = fact.platformEventId;
   if (typeof platformMessageId !== "string" || !platformMessageId) {
     return uncertain("missing_platform_message_id");
   }

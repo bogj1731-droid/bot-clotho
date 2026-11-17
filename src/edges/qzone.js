@@ -242,7 +242,7 @@ export class QzoneEdge {
    * 唯一发布 transport：NapCat send_qzone_msg。返回非空 tid 才视为 sent；
    * 请求已发出但回执缺失时抛 dispatched:true，由上层记 unknown 且不重发。
    */
-  async publish({ content, images = [], ugc_right, target_uins = [] } = {}) {
+  async publish({ content, images = [], ugc_right, target_uins = [], target = null } = {}) {
     this.#require("textPublish");
     if (typeof content !== "string" || !content.trim()) {
       throw new QzoneEdgeError("invalid_publish_input", "QQ空间正文必须是非空字符串");
@@ -297,13 +297,23 @@ export class QzoneEdge {
         "NapCat OneBot transport 不可用，空间发布未调用。",
       );
     }
+    if (typeof this.onebot.target === "function" && !target) {
+      throw new QzoneEdgeError(
+        "missing_target",
+        "空间发布缺少创建时捕获的可信目标，已拒绝调用 OneBot。",
+      );
+    }
 
-    const response = await this.onebot.call(NATIVE_ACTION, {
-      content,
-      images: normalizedImages,
-      ugc_right: right,
-      target_uins: targets,
-    });
+    const response = await this.onebot.call(
+      NATIVE_ACTION,
+      {
+        content,
+        images: normalizedImages,
+        ugc_right: right,
+        target_uins: targets,
+      },
+      { target },
+    );
     const data = response?.data ?? response;
     const tid = data?.tid;
     if (typeof tid !== "string" || !tid.trim()) {

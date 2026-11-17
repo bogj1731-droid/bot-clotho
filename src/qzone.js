@@ -240,10 +240,17 @@ export class QzonePublisher {
   }
 
   async publish(text, options = {}) {
+    // Capture the trusted target when the work is created. Later queueing,
+    // stage3 gates and owner switches must not re-select the provider.
+    const target =
+      typeof this.onebot?.target === 'function'
+        ? this.onebot.target()
+        : options?.target ?? null;
+    const publishOptions = target ? { ...options, target } : options;
     if (!this.stage3) {
-      return this.#enqueue(() => this.#publishNow(text, options));
+      return this.#enqueue(() => this.#publishNow(text, publishOptions));
     }
-    return this.#publishThroughStage3(text, options);
+    return this.#publishThroughStage3(text, publishOptions);
   }
 
   async #publishThroughStage3(text, options) {
@@ -553,6 +560,7 @@ export class QzonePublisher {
         images,
         ugc_right: ugcRight,
         target_uins: targetUins,
+        target: options?.target ?? null,
       });
       return this.#finish(record, 'sent', {
         reason: null,

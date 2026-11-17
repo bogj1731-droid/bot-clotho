@@ -157,6 +157,7 @@ export class BridgeManager {
     };
     this._onOwnerChange = null;
     this._onFence = null;
+    this._restartRequired = null;
 
     // managed 是配置驱动的多实例模式。只有调用方没有显式给单实例参数时才
     // 启用；显式构造（P2/P3 测试与调用方）继续走原来的单适配器路径。
@@ -270,6 +271,7 @@ export class BridgeManager {
   }
 
   start(onEvent) {
+    this.#assertRestartSettled();
     if (this.fleet) return this.fleet.start(onEvent);
     return this.adapter.start(onEvent);
   }
@@ -290,34 +292,88 @@ export class BridgeManager {
   }
 
   status() {
-    if (this.fleet) return this.fleet.status();
-    const projected = this.instanceConfig();
-    return {
-      ...this.adapter.status(),
-      moduleId: this.moduleId,
-      instanceId: this.instanceId,
-      instance: {
-        instanceId: this.instanceId,
+    const configuredMode = this.#configuredMode();
+    const effectiveMode = this.fleet ? "managed" : "legacy";
+    let base;
+    if (this.fleet) {
+      base = this.fleet.status();
+    } else {
+      const projected = this.instanceConfig();
+      base = {
+        ...this.adapter.status(),
         moduleId: this.moduleId,
-        legacy: this.legacy,
-        enabled: projected.enabled,
-        namespace: projected.namespace,
-        accountBinding: projected.accountBinding,
-        verification: {
-          required: projected.verification.required,
-          mode: projected.verification.mode,
+        instanceId: this.instanceId,
+        instance: {
+          instanceId: this.instanceId,
+          moduleId: this.moduleId,
+          legacy: this.legacy,
+          enabled: projected.enabled,
+          namespace: projected.namespace,
+          accountBinding: projected.accountBinding,
+          verification: {
+            required: projected.verification.required,
+            mode: projected.verification.mode,
+          },
         },
-      },
-      capabilities: this.capabilities(),
+        capabilities: this.capabilities(),
+      };
+    }
+    const requiresRestart =
+      Boolean(this._restartRequired) || configuredMode !== effectiveMode;
+    return {
+      ...base,
+      mode: effectiveMode,
+      effectiveMode,
+      configuredMode,
+      requiresRestart,
+      ready: requiresRestart ? false : base.ready,
+      connected: requiresRestart ? false : base.connected,
+      state: requiresRestart ? "restart-required" : base.state,
+      restartMessage: requiresRestart
+        ? `Bridge 模式配置为 ${configuredMode}，当前进程仍以 ${effectiveMode} 运行；配置已保存但未生效，请手动重启服务。`
+        : null,
     };
   }
 
+  #configuredMode() {
+    try {
+      return this.#getConfig()?.bridges?.mode === "managed" ? "managed" : "legacy";
+    } catch {
+      return "legacy";
+    }
+  }
+
+  #assertRestartSettled() {
+    if (!this._restartRequired) return;
+    const status = this.status();
+    const error = new Error(status.restartMessage ?? "Bridge 模式变更需要重启");
+    error.code = "BRIDGE_RESTART_REQUIRED";
+    throw error;
+  }
+
   async reconcile() {
+    const configuredMode = this.#configuredMode();
+    const effectiveMode = this.fleet ? "managed" : "legacy";
+    if (this._restartRequired) {
+      this._restartRequired.configuredMode = configuredMode;
+      return this.status();
+    }
+    if (configuredMode !== effectiveMode) {
+      this._restartRequired = { configuredMode, effectiveMode };
+      if (this.fleet) {
+        await this.fleet.requireRestart(configuredMode);
+      } else {
+        this.adapter.fence();
+        await this.adapter.drain({ timeoutMs: 15_000 });
+      }
+      return this.status();
+    }
     if (this.fleet) return this.fleet.reconcile();
     return this.status();
   }
 
   async startInstance(instanceId) {
+    this.#assertRestartSettled();
     if (!this.fleet) {
       throw new TypeError("startInstance 只适用于 managed Bridge 配置");
     }
@@ -325,6 +381,7 @@ export class BridgeManager {
   }
 
   async stopInstance(instanceId) {
+    this.#assertRestartSettled();
     if (!this.fleet) {
       throw new TypeError("stopInstance 只适用于 managed Bridge 配置");
     }
@@ -332,6 +389,7 @@ export class BridgeManager {
   }
 
   async switchTo(instanceId, options = {}) {
+    this.#assertRestartSettled();
     if (!this.fleet) {
       throw new TypeError("人工切换只适用于 managed Bridge 配置");
     }
