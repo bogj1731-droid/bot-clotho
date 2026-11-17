@@ -1,6 +1,6 @@
 # Bridge 模块化开发方案：NapCat、LuckyLilliaBot、Lagrange
 
-> 状态：开发方案；P0 部分证据、P1–P4 已实施（仅合成假 socket 验证，P0 外部版本证据仍为 unknown），P5–P6 未完成。日期：2026-11-16。代码核对基线：`89005996161eb4fe6fdf07b3cdc4a4f5e3885f27`；P1 实施基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`；P1 检查点：`1829717ad585a79a8231b8e9434ff2dcad575fea`（P2/P3 基于该工作区实现，未提交）。
+> 状态：开发方案；P0 部分证据、P1–P5 已实施（仅合成假 socket/纯函数/直接 HTTP handler 验证，P0 外部版本证据与 P5 真实浏览器仍为 unknown），P6 未完成。日期：2026-11-16（P5 记录 2026-11-17）。代码核对基线：`89005996161eb4fe6fdf07b3cdc4a4f5e3885f27`；P1 实施基线：`cfd34ac81132b4b71085961848ad9762bc8c8bf7`；P1 检查点：`1829717ad585a79a8231b8e9434ff2dcad575fea`（P2/P3 基于该工作区实现，未提交）。
 > 本文不是安装成功证明，也不表示三个后端当前均能登录 QQ。实施与真实账号联调须另行确认。
 
 ## 1. 目标、范围与决策
@@ -379,9 +379,9 @@ createBridge({ instanceConfig, logger, guards, clock, socketFactory })
 
 本文交付不自动启动实施，不自动派发编码子代理，不启动真实 QQ、不 push。下一次实施确认应明确首个替代后端优先级、基础功能范围，以及是否允许 P6 的真实最小联调。
 
-## 11. 实施进度（P0 部分证据、P1–P4 已完成，2026-11-16）
+## 11. 实施进度（P0 部分证据、P1–P5 已完成，2026-11-16；P5 记录 2026-11-17）
 
-本节只记录已经发生的代码与合成验证，不改变前文方案；详细接口与交接见 `docs/BRIDGE-IMPLEMENTATION.md`。
+本节只记录已经发生的代码与合成验证，不改变前文方案；详细接口与交接见 `docs/BRIDGE-IMPLEMENTATION.md`，P4/P5 另见 `docs/BRIDGE-IMPLEMENTATION-P4.md` 与 `docs/BRIDGE-IMPLEMENTATION-P5.md`。
 
 ### 11.1 已完成
 
@@ -429,11 +429,29 @@ P4 代码边界已按批准范围实现，详细接口、配置 schema 与调用
   16 旧跳过；`test/message-batcher.test.js` 20/20；11 个产品改动文件 `node --check` 通过。
   未运行全量测试。真实 LLBot/Lagrange/NapCat 连接、登录、外发与真实空间 Cookie 仍未验证。
 
-### 11.4 仍未完成 / 仍为 unknown
+### 11.4 P5 已完成（2026-11-17，仅合成/直接 handler）
+
+P5 管理界面、CAS/debug 锁、脱敏与业务失败提示已接入现有设置页/API。此前一次 P5 尝试在写入阶段
+被范围权限拒绝而停止，未留下可复用验证结论；本次接管原 4 个未验证文件，修复
+`public/bridge-helpers.js:1–2` 的具名导出缺失（唯一产品编辑），其余三个产品文件只做核对、测试与
+语法检查，未重写。详细见 `docs/BRIDGE-IMPLEMENTATION-P5.md`。
+
+- 新实例默认 `enabled:false`；managed 空/全停用不回落 legacy；声明启用、运行、就绪、owner、
+  账号核验、连接与能力分开呈现。
+- 设置 PATCH 继续用 `src/config.js` 的 expectedVersion CAS 与既有 debug 锁；409 后前端重新读取
+  并让用户确认；空 token 按 instanceId 保留，星号遮敏归一为空，公开配置剔除 token。
+- start/stop/switch 按 manager 真实 `ready/running/status` 判成功；HTTP 200 不等于业务成功，
+  失败原因保留且不重放 unknown。
+- 验证：`test/bridge-p5.test.js` 5/5；`test/config.test.js` 8/8；4 个 JS 文件 `node --check`
+  通过。未启动应用/浏览器/真实后端，未做 TCP 监听，未跑全量。
+
+### 11.5 仍未完成 / 仍为 unknown
 
 - P0 外部证据未补齐：LLBot 仓库归属与版本、Lagrange.OneBot 具体 WS 配置/版本、官方文档正文均未取到；不是“三后端 P0 全通过”。
 - P2/P3 代码边界已实现，但真实 LLBot/Lagrange 连接、登录、消息 ID 与发送回执未验证；P0 版本/配置正文仍 unknown，不能宣称替代后端可用。
 - P4 代码边界已实现，但真实后端切换、真实账号在途结算、后台晚安/回访的实际运行、
-  真实空间 Cookie 失效与人工回滚演练仍未验证；P5 管理 UI/CAS 接入、P6 真实账号与外发未做。
+  真实空间 Cookie 失效与人工回滚演练仍未验证；P6 真实账号与外发未做。
   P4 没有自动故障转移、历史回灌、跨后端 ID 映射或同账号双活；人工切换仍是显式操作。
+- P5 管理 UI/CAS/脱敏已实现并有合成与直接 handler 证据，但真实浏览器 DOM、完整 index 启动、
+  真实后端账号核验/切换/停用与页面交互仍未验证；不把 `node --check` 当浏览器或真实后端通过。
 - 真实 NapCat/LLBot/Lagrange 连接、登录、消息 ID 与发送回执均未验证；真实账号探测与安装不属于本阶段。

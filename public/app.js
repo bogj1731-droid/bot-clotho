@@ -1,3 +1,14 @@
+import {
+  BRIDGE_MODULE_IDS,
+  BRIDGE_MODULE_LABELS,
+  bridgeActionOutcome,
+  bridgeBaselineConfig,
+  bridgeConfigPatch,
+  bridgeInstanceDraftsFromConfig,
+  bridgeStatusView,
+  defaultBridgeInstanceDraft,
+} from "./bridge-helpers.js";
+
 const TOKEN_KEY = "xiaoyu.console.token";
 const LEDGER_PAGE_LIMIT = 50;
 const BACKUP_UPLOAD_LIMIT_BYTES = 64 * 1024 * 1024;
@@ -36,6 +47,9 @@ const state = {
   statusUpdatedAt: null,
   config: null,
   configLoaded: false,
+  bridgeStatus: null,
+  bridgeBaselineInstances: [],
+  bridgeDraftSeq: 0,
   memories: [],
   memoriesLoaded: false,
   memoryScopes: [],
@@ -223,6 +237,15 @@ const elements = {
   onebotUrl: document.querySelector("#onebotUrl"),
   onebotToken: document.querySelector("#onebotToken"),
   onebotEnabled: document.querySelector("#onebotEnabled"),
+  bridgeMode: document.querySelector("#bridgeMode"),
+  bridgeQzoneInstanceId: document.querySelector("#bridgeQzoneInstanceId"),
+  bridgeInstances: document.querySelector("#bridgeInstances"),
+  bridgeAddInstance: document.querySelector("#bridgeAddInstance"),
+  bridgeStatusNote: document.querySelector("#bridgeStatusNote"),
+  bridgeStatusList: document.querySelector("#bridgeStatusList"),
+  bridgeModuleList: document.querySelector("#bridgeModuleList"),
+  bridgeError: document.querySelector("#bridgeError"),
+  refreshBridgeButton: document.querySelector("#refreshBridgeButton"),
   policyAutoActions: document.querySelector("#policyAutoActions"),
   policyPaused: document.querySelector("#policyPaused"),
   policyAllowedUsers: document.querySelector("#policyAllowedUsers"),
@@ -1116,7 +1139,372 @@ function fillConfigForm(config) {
   elements.autonomyTimezone.value = String(
     firstDefined(readPath(config, "autonomy.timezone"), "") || "",
   );
+  fillBridgeEditor(readPath(config, "bridges"));
   state.transportSnapshot = transportSnapshotFromForm();
+}
+
+function fillBridgeEditor(bridges) {
+  const source = isPlainObject(bridges) ? bridges : {};
+  state.bridgeBaselineInstances = Array.isArray(source.instances)
+    ? source.instances
+    : [];
+  state.bridgeDraftSeq = 0;
+  elements.bridgeMode.value = source.mode === "managed" ? "managed" : "legacy";
+  elements.bridgeQzoneInstanceId.value = String(source.qzoneInstanceId ?? "");
+  elements.bridgeInstances.replaceChildren();
+  for (const draft of bridgeInstanceDraftsFromConfig(source)) {
+    const seq = Number.parseInt(
+      String(draft.instanceId).replace(/^bridge-/, ""),
+      10,
+    );
+    if (Number.isSafeInteger(seq) && seq > state.bridgeDraftSeq) {
+      state.bridgeDraftSeq = seq;
+    }
+    elements.bridgeInstances.append(createBridgeInstanceRow(draft));
+  }
+}
+
+function bridgeInput(field, type = "text", value = "", placeholder = "") {
+  const input = document.createElement("input");
+  input.type = type;
+  input.dataset.bridgeField = field;
+  input.value = value;
+  if (placeholder) input.placeholder = placeholder;
+  return input;
+}
+
+function bridgeFieldLabel(labelText, control, className = "field") {
+  const label = document.createElement("label");
+  label.className = className;
+  const span = document.createElement("span");
+  span.textContent = labelText;
+  label.append(span, control);
+  return label;
+}
+
+function createBridgeInstanceRow(draft) {
+  const row = document.createElement("div");
+  row.className = "console-item bridge-instance-row";
+  row.dataset.bridgeInstance = "true";
+  row.dataset.baseInstanceId = draft.baseInstanceId || draft.instanceId || "";
+
+  const head = document.createElement("div");
+  head.className = "form-grid";
+  const moduleSelect = document.createElement("select");
+  moduleSelect.dataset.bridgeField = "moduleId";
+  for (const moduleId of BRIDGE_MODULE_IDS) {
+    const option = document.createElement("option");
+    option.value = moduleId;
+    option.textContent = BRIDGE_MODULE_LABELS[moduleId];
+    moduleSelect.append(option);
+  }
+  moduleSelect.value = draft.moduleId;
+  head.append(
+    bridgeFieldLabel(
+      "实例 ID",
+      bridgeInput(
+        "instanceId",
+        "text",
+        draft.instanceId,
+        "实例 ID（必填且唯一）",
+      ),
+    ),
+    bridgeFieldLabel("实现模块", moduleSelect),
+  );
+  row.append(head);
+
+  const body = document.createElement("div");
+  body.className = "form-grid";
+  body.append(
+    bridgeFieldLabel(
+      "WebSocket URL",
+      bridgeInput("url", "url", draft.url, "ws:// 或 wss://"),
+      "field field-wide",
+    ),
+    bridgeFieldLabel(
+      "Token（留空保持原值）",
+      bridgeInput("token", "password", "", "留空保持不变"),
+    ),
+    bridgeFieldLabel(
+      "期望账号 ID",
+      bridgeInput(
+        "expectedAccountId",
+        "text",
+        draft.expectedAccountId,
+        "留空表示只按实际登录核验",
+      ),
+    ),
+    bridgeFieldLabel(
+      "命名空间",
+      bridgeInput("namespace", "text", draft.namespace, "default"),
+    ),
+  );
+  row.append(body);
+
+  const enabled = bridgeInput("enabled", "checkbox");
+  enabled.checked = draft.enabled === true;
+  row.append(
+    bridgeFieldLabel(
+      "声明启用（保存后由既有 reconcile 尝试对齐）",
+      enabled,
+      "checkbox-row",
+    ),
+  );
+
+  const actions = document.createElement("div");
+  actions.className = "action-row";
+  const remove = document.createElement("button");
+  remove.className = "small-button danger-button";
+  remove.type = "button";
+  remove.textContent = "移除实例";
+  remove.addEventListener("click", () => {
+    row.remove();
+    markSettingsDirty();
+  });
+  actions.append(remove);
+  row.append(actions);
+  return row;
+}
+
+function collectBridgeInstanceDrafts() {
+  return [...elements.bridgeInstances.querySelectorAll("[data-bridge-instance]")].map(
+    (row) => {
+      const field = (name) =>
+        row.querySelector(`[data-bridge-field="${name}"]`);
+      const value = (name) => field(name)?.value ?? "";
+      return {
+        baseInstanceId: row.dataset.baseInstanceId || "",
+        instanceId: value("instanceId"),
+        moduleId: value("moduleId"),
+        enabled: Boolean(field("enabled")?.checked),
+        namespace: value("namespace"),
+        url: value("url"),
+        token: value("token"),
+        expectedAccountId: value("expectedAccountId"),
+      };
+    },
+  );
+}
+
+function nextBridgeInstanceId() {
+  const used = new Set(
+    collectBridgeInstanceDrafts().map((draft) => draft.instanceId),
+  );
+  let seq = Math.max(1, state.bridgeDraftSeq + 1);
+  while (used.has(`bridge-${seq}`)) seq += 1;
+  state.bridgeDraftSeq = seq;
+  return `bridge-${seq}`;
+}
+
+function addBridgeInstanceRow() {
+  const draft = defaultBridgeInstanceDraft(0);
+  draft.instanceId = nextBridgeInstanceId();
+  elements.bridgeInstances.append(createBridgeInstanceRow(draft));
+  markSettingsDirty();
+  showToast("已添加默认关闭的 Bridge 实例；保存前不会启动。");
+}
+
+function expectedAccountIdForInstance(instanceId) {
+  const draft = collectBridgeInstanceDrafts().find(
+    (item) =>
+      item.instanceId === instanceId || item.baseInstanceId === instanceId,
+  );
+  return draft?.expectedAccountId?.trim() ?? "";
+}
+
+function normalizeBridgeBaseline(config) {
+  if (!isPlainObject(config)) return config;
+  const bridges = isPlainObject(config.bridges) ? config.bridges : {};
+  return { ...config, bridges: bridgeBaselineConfig(bridges) };
+}
+
+async function loadBridgeStatus({ notify = false } = {}) {
+  if (!state.token) return false;
+  try {
+    const payload = await requestJson("/api/bridges");
+    state.bridgeStatus = isPlainObject(payload) ? payload : {};
+    renderBridgeStatus();
+    if (payload?.ok === false) {
+      setInlineError(
+        elements.bridgeError,
+        String(payload.reason ?? "Bridge 状态不可用"),
+      );
+    } else {
+      setInlineError(elements.bridgeError, "");
+    }
+    if (notify) showToast("Bridge 状态已刷新。");
+    return true;
+  } catch (error) {
+    state.bridgeStatus = {
+      ok: false,
+      available: false,
+      reason: getErrorMessage(error),
+    };
+    renderBridgeStatus();
+    setInlineError(elements.bridgeError, getErrorMessage(error));
+    if (notify) showToast(getErrorMessage(error), "error");
+    return false;
+  }
+}
+
+function createBridgeModuleRow(module) {
+  const card = document.createElement("div");
+  card.className = "console-item";
+  const title = document.createElement("strong");
+  title.textContent = `${module.label}（${module.moduleId}）· ${
+    module.implemented ? "已实现" : "未实现"
+  }${module.legacy ? " · 旧兼容" : ""}`;
+  card.append(title);
+  const evidence = document.createElement("p");
+  evidence.className = "field-note";
+  evidence.textContent = `证据：${module.evidenceText}`;
+  card.append(evidence);
+  for (const capability of module.capabilityLines) {
+    const line = document.createElement("p");
+    line.className = "field-note";
+    line.textContent = capability.line;
+    card.append(line);
+  }
+  if (module.note) {
+    const note = document.createElement("p");
+    note.className = "field-note";
+    note.textContent = module.note;
+    card.append(note);
+  }
+  return card;
+}
+
+function createBridgeStatusRow(row) {
+  const card = document.createElement("div");
+  card.className = "console-item";
+  const title = document.createElement("strong");
+  title.textContent = `${row.label}（${row.instanceId}）`;
+  card.append(title);
+
+  const declared = document.createElement("p");
+  declared.textContent = `声明 ${
+    row.declaredEnabled ? "已启用" : "未启用"
+  } · 运行 ${row.running ? "中" : "未运行"} · 就绪 ${
+    row.ready ? "是" : "否"
+  } · owner ${row.owner ? "是" : "否"} · 状态 ${row.state}${
+    row.fenced ? " · 已 fence" : ""
+  }`;
+  card.append(declared);
+
+  const account = document.createElement("p");
+  account.textContent = `账号核验 ${row.accountVerification}（verified=${
+    row.accountVerified ? "是" : "否"
+  }，mismatch=${row.accountMismatch ? "是" : "否"}，expected=${
+    row.expectedId || "未设置"
+  }，observed=${row.observedId || "未知"}）`;
+  card.append(account);
+
+  const transport = document.createElement("p");
+  transport.textContent = `传输 ${
+    row.transportConnected ? "已连接" : "未连接"
+  } · selfId ${row.selfId || "未知"} · 代次 ${
+    row.connectionGeneration
+  } · epoch ${row.epoch} · Token ${
+    row.declaredToken ? "已配置（不回显）" : "未配置"
+  }`;
+  card.append(transport);
+
+  if (row.errorText) {
+    const error = document.createElement("p");
+    error.className = "field-note";
+    error.textContent = `最后错误：${row.errorText}`;
+    card.append(error);
+  }
+  if (row.actionHint) {
+    const hint = document.createElement("p");
+    hint.className = "field-note";
+    hint.textContent = row.actionHint;
+    card.append(hint);
+  }
+  for (const capability of row.capabilityLines) {
+    const line = document.createElement("p");
+    line.className = "field-note";
+    line.textContent = `${capability.line} · 证据 ${capability.evidenceText}`;
+    card.append(line);
+  }
+  if (row.managementAvailable) {
+    const actions = document.createElement("div");
+    actions.className = "action-row";
+    for (const [action, label] of [
+      ["start", "启动"],
+      ["stop", "停止"],
+      ["switch", "切换到此实例"],
+    ]) {
+      const button = document.createElement("button");
+      button.className = "small-button";
+      button.type = "button";
+      button.textContent = label;
+      button.addEventListener("click", () => {
+        runBridgeAction(row.instanceId, action);
+      });
+      actions.append(button);
+    }
+    card.append(actions);
+  }
+  return card;
+}
+
+function renderBridgeStatus() {
+  const view = bridgeStatusView(state.bridgeStatus);
+  setNodeText(elements.bridgeStatusNote, view.note);
+  elements.bridgeStatusList.replaceChildren();
+  for (const row of view.rows) {
+    elements.bridgeStatusList.append(createBridgeStatusRow(row));
+  }
+  if (!view.rows.length) {
+    const empty = document.createElement("p");
+    empty.className = "console-empty";
+    empty.textContent =
+      view.mode === "managed"
+        ? "没有实例。添加实例时默认关闭；保存后仍需显式启动。"
+        : "legacy 模式没有独立实例状态。";
+    elements.bridgeStatusList.append(empty);
+  }
+  elements.bridgeModuleList.replaceChildren();
+  for (const module of view.modules) {
+    elements.bridgeModuleList.append(createBridgeModuleRow(module));
+  }
+  if (!view.modules.length) {
+    const empty = document.createElement("p");
+    empty.className = "console-empty";
+    empty.textContent =
+      "模块清单不可用；不会用 NapCat 能力替代未知模块。";
+    elements.bridgeModuleList.append(empty);
+  }
+}
+
+async function runBridgeAction(instanceId, action) {
+  setInlineError(elements.bridgeError, "");
+  const label =
+    action === "start" ? "启动" : action === "stop" ? "停止" : "切换";
+  try {
+    const body = {};
+    if (action === "switch") {
+      const expected = expectedAccountIdForInstance(instanceId);
+      if (expected) body.expectedAccountId = expected;
+    }
+    const payload = await requestJson(
+      `/api/bridges/instances/${encodeURIComponent(instanceId)}/${action}`,
+      { method: "POST", body },
+    );
+    const outcome = bridgeActionOutcome(action, payload);
+    if (outcome.ok) {
+      showToast(outcome.message);
+    } else {
+      setInlineError(elements.bridgeError, outcome.message);
+      showToast(outcome.message, "error");
+    }
+    await loadBridgeStatus();
+  } catch (error) {
+    const message = `${label}失败：${getErrorMessage(error)}`;
+    setInlineError(elements.bridgeError, message);
+    showToast(message, "error");
+  }
 }
 
 async function loadSettings({ notify = false } = {}) {
@@ -1339,6 +1727,14 @@ function collectConfigPatch() {
     },
     qq,
     onebot,
+    bridges: bridgeConfigPatch(
+      {
+        mode: elements.bridgeMode.value,
+        qzoneInstanceId: elements.bridgeQzoneInstanceId.value.trim(),
+      },
+      collectBridgeInstanceDrafts(),
+      state.bridgeBaselineInstances,
+    ),
     policy,
     qzone: {
       enabled: elements.qzoneEnabled.checked,
@@ -1600,7 +1996,7 @@ function applySettingsPayload(payload) {
   }
   if (isPlainObject(data.config)) {
     state.config = data.config;
-    state.settingsBaseline = data.config;
+    state.settingsBaseline = normalizeBridgeBaseline(data.config);
     state.configLoaded = true;
     fillConfigForm(data.config);
   }
@@ -1673,7 +2069,11 @@ async function saveSettings() {
       transportChanged || response?.transportRestartRequired === true
     );
     showToast("设置已保存。");
-    await Promise.allSettled([loadStatus(), loadQzoneCommentsStatus()]);
+    await Promise.allSettled([
+      loadStatus(),
+      loadQzoneCommentsStatus(),
+      loadBridgeStatus(),
+    ]);
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
       await loadSettings();
@@ -4062,6 +4462,12 @@ function bindEvents() {
   elements.refreshSettingsButton.addEventListener("click", () => {
     loadSettings({ notify: true });
   });
+  elements.refreshBridgeButton.addEventListener("click", () => {
+    loadBridgeStatus({ notify: true });
+  });
+  elements.bridgeAddInstance.addEventListener("click", () => {
+    addBridgeInstanceRow();
+  });
   for (const button of document.querySelectorAll("[data-preset]")) {
     button.addEventListener("click", () => previewPreset(button.dataset.preset));
   }
@@ -4125,7 +4531,11 @@ async function initialize() {
   clearTokenProblem();
   const statusLoaded = await loadStatus();
   if (statusLoaded || !state.authInvalid) {
-    await Promise.allSettled([loadSettings(), loadRuntime()]);
+    await Promise.allSettled([
+      loadSettings(),
+      loadRuntime(),
+      loadBridgeStatus(),
+    ]);
   }
 }
 

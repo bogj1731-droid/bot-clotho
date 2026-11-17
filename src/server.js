@@ -16,6 +16,7 @@ import {
   configPresets,
 } from "./console/settings.js";
 import { createConsoleView } from "./console/view.js";
+import { listBridgeModules } from "./bridges/registry.js";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PUBLIC_DIR = path.resolve(MODULE_DIR, "..", "public");
@@ -472,6 +473,44 @@ function asSafeError(error) {
   };
 }
 
+function bridgeInstanceFromStatus(status, instanceId) {
+  const instances = Array.isArray(status?.instances)
+    ? status.instances
+    : status?.instance
+      ? [status.instance]
+      : [];
+  return instances.find((item) => item && item.instanceId === instanceId) ?? null;
+}
+
+function bridgeActionError(error) {
+  if (error instanceof RequestError) return error;
+  if (error instanceof TypeError) {
+    return new RequestError(
+      400,
+      redactSecrets(String(error.message)).slice(0, 500),
+      "BRIDGE_MANAGED_ONLY",
+    );
+  }
+  const code =
+    typeof error?.code === "string" && error.code
+      ? error.code
+      : "BRIDGE_ACTION_FAILED";
+  const message = redactSecrets(String(error?.message ?? "Bridge 操作失败")).slice(
+    0,
+    500,
+  );
+  const conflict =
+    code === "BRIDGE_INSTANCE_DISABLED" ||
+    code.startsWith("BRIDGE_SWITCH_") ||
+    code === "account-in-use" ||
+    code === "account-mismatch";
+  return new RequestError(
+    code === "BRIDGE_INSTANCE_NOT_FOUND" ? 404 : conflict ? 409 : 500,
+    message,
+    code,
+  );
+}
+
 export function generateConsoleToken() {
   return randomBytes(32).toString("base64url");
 }
@@ -878,6 +917,146 @@ export function createWebServer({
       if (route.startsWith("/api/governance/")) {
         const handled = await handleGovernanceApi(req, res, route, requestUrl);
         if (handled) return;
+      }
+
+      if (route === "/api/bridges") {
+        requireMethod(req, "GET");
+        const bridgeManager = adapters.onebot;
+        if (!bridgeManager || typeof bridgeManager.status !== "function") {
+          sendJson(res, 200, {
+            ok: false,
+            available: false,
+            reason: "服务端未装配 Bridge 管理",
+            modules: listBridgeModules(),
+          });
+          return;
+        }
+        const status = await bridgeManager.status();
+        const declared =
+          typeof bridgeManager.configEffective === "function"
+            ? publicConfig(await bridgeManager.configEffective())
+            : null;
+        sendJson(res, 200, {
+          ok: true,
+          available: true,
+          mode: typeof status?.mode === "string" ? status.mode : "legacy",
+          declared,
+          status,
+          modules: listBridgeModules(),
+        });
+        return;
+      }
+
+      const bridgeActionMatch = /^\/api\/bridges\/instances\/([^/]+)\/(start|stop|switch)$/.exec(
+        route,
+      );
+      if (bridgeActionMatch) {
+        requireMethod(req, "POST");
+        const bridgeManager = adapters.onebot;
+        const action = bridgeActionMatch[2];
+        const managerMethod =
+          action === "switch"
+            ? bridgeManager?.switchTo
+            : bridgeManager?.[`${action}Instance`];
+        if (
+          !bridgeManager ||
+          typeof managerMethod !== "function" ||
+          typeof bridgeManager.status !== "function"
+        ) {
+          throw new RequestError(503, "Bridge 管理不可用", "BRIDGE_UNAVAILABLE");
+        }
+        let instanceId;
+        try {
+          instanceId = decodeURIComponent(bridgeActionMatch[1]).trim();
+        } catch {
+          throw new RequestError(
+            400,
+            "实例 ID 编码无效",
+            "BRIDGE_INSTANCE_ID_INVALID",
+          );
+        }
+        if (!instanceId) {
+          throw new RequestError(
+            400,
+            "实例 ID 不能为空",
+            "BRIDGE_INSTANCE_ID_INVALID",
+          );
+        }
+        const body =
+          action === "switch" ? await readOptionalJsonBody(req) : {};
+        if (!plainObject(body)) {
+          throw new RequestError(
+            400,
+            "请求体必须是 JSON 对象",
+            "VALIDATION_ERROR",
+          );
+        }
+        const options = {};
+        if (action === "switch") {
+          if (body.expectedAccountId !== undefined && body.expectedAccountId !== null) {
+            if (typeof body.expectedAccountId !== "string") {
+              throw new RequestError(
+                400,
+                "expectedAccountId 必须是字符串",
+                "VALIDATION_ERROR",
+              );
+            }
+            const expected = body.expectedAccountId.trim();
+            if (expected) options.expectedAccountId = expected;
+          }
+          if (body.timeoutMs !== undefined && body.timeoutMs !== null) {
+            if (!Number.isSafeInteger(body.timeoutMs) || body.timeoutMs <= 0) {
+              throw new RequestError(
+                400,
+                "timeoutMs 必须是正整数",
+                "VALIDATION_ERROR",
+              );
+            }
+            options.timeoutMs = body.timeoutMs;
+          }
+        }
+        try {
+          if (action === "start") {
+            const status = await bridgeManager.startInstance(instanceId);
+            const instance = bridgeInstanceFromStatus(status, instanceId);
+            sendJson(res, 200, {
+              ok: true,
+              action: "start",
+              instanceId,
+              ready: instance?.ready === true,
+              instance,
+              status,
+            });
+            return;
+          }
+          if (action === "stop") {
+            const status = await bridgeManager.stopInstance(instanceId);
+            const instance = bridgeInstanceFromStatus(status, instanceId);
+            sendJson(res, 200, {
+              ok: true,
+              action: "stop",
+              instanceId,
+              running: instance?.running === true,
+              instance,
+              status,
+            });
+            return;
+          }
+          const result = await bridgeManager.switchTo(instanceId, options);
+          const status = await bridgeManager.status();
+          sendJson(res, 200, {
+            ok:
+              result?.status === "switched" ||
+              result?.status === "already-owner",
+            action: "switch",
+            instanceId,
+            result,
+            status,
+          });
+          return;
+        } catch (error) {
+          throw bridgeActionError(error);
+        }
       }
 
       if (route === "/api/status" && req.method === "GET") {

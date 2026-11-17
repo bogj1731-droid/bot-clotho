@@ -631,6 +631,19 @@
               </details>
             </section>
 
+            <section class="console-panel" aria-labelledby="bridgeTitle">
+              <h3 id="bridgeTitle">Bridge 平台状态</h3>
+              <p class="panel-note">能力来自模块声明与合成样本，不等于真实后端已验证；连接、账号核验与 owner 分开显示。legacy 只使用旧 OneBot 配置，managed 空实例保持停止且不会隐式回落。</p>
+              <div class="inline-error" id="bridgeError" role="alert" hidden></div>
+              <p class="panel-note" id="bridgeStatusNote">尚未读取 Bridge 状态。</p>
+              <div class="console-list" id="bridgeStatusList"></div>
+              <p class="settings-section-label">模块能力声明</p>
+              <div class="console-list" id="bridgeModuleList"></div>
+              <div class="action-row">
+                <button class="secondary-button" id="refreshBridgeButton" type="button">刷新 Bridge 状态</button>
+              </div>
+            </section>
+
             <form id="configForm">
               <p class="settings-section-label">常用设置</p>
               <fieldset class="settings-group">
@@ -1077,6 +1090,34 @@
                     </span>
                   </label>
                 </div>
+              </fieldset>
+
+              <fieldset class="settings-group">
+                <legend>
+                  <span class="legend-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h7"></path><path d="M17 14v6M14 17h6"></path></svg>
+                  </span>
+                  Bridge 平台实例
+                </legend>
+                <p class="field-note">新实例默认关闭；enabled 只是配置意图，实际连接、账号核验与 owner 以上方状态为准。Token 留空保持原值，遮敏星号不会保存。启动/停止/切换只按显式操作调用 manager，返回失败时不会提示成功。</p>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>配置模式</span>
+                    <select id="bridgeMode" name="bridgeMode">
+                      <option value="legacy">legacy（旧 OneBot 配置）</option>
+                      <option value="managed">managed（显式实例）</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>空间实例 ID（仅 NapCat owner）</span>
+                    <input id="bridgeQzoneInstanceId" name="bridgeQzoneInstanceId" type="text" spellcheck="false" autocomplete="off">
+                  </label>
+                </div>
+                <div class="bridge-instance-list" id="bridgeInstances"></div>
+                <div class="action-row">
+                  <button class="secondary-button" id="bridgeAddInstance" type="button">添加实例（默认关闭）</button>
+                </div>
+                <p class="field-note">移除实例只从配置删除；已有历史、审计与在途事实仍然保留，不会被重放或回滚。</p>
               </fieldset>
 
               <fieldset class="settings-group">
