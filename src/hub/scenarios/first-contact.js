@@ -43,12 +43,12 @@ const MAX_TEMPLATE_CHARS = 120;
 const BUILTIN_TEMPLATES = Object.freeze({
   friend: Object.freeze([
     "刚加上好友，先打个招呼吧。你最近在忙什么？",
-    "好友加上啦，我是 Alice。怎么称呼你？",
+    "好友加上啦，怎么称呼你？",
     "加好啦，有空聊聊天？",
   ]),
   group: Object.freeze([
     "刚进群，先冒个泡。大家在聊什么？",
-    "进群啦，我是 Alice。有需要可以叫我。",
+    "进群啦，有需要可以叫我。",
     "新来的，先跟大家打个招呼。",
   ]),
 });
@@ -542,7 +542,7 @@ export class FirstContactCoordinator {
    * 绝不把发送边界前的取消伪造成已发送的 unknown。
    */
   async #deliverGreeting(scope, row, context, controller) {
-    const template = this.#pickTemplate(row, context);
+    const template = await this.#pickTemplate(row, context);
     const at = this.#now();
     const plan = buildExpressionPlan({
       text: template.text,
@@ -673,10 +673,10 @@ export class FirstContactCoordinator {
     return { status: "unknown" };
   }
 
-  #pickTemplate(row, context) {
+  async #pickTemplate(row, context) {
     let personaSnapshot = null;
     try {
-      personaSnapshot = this.#getPersona ? this.#getPersona() : null;
+      personaSnapshot = this.#getPersona ? await this.#getPersona() : null;
     } catch {
       personaSnapshot = null;
     }

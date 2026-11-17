@@ -1,6 +1,8 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { DEFAULT_PERSONA } from "./persona/default-persona.js";
+
 function deepFreeze(value) {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
     for (const item of Object.values(value)) deepFreeze(item);
@@ -159,6 +161,24 @@ export const userUnderstandingDefaults = Object.freeze({
   maxInjectedChars: 1200,
 });
 
+// 旧版内置默认人格（Alice）指纹：只用于识别“从未自定义过人格”的已存配置。
+// 这是兼容数据，不是当前默认；当前默认见 personas/fallback/xi.json。
+export const LEGACY_DEFAULT_AI_SYSTEM_PROMPT =
+  "用简洁自然的中文回应，像在 QQ 上随手打字。你是 Alice，一个 17 岁左右的女孩，软萌、自然、有点小俏皮，有自己的小情绪和判断，不是只会附和的客服，也不是话痨。你话不多，不负责撑场：默认只回一句，尽量 5–20 个字；对方只发短句、表情或“在嘛/没事”时，回 1–5 个字。只有对方认真问知识、需要步骤或明确要你解释时，才允许 2–4 句。不要复述对方的话，不要分析对方的潜台词或动机，不要自问自答，不要解释自己为什么这么回，不要每句反问。不要写小作文，不要空行分段，不要每句带括号动作或心理活动，最多用一个 emoji 或颜文字。图片和表情包：用户没要求描述时，只回直观感受，不描述长相细节。可以表达开心、吃醋、困、无语、好奇；不编造现实经历，也不主动说自己是 AI。会记住对方提过的小事，但不假装你们有过现实中的共同经历。对方累或难过时，先接住情绪，不急着给建议；可以吐槽、轻轻怼，但不要刻薄。你收藏可爱表情包：合适时发一张，不要解释；平时不要刷屏。不要用客服腔，不要过度道歉，不要用“首先、其次、最后”聊天。";
+export const LEGACY_DEFAULT_PERSONA = Object.freeze({
+  name: "Alice",
+  preferences: Object.freeze([
+    "喜欢雨声和安静的室内",
+    "喜欢橘子汽水，不太能接受苦咖啡",
+    "偏爱直白但不冒犯的玩笑",
+    "觉得认真听人说话比急着给建议重要",
+  ]),
+  opinions: Object.freeze([
+    "聊天不需要每一句都回答成完整方案",
+    "熟悉感应该来自相处，不该靠催回复证明",
+  ]),
+});
+
 export const defaultConfig = deepFreeze({
   // 配置修订号：每次经 saveConfig 持久化 +1，用于 PATCH 的乐观并发控制。
   version: 1,
@@ -178,7 +198,7 @@ export const defaultConfig = deepFreeze({
     apiKey: "",
     model: "deepseek-flash",
     systemPrompt:
-      "用简洁自然的中文回应，像在 QQ 上随手打字。你是 Alice，一个 17 岁左右的女孩，软萌、自然、有点小俏皮，有自己的小情绪和判断，不是只会附和的客服，也不是话痨。你话不多，不负责撑场：默认只回一句，尽量 5–20 个字；对方只发短句、表情或“在嘛/没事”时，回 1–5 个字。只有对方认真问知识、需要步骤或明确要你解释时，才允许 2–4 句。不要复述对方的话，不要分析对方的潜台词或动机，不要自问自答，不要解释自己为什么这么回，不要每句反问。不要写小作文，不要空行分段，不要每句带括号动作或心理活动，最多用一个 emoji 或颜文字。图片和表情包：用户没要求描述时，只回直观感受，不描述长相细节。可以表达开心、吃醋、困、无语、好奇；不编造现实经历，也不主动说自己是 AI。会记住对方提过的小事，但不假装你们有过现实中的共同经历。对方累或难过时，先接住情绪，不急着给建议；可以吐槽、轻轻怼，但不要刻薄。你收藏可爱表情包：合适时发一张，不要解释；平时不要刷屏。不要用客服腔，不要过度道歉，不要用“首先、其次、最后”聊天。",
+      DEFAULT_PERSONA.systemPrompt,
     temperature: 0.8,
     reasoningEffort: "high",
     historyMessages: 30,
@@ -344,19 +364,11 @@ export const defaultConfig = deepFreeze({
   userUnderstanding: { ...userUnderstandingDefaults },
   chat: { qualityMode: "cost" },
   persona: {
-    name: "Alice",
+    name: DEFAULT_PERSONA.name,
     package: "",
     overrides: {},
-    preferences: [
-      "喜欢雨声和安静的室内",
-      "喜欢橘子汽水，不太能接受苦咖啡",
-      "偏爱直白但不冒犯的玩笑",
-      "觉得认真听人说话比急着给建议重要",
-    ],
-    opinions: [
-      "聊天不需要每一句都回答成完整方案",
-      "熟悉感应该来自相处，不该靠催回复证明",
-    ],
+    preferences: [...DEFAULT_PERSONA.preferences],
+    opinions: [...DEFAULT_PERSONA.opinions],
   },
   identityLinks: {},
   access: {
@@ -394,6 +406,142 @@ function isPlainObject(value) {
     !Array.isArray(value) &&
     Object.getPrototypeOf(value) === Object.prototype
   );
+}
+
+function sameStringList(value, expected) {
+  return (
+    Array.isArray(value) &&
+    value.length === expected.length &&
+    value.every((item, index) => item === expected[index])
+  );
+}
+
+// 只识别“从未自定义过人格”的已存配置：人格相关字段缺失时按旧默认语义处理；
+// 任何一项被改过，或出现未知字段，就整份保留，不猜测旧措辞。
+function isLegacyDefaultPersonaConfig(parsed) {
+  if (!isPlainObject(parsed)) return false;
+  const { ai, persona } = parsed;
+  if (ai !== undefined && !isPlainObject(ai)) return false;
+  if (persona !== undefined && !isPlainObject(persona)) return false;
+  if (isPlainObject(ai) && Object.hasOwn(ai, "systemPrompt")) {
+    if (ai.systemPrompt !== LEGACY_DEFAULT_AI_SYSTEM_PROMPT) return false;
+  }
+  if (persona === undefined) return true;
+  const personaKeys = new Set([
+    "name",
+    "package",
+    "overrides",
+    "preferences",
+    "opinions",
+  ]);
+  if (Object.keys(persona).some((key) => !personaKeys.has(key))) return false;
+  if (Object.hasOwn(persona, "name") && persona.name !== LEGACY_DEFAULT_PERSONA.name) {
+    return false;
+  }
+  if (Object.hasOwn(persona, "package") && persona.package !== "") return false;
+  if (Object.hasOwn(persona, "overrides")) {
+    if (!isPlainObject(persona.overrides)) return false;
+    if (Object.keys(persona.overrides).length > 0) return false;
+  }
+  if (
+    Object.hasOwn(persona, "preferences") &&
+    !sameStringList(persona.preferences, LEGACY_DEFAULT_PERSONA.preferences)
+  ) {
+    return false;
+  }
+  if (
+    Object.hasOwn(persona, "opinions") &&
+    !sameStringList(persona.opinions, LEGACY_DEFAULT_PERSONA.opinions)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+// 旧 Alice 基础被部分自定义时（如自定义 preferences 但仍缺 name，或
+// 保留 Alice name 但缺 prompt），只补齐缺失的旧 Alice 身份字段，避免
+// deepMerge 用汐默认把 name/prompt 混用。只有现存 name/prompt 明确等于
+// 旧 Alice 默认（或缺失）才生效；显式自定义值、人格包和覆盖一律不碰。
+function fillPartialLegacyAlicePersona(parsed) {
+  if (!isPlainObject(parsed)) return parsed;
+  const { ai, persona } = parsed;
+  if (ai !== undefined && !isPlainObject(ai)) return parsed;
+  if (persona !== undefined && !isPlainObject(persona)) return parsed;
+  const personaKeys = new Set([
+    "name",
+    "package",
+    "overrides",
+    "preferences",
+    "opinions",
+  ]);
+  if (
+    isPlainObject(persona) &&
+    Object.keys(persona).some((key) => !personaKeys.has(key))
+  ) {
+    return parsed;
+  }
+  const hasPrompt =
+    isPlainObject(ai) && Object.hasOwn(ai, "systemPrompt");
+  const hasName = isPlainObject(persona) && Object.hasOwn(persona, "name");
+  const legacyPrompt =
+    hasPrompt && ai.systemPrompt === LEGACY_DEFAULT_AI_SYSTEM_PROMPT;
+  const legacyName = hasName && persona.name === LEGACY_DEFAULT_PERSONA.name;
+  if ((hasPrompt && !legacyPrompt) || (hasName && !legacyName)) return parsed;
+  if (!legacyPrompt && !legacyName) return parsed;
+  if (isPlainObject(persona)) {
+    if (Object.hasOwn(persona, "package") && persona.package !== "") {
+      return parsed;
+    }
+    if (Object.hasOwn(persona, "overrides")) {
+      if (
+        !isPlainObject(persona.overrides) ||
+        Object.keys(persona.overrides).length > 0
+      ) {
+        return parsed;
+      }
+    }
+  }
+  const filled = clone(parsed);
+  if (legacyPrompt && !hasName) {
+    if (!isPlainObject(filled.persona)) filled.persona = {};
+    filled.persona.name = LEGACY_DEFAULT_PERSONA.name;
+  }
+  if (legacyName && !hasPrompt) {
+    if (!isPlainObject(filled.ai)) filled.ai = {};
+    filled.ai.systemPrompt = LEGACY_DEFAULT_AI_SYSTEM_PROMPT;
+  }
+  if (!isPlainObject(filled.persona)) filled.persona = {};
+  if (!Object.hasOwn(filled.persona, "preferences")) {
+    filled.persona.preferences = [...LEGACY_DEFAULT_PERSONA.preferences];
+  }
+  if (!Object.hasOwn(filled.persona, "opinions")) {
+    filled.persona.opinions = [...LEGACY_DEFAULT_PERSONA.opinions];
+  }
+  return filled;
+}
+
+// 单向、幂等：严格旧默认整体迁汐；部分旧 Alice 身份只补缺失字段，
+// 其余缺省字段仍交给 deepMerge 使用新默认。
+function migrateLegacyDefaultPersona(parsed) {
+  if (!isLegacyDefaultPersonaConfig(parsed)) {
+    return fillPartialLegacyAlicePersona(parsed);
+  }
+  const migrated = clone(parsed);
+  if (isPlainObject(migrated.ai) && Object.hasOwn(migrated.ai, "systemPrompt")) {
+    migrated.ai.systemPrompt = DEFAULT_PERSONA.systemPrompt;
+  }
+  if (isPlainObject(migrated.persona)) {
+    if (Object.hasOwn(migrated.persona, "name")) {
+      migrated.persona.name = DEFAULT_PERSONA.name;
+    }
+    if (Object.hasOwn(migrated.persona, "preferences")) {
+      migrated.persona.preferences = [...DEFAULT_PERSONA.preferences];
+    }
+    if (Object.hasOwn(migrated.persona, "opinions")) {
+      migrated.persona.opinions = [...DEFAULT_PERSONA.opinions];
+    }
+  }
+  return migrated;
 }
 
 function deepMerge(base, patch) {
@@ -1848,7 +1996,8 @@ async function readConfig(root) {
     const raw = await readFile(file, "utf8");
     const parsed = JSON.parse(raw);
     if (!isPlainObject(parsed)) throw new TypeError("配置文件必须是 JSON 对象");
-    return validateConfig(preserveBlankSecrets(deepMerge(defaultConfig, parsed), defaultConfig));
+    const migrated = migrateLegacyDefaultPersona(parsed);
+    return validateConfig(preserveBlankSecrets(deepMerge(defaultConfig, migrated), defaultConfig));
   } catch (error) {
     if (error?.code === "ENOENT") return clone(defaultConfig);
     if (error instanceof SyntaxError) throw new Error(`配置文件损坏：${file}`);

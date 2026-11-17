@@ -21,6 +21,7 @@ import { collectComments, postKey as qzonePostKey } from "../../qzone-comments.j
 import { makeAccessContext } from "../../security/access.js";
 import { sourceKey } from "../../sources/keys.js";
 import { routeKey } from "../../core/keys.js";
+import { loadPersonaSnapshot } from "../../persona/loader.js";
 
 const MINUTE_MS = 60_000;
 const MAX_SEEN_PER_POLL = 50;
@@ -1960,6 +1961,10 @@ export class QzoneScenarioCoordinator {
       now: current,
       timeZone: this.timeZone || autonomy.timezone,
     });
+    const persona = await loadPersonaSnapshot({
+      config,
+      warn: (message) => this.logger?.warn?.(message),
+    });
     const chat = scope?.chat;
     if (typeof chat !== "function") throw new TypeError("stage3 scope.chat 不可用");
     const generated = await chat({
@@ -1968,8 +1973,8 @@ export class QzoneScenarioCoordinator {
         {
           role: "system",
           content: [
-            config.ai?.systemPrompt,
-            `你的名字是${config.persona?.name ?? "Alice"}。`,
+            persona.systemPrompt,
+            `你的名字是${persona.name}。`,
             environment,
             "环境信息只作背景，不要机械复述时间或逐项播报天气。按时间自然写：中午可以问大家吃饭没，下午问上课/上班，晚上提醒早睡，深夜关心休息；天气只作为氛围或关心，不要编造未提供的天气。",
             "你正在为本人准备一条 QQ 空间动态；只返回正文，不虚构现实经历。",

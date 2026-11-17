@@ -63,6 +63,14 @@ const SILENT = {
   error() {},
 };
 
+const INTEREST_PERSONA = Object.freeze({
+  preferences: Object.freeze([
+    "喜欢雨声和安静的室内",
+    "喜欢橘子汽水，不太能接受苦咖啡",
+  ]),
+  opinions: Object.freeze(["熟悉感应该来自相处，不该靠催回复证明"]),
+});
+
 function createClock(start = BASE_MS) {
   let current = start;
   return {
@@ -269,7 +277,7 @@ async function createHarness(t) {
     canCollect: (event) =>
       canCollectEvent(config, event) || canCollectTrustedNotice(config, event),
   });
-  const makeGroup = () =>
+  const makeGroup = (overrides = {}) =>
     new GroupParticipationCoordinator({
       getConfig: () => config,
       getPersona: () => ({
@@ -284,6 +292,7 @@ async function createHarness(t) {
       deliver,
       logger: SILENT,
       now: () => clock.now(),
+      ...overrides,
     });
   const group = makeGroup();
 
@@ -305,7 +314,7 @@ async function createHarness(t) {
     routeId: ROUTE_ID,
     async acceptMessage(
       payload,
-      { interactionEligible = false, coordinator = group } = {},
+      { interactionEligible = false, coordinator = group, wait = true } = {},
     ) {
       sequence += 1;
       const fact = normalizeOneBotEvent(payload, {
@@ -324,11 +333,12 @@ async function createHarness(t) {
         eventId: accepted.value.eventId,
       });
       assert.equal(observed.ok, true, observed.message);
-      coordinator.observe(event, {
+      const observation = coordinator.observe(event, {
         sourceKey: observed.value.key,
         sourceEventId: accepted.value.eventId,
       });
-      return { fact, event, sourceKey: observed.value.key };
+      if (wait) await observation;
+      return { fact, event, sourceKey: observed.value.key, observation };
     },
     notice(payload) {
       sequence += 1;
@@ -485,6 +495,109 @@ test("同一 actor 的补充取消旧兴趣稿；不同 actor 的无关闲聊不
   assert.equal((await h.history()).length, 0);
 });
 
+test("等待 getPersona 时的同 actor 补充取消旧意图，晚到结果不覆盖新候选", async (t) => {
+  const h = await createHarness(t);
+  const loads = [];
+  const group = h.newGroup({
+    getPersona: () => new Promise((resolve) => loads.push(resolve)),
+  });
+  t.after(() => group.close().catch(() => {}));
+
+  const first = await h.acceptMessage(
+    groupMessagePayload("u-a", "最近雨声真的挺好听的", "m-deferred-1"),
+    { coordinator: group, wait: false },
+  );
+  assert.equal(loads.length, 1);
+  assert.deepEqual(group.inspect(h.routeId)?.pending, {
+    kind: "interest",
+    phase: "preparing",
+  });
+
+  const second = await h.acceptMessage(
+    groupMessagePayload("u-a", "另外我也喜欢橘子汽水", "m-deferred-2"),
+    { coordinator: group, wait: false },
+  );
+  assert.equal(loads.length, 2);
+  assert.deepEqual(group.inspect(h.routeId)?.pending, {
+    kind: "interest",
+    phase: "preparing",
+  });
+
+  // 较新的候选先完成，旧 Promise 晚到也不得覆盖它。
+  loads[1](INTEREST_PERSONA);
+  await second.observation;
+  assert.equal(group.inspect(h.routeId)?.pending?.phase, "queued");
+
+  loads[0](INTEREST_PERSONA);
+  await first.observation;
+  assert.deepEqual(group.inspect(h.routeId)?.pending, {
+    kind: "interest",
+    phase: "queued",
+  });
+
+  h.clock.advance(31_000);
+  await h.settle(group);
+  assert.equal(h.stats.attempts, 1);
+  assert.match(h.stats.delivered[0].text, /橘子汽水/u);
+  assert.doesNotMatch(h.stats.delivered[0].text, /雨声/u);
+});
+
+test("等待 getPersona 时的自身禁言或 close 取消准备意图，晚到结果不复活", async (t) => {
+  const h = await createHarness(t);
+  const loads = [];
+  const group = h.newGroup({
+    getPersona: () => new Promise((resolve) => loads.push(resolve)),
+  });
+  t.after(() => group.close().catch(() => {}));
+
+  const first = await h.acceptMessage(
+    groupMessagePayload("u-a", "最近雨声真的挺好听的", "m-deferred-stop-1"),
+    { coordinator: group, wait: false },
+  );
+  assert.deepEqual(group.inspect(h.routeId)?.pending, {
+    kind: "interest",
+    phase: "preparing",
+  });
+  group.observeLifecycle(
+    h.notice(lifecyclePayload("group_ban", BOT_ID, { subType: "ban" })),
+  );
+  assert.equal(group.inspect(h.routeId)?.pending ?? null, null);
+  assert.equal(group.inspect(h.routeId)?.lifecycle, "banned");
+
+  loads[0](INTEREST_PERSONA);
+  await first.observation;
+  assert.equal(group.inspect(h.routeId)?.pending ?? null, null);
+  h.clock.advance(31_000);
+  await h.settle(group);
+  assert.equal(h.stats.attempts, 0);
+
+  const h2 = await createHarness(t);
+  const closeLoads = [];
+  const closing = h2.newGroup({
+    getPersona: () => new Promise((resolve) => closeLoads.push(resolve)),
+  });
+  t.after(() => closing.close().catch(() => {}));
+
+  const closed = await h2.acceptMessage(
+    groupMessagePayload("u-a", "最近雨声真的挺好听的", "m-deferred-close-1"),
+    { coordinator: closing, wait: false },
+  );
+  assert.deepEqual(closing.inspect(h2.routeId)?.pending, {
+    kind: "interest",
+    phase: "preparing",
+  });
+  await closing.close();
+  assert.equal(closing.inspect(h2.routeId)?.pending ?? null, null);
+
+  closeLoads[0](INTEREST_PERSONA);
+  await closed.observation;
+  assert.equal(closing.inspect(h2.routeId)?.pending ?? null, null);
+  h2.clock.advance(31_000);
+  assert.equal(closing.tick().dispatched, 0);
+  await closing.drain();
+  assert.equal(h2.stats.attempts, 0);
+});
+
 test("可核验引用 + 有限纠正词才允许跨 actor 取消", async (t) => {
   const h = await createHarness(t);
   await h.acceptMessage(
@@ -629,7 +742,7 @@ test("collection 未覆盖该 route 时即使调用 observe 也不形成候选",
     },
   );
   const event = makeEvent(fact, "ledger-off-route");
-  h.group.observe(event, { sourceKey: "source-off-route", sourceEventId: "ledger-off-route" });
+  await h.group.observe(event, { sourceKey: "source-off-route", sourceEventId: "ledger-off-route" });
   h.clock.advance(31_000);
   await h.settle();
   assert.equal(h.group.inspect(h.routeId)?.pending ?? null, null);

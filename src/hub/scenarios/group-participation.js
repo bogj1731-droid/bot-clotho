@@ -454,10 +454,10 @@ export class GroupParticipationCoordinator {
     return allowedGroups.includes(route?.conversationId);
   }
 
-  #matchInterest(text) {
+  async #matchInterest(text) {
     let persona;
     try {
-      persona = this.#getPersona();
+      persona = await this.#getPersona();
     } catch {
       persona = null;
     }
@@ -527,7 +527,7 @@ export class GroupParticipationCoordinator {
    * @param {object} event 归一化事件（带 ledgerEventId / fact）
    * @param {{sourceKey?: string, sourceEventId?: string}} [options]
    */
-  observe(event, options = {}) {
+  async observe(event, options = {}) {
     if (this.#closed) return;
     try {
       const config = this.#config();
@@ -581,18 +581,16 @@ export class GroupParticipationCoordinator {
       if (state.pending || state.inflight) return;
 
       if (settings.interestReply === true) {
-        this.#maybeInterest(event, options, config, settings, state, fact, text, at);
+        await this.#maybeInterest(event, options, config, settings, state, fact, text, at);
       }
     } catch (error) {
       this.#warn("观察合法群消息失败", error);
     }
   }
 
-  #maybeInterest(event, options, config, settings, state, fact, text, at) {
+  async #maybeInterest(event, options, config, settings, state, fact, text, at) {
     const value = text.trim();
     if (value.length < 8 || value.length > 200) return;
-    const keyword = this.#matchInterest(value);
-    if (!keyword) return;
 
     const cooldownMs =
       clampInteger(settings.interestCooldownMinutes, 60, 0, 1440) * 60_000;
@@ -622,10 +620,12 @@ export class GroupParticipationCoordinator {
     const sourcePlatformMessageId =
       nonEmptyString(fact.platformEventId) ?? nonEmptyString(event.id);
 
-    this.#rememberInterest(seenKey);
-    state.pending = {
+    // 先把“准备中”意图放进既有单候选门：等待 getPersona 期间，同一
+    // actor 的补充、可核验纠正、自身禁言/离群或 close 仍能取消它；
+    // 解析完成后必须重新核对该候选仍是当前 pending。
+    const pending = {
       kind: "interest",
-      keyword,
+      keyword: null,
       actorId,
       route: { ...fact.route },
       routeId: state.routeId,
@@ -635,10 +635,24 @@ export class GroupParticipationCoordinator {
       sourcePlatformMessageId,
       createdAt: at,
       expiresAt: at + INTEREST_TTL_MS,
-      phase: "queued",
+      phase: "preparing",
       controller: null,
       cancelled: false,
     };
+    state.pending = pending;
+    const keyword = await this.#matchInterest(value);
+    if (this.#closed || pending.cancelled || state.pending !== pending) {
+      if (state.pending === pending) state.pending = null;
+      return;
+    }
+    if (!keyword) {
+      state.pending = null;
+      return;
+    }
+
+    this.#rememberInterest(seenKey);
+    pending.keyword = keyword;
+    pending.phase = "queued";
     state.lastInterestAttemptAt = at;
     state.lastInterestAttemptActor = actorId;
     state.lastInterestAttemptActorAt = at;
@@ -718,6 +732,7 @@ export class GroupParticipationCoordinator {
             state.pending = null;
             continue;
           }
+          if (state.pending.phase === "preparing") continue;
           if (at - state.pending.createdAt < DISPATCH_SETTLE_MS) continue;
           if (!state.inflight && dispatched < MAX_DISPATCH_PER_TICK) {
             dispatched += 1;

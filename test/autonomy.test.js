@@ -273,7 +273,7 @@ test("due schedule persists the next slot before text-only generation", async (t
   assert.equal(fixture.publishCalls(), 1);
   assert.ok(new Date(persistedBeforeChat).getTime() > START.getTime() + 60 * 60_000);
   assert.equal(chatRequest.messages[0].role, "system");
-  assert.match(chatRequest.messages[0].content, /你的名字是Alice/);
+  assert.match(chatRequest.messages[0].content, /你的名字是汐/);
   assert.match(chatRequest.messages[0].content, /当前时间：2026-10-19 13:00/);
   assert.match(chatRequest.messages[0].content, /南京当前天气：多云，气温 20°C/);
   assert.match(chatRequest.messages[0].content, /不要机械复述/);

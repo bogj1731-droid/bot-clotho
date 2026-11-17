@@ -5,6 +5,7 @@ import net from "node:net";
 import path from "node:path";
 
 import { chat as defaultChat } from "./ai.js";
+import { loadPersonaSnapshot } from "./persona/loader.js";
 
 const INDEX_VERSION = 1;
 const MAX_REJECTED = 500;
@@ -1013,7 +1014,11 @@ export class StickerLibrary {
   }
 
   async #classify(bytes, mime, config, settings, scope = null) {
-    const persona = String(config?.persona?.name ?? "Alice").trim() || "Alice";
+    const personaSnapshot = await loadPersonaSnapshot({
+      config,
+      warn: (message) => this.logger?.warn?.(message),
+    });
+    const persona = String(personaSnapshot.name ?? "").trim();
     const systemPrompt = [
       `你是「${persona}」的表情包收藏评审。`,
       `${persona}喜欢可爱、软萌、温柔、治愈、日常、猫猫/小动物、动漫风和轻微搞笑的表情包。`,

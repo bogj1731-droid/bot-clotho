@@ -2437,7 +2437,7 @@ async function main() {
         // 必须在普通互动资格提前 return 之前，否则未 @ 的合法采集永远
         // 到不了本地统计。观察本身不发送、不调用模型、不阻塞消息。
         try {
-          groupParticipation?.observe(event, {
+          await groupParticipation?.observe(event, {
             sourceKey: observed.value.key,
             sourceEventId: ledgerEventId,
           });

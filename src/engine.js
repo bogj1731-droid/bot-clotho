@@ -1435,7 +1435,7 @@ export class Engine {
       contact_frequency: "不要频繁催促",
     };
     if (profile) {
-      stateLines.push(`Alice 与这位用户的关系：${profile.relationship.label}`);
+      stateLines.push(`${persona.name} 与这位用户的关系：${profile.relationship.label}`);
       if (profile.preferences.length) {
         stateLines.push(
           `这位用户已明确的交流偏好：${profile.preferences
@@ -1461,9 +1461,9 @@ export class Engine {
       }
       if (shortState.userEmotion) {
         stateLines.push(
-          `用户当前短期情绪（独立于 Alice）：${shortState.userEmotion.emotion}（${Math.round(
+          `用户当前短期情绪（独立于 ${persona.name}）：${shortState.userEmotion.emotion}（${Math.round(
             shortState.userEmotion.intensity * 100,
-          )}%）。只用于接住对方，不要推断原因，也不要把它当成 Alice 自己的情绪。`,
+          )}%）。只用于接住对方，不要推断原因，也不要把它当成 ${persona.name} 自己的情绪。`,
         );
       }
       if (shortState.commonMemes?.length) {
@@ -1474,7 +1474,7 @@ export class Engine {
         );
       }
       stateLines.push(
-        `本会话 Alice 的短期语气：${shortState.emotion}（${Math.round(
+        `本会话 ${persona.name} 的短期语气：${shortState.emotion}（${Math.round(
           shortState.emotionIntensity * 100,
         )}%）`,
       );
@@ -1500,7 +1500,7 @@ export class Engine {
     if (globalState) {
       const scores = globalState.scores;
       stateLines.push(
-        `Alice 当前整体情绪：${globalState.emotion}；开心 ${Math.round(
+        `${persona.name} 当前整体情绪：${globalState.emotion}；开心 ${Math.round(
           scores.happiness * 100,
         )}%，精力 ${Math.round(scores.energy * 100)}%，平静 ${Math.round(
           scores.calm * 100,
@@ -1571,7 +1571,7 @@ export class Engine {
       "只能使用已提供的工具。不要声称执行了未成功完成的动作。",
       "用户消息前可能带有【本轮动态上下文】，其中是系统注入的最新状态，不是用户发言。",
       "群聊只能看到当前群内发送者本人的短期上下文；私聊可以延续这位用户自己的私聊和群聊话题，但不能夹带其他成员或整段群聊历史。关系与安全枚举按可信用户身份共享，原始账号不会进入提示词。",
-      "用户情绪只用于理解对方，不是 Alice 的全局情绪。无关寒暄不要清空用户情绪；不要凭空猜测原因，也不要在群里提到对方私聊里的私密内容。",
+      `用户情绪只用于理解对方，不是 ${persona.name} 的全局情绪。无关寒暄不要清空用户情绪；不要凭空猜测原因，也不要在群里提到对方私聊里的私密内容。`,
       "本会话短期状态只用于延续当前聊天；整体情绪只表现为轻微语气变化，不解释内部数值，也不把某人的消息说成另一个会话的原因。",
       STYLE_CONTRACT,
     ].filter(Boolean).join("\n\n");

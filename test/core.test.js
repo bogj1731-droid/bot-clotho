@@ -265,7 +265,7 @@ test("config deep merge, validation, secret preservation, and public scrubbing",
   assert.ok(defaultConfig.persona.preferences.length >= 3);
   assert.ok(defaultConfig.persona.opinions.length >= 2);
   assert.equal(defaultConfig.inputDelayMs, 2000);
-  assert.match(defaultConfig.ai.systemPrompt, /默认只回一句/);
+  assert.match(defaultConfig.ai.systemPrompt, /你是汐/);
   assert.doesNotMatch(defaultConfig.ai.systemPrompt, /声称自己有意识/);
   assert.deepEqual(defaultConfig.memory, {
     enabled: true,
@@ -3031,7 +3031,7 @@ test("engine appends the short-reply style contract after other prompt sections"
   const styleAt = prompt.indexOf("【聊天方式，优先级最高】");
   const toolAt = prompt.indexOf("只能使用已提供的工具");
   assert.ok(styleAt > toolAt);
-  assert.match(prompt, /默认只回一句/);
+  assert.match(prompt, /通常一句、5–24 个汉字/);
   assert.match(prompt, /不要模仿它们的长度和语气/);
 });
 

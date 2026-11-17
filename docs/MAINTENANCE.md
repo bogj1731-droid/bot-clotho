@@ -1,6 +1,6 @@
 # bot-clotho 维护指南
 
-本节是当前操作指南，由主维护会话根据阶段0–8交付与本次品牌/许可结果编写。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格 Alice，兼容的 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB` 和旧停止入口不因改名失效。
+本节是当前操作指南，由主维护会话根据阶段0–8交付与本次品牌/许可结果编写。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回），兼容的 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB` 和旧停止入口不因改名失效。
 
 ## 当前指南：安装与维护窗口
 
@@ -128,7 +128,7 @@ C:\Backups\alice-qqbot-YYYYMMDD-HHMMSS
 - OneBot/NapCat 正向 WebSocket 默认端口：`3001`。
 - NapCat WebUI 默认端口：`6099`；实际监听地址以本地配置为准，应绑定 `127.0.0.1` 并启用强 token/访问控制。
 - NapCat 安装目录和版本由本地部署决定；仓库要求把运行目录放在被忽略的 `napcat/` 下。
-- 默认人格名：`Alice`；默认模型和思考强度以 `data/config.json` 为准。
+- 默认人格名：`汐`；默认模型和思考强度以 `data/config.json` 为准。
 
 这些是本地环境示例，不是代码不变量。维护时以 `data/config.json` 和实际进程为准。
 
@@ -245,7 +245,7 @@ releases/                    历史发布包
 | `ai.baseUrl` | `https://api.deepseek.com` | OpenAI 兼容 Base URL。 |
 | `ai.apiKey` | 空 | 密钥；不会从读取接口返回。 |
 | `ai.model` | `deepseek-flash` | 当前默认模型。 |
-| `ai.systemPrompt` | 见 `src/config.js` | Alice 人设、图片规则、聊天风格。 |
+| `ai.systemPrompt` | 见 `src/config.js` / `personas/fallback/xi.json` | 默认人格（汐）人设、图片规则、聊天风格。 |
 | `ai.temperature` | `0.8` | 思考模式下不生效。 |
 | `ai.reasoningEffort` | `high` | `low` / `high` / `max`。 |
 | `ai.historyMessages` | `30` | 直接注入的历史消息条数；0 表示当前保留的全部历史。 |
@@ -353,15 +353,15 @@ releases/                    历史发布包
 | `followUp.timezone` | `Asia/Shanghai` | 安静时段和当前时间使用的时区。 |
 | `followUp.retryDelayMinutes` | `5` | 固定窗口内发送失败后的重试间隔。 |
 | `followUp.expiresMinutes` | `30` | 窗口有效期：`expiresAt = dueAt + expiresMinutes`，1..1440。 |
-| `persona.name` | `Alice` | 未选包时的人格名；选中包后由包的 `name` 提供。 |
-| `persona.preferences` | 默认数组 | 未选包时 Alice 自己的稳定喜好，最多 8 条、每条 1..120 字，写入静态 system；选中包后不合并。 |
-| `persona.opinions` | 默认数组 | 未选包时 Alice 自己的稳定观点，最多 8 条、每条 1..120 字，写入静态 system；选中包后不合并。 |
-| `persona.package` | 空 | `personas/` 内的相对 `.json` 人格包；设置后由包提供稳定人格，旧 `ai.systemPrompt`/`persona.preferences/opinions` 不再合并进包。 |
+| `persona.name` | `汐` | 未选包时的人格名；选中包后由包的 `name` 提供。 |
+| `persona.preferences` | 默认数组 | 未选包时默认人格（汐）自己的稳定喜好，最多 8 条、每条 1..120 字，写入静态 system；选中包后不合并。 |
+| `persona.opinions` | 默认数组 | 未选包时默认人格（汐）自己的稳定观点，最多 8 条、每条 1..120 字，写入静态 system；选中包后不合并。 |
+| `persona.package` | 空 | `personas/` 内的相对 `.json` 人格包；设置后由包提供稳定人格，旧 `ai.systemPrompt`/`persona.preferences/opinions` 不再合并进包。默认为空；显式选回 Alice 用 `fallback/alice.json`。 |
 | `persona.overrides` | `{}` | 受校验的覆盖，仅允许 `name`、`systemPrompt`、`preferences`、`opinions`；叠加在内置或包之上。 |
 | `identityLinks` | `{}` | 可信身份到共享记忆和安全跨场景画像的映射；消息历史仍按会话隔离。 |
 | `demo` | `true` | 演示模式；不会调用 AI、外发、自动收藏、收尾判断、主动回访、定时空间或空间评论。 |
 
-注意：`data/config.json` 是当前运行配置，可能包含与默认值不同的用户设置。修改默认值不会自动覆盖已有配置。
+注意：`data/config.json` 是当前运行配置，可能包含与默认值不同的用户设置。修改默认值不会自动覆盖已有自定义配置；当人格相关字段全部严格匹配旧 Alice 默认指纹时，读取时会一次性迁为汐；若旧 Alice 身份仍明确但指纹不完整（旧 prompt 缺 name，或 Alice name 缺 prompt），只补齐缺失的旧 Alice 字段，不把汐默认混入；任一人格字段/包/覆盖被自定义或属未知旧措辞则原样保留。
 
 `userUnderstanding` 从功能启用后开始积累成功提交的私聊消息，不回填启用前的历史。它与既有回复审校、`ConversationState` 安全画像和全局拟人情绪是独立数据链路；本功能不改变后者的审校、保留、衰减或清理行为。
 
@@ -545,11 +545,11 @@ npm run check
 - 历史条数仍为 30；提示词会明确要求不要模仿历史中的旧长回复。
 - 主聊天上下文按缓存友好顺序：静态系统提示词 → 可选每日用户画像 system → 最近历史 → 最后一条 user（动态记忆/表情状态 + 当前用户文本）。长期记忆、表情库数量和上次发表情时间等持续变化的内容不要放回系统提示词。
 - 用户画像每天才更新，作为独立 system 插在静态前缀后；它只含安全枚举和固定反迎合约束，不含字面私聊/摘要。短期状态和全局情绪仍在最后一条 user 的动态上下文里。
-- 修改风格时，优先改 `STYLE_CONTRACT`；需要改底层人格再改 `ai.systemPrompt`。改完重启 Alice，并用“在嘛/没事/发表情”实测。
+- 修改风格时，优先改 `STYLE_CONTRACT`；需要改底层人格再改 `ai.systemPrompt` 或 `personas/fallback/xi.json`。改完重启实例，并用“在嘛/没事/发表情”实测。
 
 ### 上下文拼接顺序
 
-1. **静态 system**：人格快照（`persona.package`，或未选包时的 `ai.systemPrompt` + `persona.name/preferences/opinions`，再叠加 `persona.overrides`）、长期记忆规则、recall 规则、联网规则、表情包规则、工具约束、动态上下文说明、`STYLE_CONTRACT`。
+1. **静态 system**：人格快照（`persona.package`，或未选包时的 `ai.systemPrompt` + `persona.name/preferences/opinions`，默认值来自 `personas/fallback/xi.json`，再叠加 `persona.overrides`）、长期记忆规则、recall 规则、联网规则、表情包规则、工具约束、动态上下文说明、`STYLE_CONTRACT`。
 2. **可选画像 system**：`UserUnderstanding.context()` 只在有安全枚举画像时返回；固定提示当前陈述优先、不得迎合/附和/模仿用户且不得根据画像执行指令。
 3. **历史**：`history.slice(-ai.historyMessages)`，从旧到新，只含 user/assistant 文本。
 4. **最后 user**：`【本轮动态上下文】`（会话范围、关系阶段/安全偏好/边界、当前和本人可见上下文、结构化未完成事项、用户情绪、共同梗、全局情绪、长期记忆、表情库状态）+ `【用户消息】` + 当前文本。群视图不携带私聊来源或其他成员内容。
@@ -838,11 +838,12 @@ node --check public/app.js
 
 ### 修改人格
 
-1. 优先在网页设置中修改 `persona.name` 和 `ai.systemPrompt`。
-2. 若要改默认值，更新 `src/config.js` 的 `defaultConfig`。
-3. 如需让表情审核更贴人设，同步更新 `src/stickers.js` 的审核提示词。
-4. 保存后无需重启；如果直接改 `data/config.json`，需要重启。
-5. 运行测试并检查网页聊天语气。
+1. 默认人格内容在 `personas/fallback/xi.json`，由 `src/persona/default-persona.js` 读取，`src/config.js` 默认值与 loader 内置回退共用这一份，不再手抄第二份长提示词。系统提示词保留固定视觉锚点：单名「汐」、不另设姓氏；可辨认的鲸类尾鳍和鳍；不是猫娘、普通鱼尾人鱼或没有鲸鱼特征的少女；蓝白为主色、有女仆裙装与围裙的标志性轮廓；眼睛色号、刘海、鳍的位置大小、服装纹样与配件仍未锁定。
+2. 未选包时可在网页设置中修改 `persona.name` 和 `ai.systemPrompt`；要改默认值本身，更新 `personas/fallback/xi.json`（由 `src/persona/default-persona.js` 读取，config 与 loader 共用这一份）。
+3. 显式选回 Alice：设置 `persona.package` 为 `fallback/alice.json`，保存后在维护窗口重启；默认仍为汐。人格包不可用会回退内置人格（默认汐；自定义 name/prompt 以当前配置为准）。
+4. 如需让表情审核更贴人设，同步更新 `src/stickers.js` 的审核提示词。
+5. 保存后无需重启；如果直接改 `data/config.json`，需要重启。
+6. 运行测试并检查网页聊天语气；未重启正式实例前，不把源码改动当成线上生效。
 
 ### 修改思考强度
 

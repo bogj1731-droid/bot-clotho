@@ -331,7 +331,7 @@ test("no package keeps legacy system prompt and persona fields", async () => {
   assert.equal(snapshot.fallback, false);
 });
 
-test("bad or malicious packages fall back to Alice with a path-only warning", async (t) => {
+test("bad or malicious packages fall back to Xi with a path-only warning", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "stage4-personas-bad-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writePackage(dir, "broken.json", null, "{ not json");
@@ -362,11 +362,11 @@ test("bad or malicious packages fall back to Alice with a path-only warning", as
     });
     assert.equal(snapshot.source, "builtin", selected);
     assert.equal(snapshot.fallback, true, selected);
-    assert.equal(snapshot.name, "Alice", selected);
-    assert.match(snapshot.systemPrompt, /Alice/u, selected);
+    assert.equal(snapshot.name, "汐", selected);
+    assert.match(snapshot.systemPrompt, /汐/u, selected);
     assert.equal(warnings.length, 1, selected);
     assert.match(warnings[0], new RegExp(expected, "u"), selected);
-    assert.match(warnings[0], /已回退 Alice 内置人格/u, selected);
+    assert.match(warnings[0], /已回退内置人格/u, selected);
     assert.equal(warnings[0].includes("试图加工具"), false, selected);
     assert.equal("tools" in snapshot, false, selected);
   }
@@ -422,7 +422,7 @@ test("engine reuses one immutable persona snapshot for the whole turn and reload
   assert.match(prompts[2], /人格版本二/u);
 });
 
-test("engine falls back to builtin Alice and logs when the configured package is missing", async (t) => {
+test("engine falls back to builtin Xi and logs when the configured package is missing", async (t) => {
   const { store } = await setupStore(t);
   const warnings = [];
   const config = baseConfig({ persona: { package: "missing.json" } });
@@ -441,8 +441,8 @@ test("engine falls back to builtin Alice and logs when the configured package is
   });
   const reply = await engine.handle(makeEvent({ text: "在吗" }));
   assert.equal(reply.text, "我在。");
-  assert.match(prompt, /Alice/u);
-  assert.ok(warnings.some((message) => message.includes("已回退 Alice 内置人格")));
+  assert.match(prompt, /汐/u);
+  assert.ok(warnings.some((message) => message.includes("已回退内置人格")));
 });
 
 test("cost mode keeps chat at one call with no review and no memory judge after delivery", async (t) => {

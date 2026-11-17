@@ -252,10 +252,10 @@ export class GoodnightCoordinator {
     }
   }
 
-  #personaSnapshot() {
+  async #personaSnapshot() {
     if (!this.#getPersona) return null;
     try {
-      return this.#getPersona();
+      return await this.#getPersona();
     } catch {
       return null;
     }
@@ -553,7 +553,7 @@ export class GoodnightCoordinator {
    * 再插入 pending。UNIQUE(persona,cycle,identity) 是跨平台/重启的最终防线。
    */
   async #claim(candidate, { cycleId, settings, now, expiresAt }) {
-    const pool = templatePool(this.#personaSnapshot());
+    const pool = templatePool(await this.#personaSnapshot());
     const templateIndex = stableIndex(
       `${cycleId}:${candidate.identityId}`,
       pool.length,
@@ -862,7 +862,7 @@ export class GoodnightCoordinator {
       return { status: "suppressed", reason: eligibility.reason };
     }
 
-    const pool = templatePool(this.#personaSnapshot());
+    const pool = templatePool(await this.#personaSnapshot());
     const index = templateIndexFromId(
       claim.templateId,
       `${context.cycleId}:${candidate.identityId}`,

@@ -161,7 +161,7 @@ test("memory prompt covers incidental stable disclosures without changing cache 
   assert.match(judge[0].content, /用户没有要求记忆/u);
   assert.match(judge[0].content, /闲聊里无意透露/u);
   assert.match(judge[0].content, /城市级粗粒度/u);
-  assert.match(judge[0].content, /Alice 的猜测或提问/u);
+  assert.match(judge[0].content, /角色的猜测或提问/u);
   assert.match(judge[0].content, /区分“目前在 X”和“常住 X”/u);
   assert.match(judge[0].content, /车牌号/u);
   assert.match(judge[0].content, /具体日期、计划、约定、纪念日、考试、出行安排/u);

@@ -5,6 +5,7 @@ import { STYLE_CONTRACT } from "./style.js";
 import { conversationKeyFor, routeFromConversationKey } from "./core/conversation.js";
 import { routeKey } from "./core/keys.js";
 import { buildExpressionPlan } from "./gateway/expression-plan.js";
+import { loadPersonaSnapshot } from "./persona/loader.js";
 
 const MAX_FOLLOW_UP_ATTEMPTS = 3;
 
@@ -22,7 +23,7 @@ function settingsFor(config) {
 function contextText(history, text) {
   const lines = Array.isArray(history)
     ? history.map((message) => {
-        const role = message.role === "user" ? "用户" : "Alice";
+        const role = message.role === "user" ? "用户" : "角色";
         return `${role}：${String(message.content ?? "").slice(0, 300)}`;
       })
     : [];
@@ -252,17 +253,20 @@ export function buildFollowUpMessages({
   now,
   timeZone,
   visibleState = null,
+  persona = null,
 }) {
+  const personaName = persona?.name ?? config.persona?.name ?? "角色";
+  const personaPrompt = persona?.systemPrompt ?? config.ai.systemPrompt;
   const recent = history
     .slice(-8)
     .map((message) => {
-      const role = message.role === "user" ? "用户" : "Alice";
+      const role = message.role === "user" ? "用户" : personaName;
       return `${role}：${String(message.content ?? "").slice(0, 300)}`;
     })
     .join("\n");
   const systemPrompt = [
-    config.ai.systemPrompt,
-    `你的名字是${config.persona?.name ?? "Alice"}。`,
+    personaPrompt,
+    `你的名字是${personaName}。`,
     STYLE_CONTRACT,
     "现在你要主动给对方发一条 QQ 私聊消息。必须接续 user 消息里给出的具体理由、未完成话题或明确事件；理由不足时不要改成空泛问候。可见状态只帮助你选择自然接续，不要逐项复述，也不要把群里的内容带入私聊之外的输出。不要解释为什么现在发，不要提“结束/离开/终止/回访”，不要道歉，不要连续追问。只输出消息正文，不要引号。",
   ].join("\n\n");
@@ -955,6 +959,10 @@ export class FollowUpScheduler {
       }
     }
 
+    const persona = await loadPersonaSnapshot({
+      config,
+      warn: (message) => this.logger?.warn?.(message),
+    });
     let generated;
     try {
       generated = await chat({
@@ -964,6 +972,7 @@ export class FollowUpScheduler {
         },
         messages: buildFollowUpMessages({
           config,
+          persona,
           history,
           entry: claimed,
           now,

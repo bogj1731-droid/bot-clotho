@@ -1,8 +1,10 @@
 // 人格包加载：只读取 personas/ 下的 JSON 纯数据，不执行脚本、模块或模板表达式。
-// 无论文件是否可用，都必须返回一个本轮可用的不可变快照；坏包回退内置 Alice。
+// 无论文件是否可用，都必须返回一个本轮可用的不可变快照；坏包回退默认内置人格。
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { DEFAULT_PERSONA } from "./default-persona.js";
 
 export const DEFAULT_PERSONAS_DIR = fileURLToPath(
   new URL("../../personas/", import.meta.url),
@@ -28,7 +30,7 @@ const PACKAGE_FIELDS = Object.freeze([
 ]);
 const PACKAGE_FIELD_SET = new Set(PACKAGE_FIELDS);
 const BUILTIN_ID = "alice-builtin";
-const BUILTIN_PROMPT = "你是 Alice，一个说话简洁自然、有自己小情绪的女孩。";
+const BUILTIN_PROMPT = DEFAULT_PERSONA.systemPrompt;
 
 function isPlainObject(value) {
   return (
@@ -270,7 +272,7 @@ export function validatePersonaFields(
 
 function builtinSnapshot(config) {
   const persona = isPlainObject(config?.persona) ? config.persona : {};
-  const name = trimmedString(persona.name) || "Alice";
+  const name = trimmedString(persona.name) || DEFAULT_PERSONA.name;
   const systemPrompt =
     trimmedString(config?.ai?.systemPrompt) || BUILTIN_PROMPT;
   return freezeSnapshot({
@@ -292,7 +294,7 @@ function applyOverrides(base, overrides, overrideError, warn) {
   if (overrideError) {
     reportWarning(
       warn,
-      `persona.overrides 不可用：${overrideError}；已忽略覆盖并沿用${base.source === "package" ? "人格包" : "内置 Alice"}`,
+      `persona.overrides 不可用：${overrideError}；已忽略覆盖并沿用${base.source === "package" ? "人格包" : "内置人格"}`,
     );
     return base;
   }
@@ -430,7 +432,7 @@ export async function loadPersonaSnapshot({
     realpathImpl,
   });
   if (!loaded.ok) {
-    const warning = `人格包 ${selected} 不可用：${loaded.error}；已回退 Alice 内置人格`;
+    const warning = `人格包 ${selected} 不可用：${loaded.error}；已回退内置人格（默认汐；若配置了自定义名称或提示词，以当前配置为准）`;
     reportWarning(warn, warning);
     const fallback = builtinSnapshot(config);
     const applied = applyOverrides(fallback, overrides, overrideError, warn);
