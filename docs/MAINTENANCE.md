@@ -1,6 +1,6 @@
 # bot-clotho 维护指南
 
-本节是当前操作指南，由主维护会话根据阶段0–8交付与本次品牌/许可结果编写。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回），兼容的 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB` 和旧停止入口不因改名失效。
+本节是当前操作指南，由主维护会话根据阶段0–8交付与本次品牌/许可结果编写。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回），兼容的 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB` 不因改名失效；旧停止入口已由 `stop-bot-clotho.*` 取代。
 
 ## 当前指南：安装与维护窗口
 
@@ -15,7 +15,7 @@ npm run setup
 
 获准部署时才运行 `npm start`。Windows 的 NapCat 需自行安装并人工登录，先 `start-onebot.bat`，再 `start.bat`；脚本中的实际 NapCat 目录须与安装匹配。控制台默认仅 `127.0.0.1:3210`，OneBot默认 `ws://127.0.0.1:3001`。令牌来自本次启动终端，不要贴到问题反馈或文档。
 
-`--no-web` 或 `ALICE_DISABLE_WEB=1` 只关闭管理HTTP，不关闭平台适配器和后台任务，不能当作安全演练开关。停止可用 `stop-bot-clotho.bat` / `stop-bot-clotho.ps1`；旧 `stop-alice.*` 作为兼容入口保留。本次没有实际执行Windows停止脚本。
+`--no-web` 或 `ALICE_DISABLE_WEB=1` 只关闭管理HTTP，不关闭平台适配器和后台任务，不能当作安全演练开关。停止可用 `stop-bot-clotho.bat` / `stop-bot-clotho.ps1`（唯一实现；旧 `stop-alice.*` 已删除）。本次没有实际执行Windows停止脚本。
 
 升级前备份，停止和重启必须在获准维护窗口内完成。不要为了验证源码、修改文档或提交Git而启动正式账号。修改前端后刷新；修改服务端、校验或装配后要在维护窗口重启。不得同时启动两个指向相同正式状态根的实例。
 

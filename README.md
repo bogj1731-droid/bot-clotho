@@ -63,7 +63,7 @@ http://127.0.0.1:3210/#token=...
 
 - Windows：先按 NapCat 说明准备并登录账号；采用脚本约定目录时可用 `start-onebot.bat`。再运行 `start.bat` 启动 bot-clotho；首次缺依赖时脚本会安装依赖。
 - macOS：`start.command` 只启动框架，不启动 NapCat。需要时在项目目录执行 `chmod +x start.command`，再独立配置 NapCat。
-- 优先在启动终端按 `Ctrl+C` 停止。Windows 新入口为 `stop-bot-clotho.bat`，旧 `stop-alice.bat` 保留兼容，二者转入同一停止实现，不因品牌更名扩大结束进程范围。
+- 优先在启动终端按 `Ctrl+C` 停止。Windows 停止入口为 `stop-bot-clotho.bat`（调用 `stop-bot-clotho.ps1`）；旧 `stop-alice.*` 已删除，停止实现只按控制台端口关闭本项目的 node 进程，不因品牌更名扩大结束进程范围。
 - 停止脚本依赖控制台端口；无 Web 模式应在原终端停止，不能据此随意结束其他 Node 进程。本次发布未在 Windows 上执行停止脚本。
 
 ### 无 Web 模式与旧兼容变量
