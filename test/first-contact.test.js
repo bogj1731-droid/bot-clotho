@@ -21,7 +21,7 @@ import {
   selfNoticeSubject,
 } from "../src/core/notices.js";
 import { routeKey } from "../src/core/keys.js";
-import { ConversationDeliveryQueue } from "../src/delivery.js";
+import { ConversationDeliveryQueue } from "../src/compat/delivery.js";
 import { buildExpressionPlan } from "../src/gateway/expression-plan.js";
 import { ActionService } from "../src/hub/actions.js";
 import { ActivityService } from "../src/hub/activity.js";

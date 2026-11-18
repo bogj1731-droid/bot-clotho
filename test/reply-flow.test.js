@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   ConversationDeliveryQueue,
-} from "../src/delivery.js";
+} from "../src/compat/delivery.js";
 import { MessageBatcher } from "../src/message-batcher.js";
 import { createReplyFlow } from "../src/index.js";
 

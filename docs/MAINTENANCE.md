@@ -1,6 +1,6 @@
 # bot-clotho 维护指南
 
-本节是当前操作指南，由主维护会话根据阶段0–8交付与本次品牌/许可结果编写。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回），兼容的 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB` 不因改名失效；旧停止入口已由 `stop-bot-clotho.*` 取代。
+本节是当前操作指南，由主维护会话根据阶段0–8交付与本次品牌/许可结果编写。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回）。状态根与无 Web 模式的主环境变量是 `CLOTHO_STATE_ROOT`、`CLOTHO_DISABLE_WEB`；仅在它们未定义时兼容读取旧 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB`，不迁移已有状态。旧停止入口已由 `stop-bot-clotho.*` 取代。
 
 ## 当前指南：安装与维护窗口
 
@@ -15,7 +15,7 @@ npm run setup
 
 获准部署时才运行 `npm start`。Windows 的 NapCat 需自行安装并人工登录，先 `start-onebot.bat`，再 `start.bat`；脚本中的实际 NapCat 目录须与安装匹配。控制台默认仅 `127.0.0.1:3210`，OneBot默认 `ws://127.0.0.1:3001`。令牌来自本次启动终端，不要贴到问题反馈或文档。
 
-`--no-web` 或 `ALICE_DISABLE_WEB=1` 只关闭管理HTTP，不关闭平台适配器和后台任务，不能当作安全演练开关。停止可用 `stop-bot-clotho.bat` / `stop-bot-clotho.ps1`（唯一实现；旧 `stop-alice.*` 已删除）。本次没有实际执行Windows停止脚本。
+`--no-web` 或 `CLOTHO_DISABLE_WEB=1` 只关闭管理HTTP，不关闭平台适配器和后台任务，不能当作安全演练开关。新变量一旦定义就独占（只有字符串 `1` 关闭）；仅当 `CLOTHO_DISABLE_WEB` 未定义时才读旧 `ALICE_DISABLE_WEB=1`，不与旧值做 OR。停止可用 `stop-bot-clotho.bat` / `stop-bot-clotho.ps1`（唯一实现；旧 `stop-alice.*` 已删除）。本次没有实际执行Windows停止脚本。
 
 升级前备份，停止和重启必须在获准维护窗口内完成。不要为了验证源码、修改文档或提交Git而启动正式账号。修改前端后刷新；修改服务端、校验或装配后要在维护窗口重启。不得同时启动两个指向相同正式状态根的实例。
 
@@ -62,7 +62,7 @@ node scripts/backup.js <stateRoot> <newBackupDirectory> --offline
 node scripts/restore.js <backupDirectory> <newTargetRoot> --revocations <latestTrustedRevocations.jsonl>
 ```
 
-目标必须是新的目录，不覆盖正式根。恢复校验manifest/complete，重放最新完整治理日志，未完成时普通读与外发都关闭；治理完成后仍默认禁发。发送中恢复为unknown、pending取消、debug清除，不能重放未知操作。使用 `ALICE_STATE_ROOT` 前先核对目标目录和恢复标记；实际切根、补录秘密与启用外发另行人工确认，不在本次源码发布中执行。
+目标必须是新的目录，不覆盖正式根。恢复校验manifest/complete，重放最新完整治理日志，未完成时普通读与外发都关闭；治理完成后仍默认禁发。发送中恢复为unknown、pending取消、debug清除，不能重放未知操作。使用 `CLOTHO_STATE_ROOT` 前先核对目标目录和恢复标记（仅新变量未定义时兼容 `ALICE_STATE_ROOT`）；实际切根、补录秘密与启用外发另行人工确认，不在本次源码发布中执行。
 
 控制台上传文件集只生成受控随机ID，ID在管理器内存，重启/过期需重传。验证看内层 `result.ok/errors/summary`，HTTP外层ok不等于快照有效；验证不恢复、不切根、不启动账号。
 
@@ -71,6 +71,8 @@ node scripts/restore.js <backupDirectory> <newTargetRoot> --revocations <latestT
 空间只走现有Edge，Cookie仅内存；收到真实tid才算发帖成功。显式@意图在模型/发送前持久generating/sending，未知不重放。旧Autonomy任务不启动补发；feed、帖子like、video仍不可用，QQ账号点赞不等于帖子点赞。
 
 新增初见/群参与/晚安默认关闭。回访使用创建时的固定窗口，默认dueAt+30分钟，不另起AI无限选时间、不离线续命。媒体默认关闭并显式配置供应商/密钥/价格；ASR限可信PCM WAV≤60秒、最多2图，弱ASR/OCR不能直接授权绑定、外发、稳定学习。typed修订保留原媒体来源与新文字来源，原始事件不删除。生成PNG/TTS WAV不等于实际送达。
+
+投递与 typing 的唯一实现仍在 `src/gateway/`；旧根 `src/delivery.js`、`src/typing.js` 已移除，需要旧模块名时只经 `src/compat/delivery.js`、`src/compat/typing.js` 兼容导入，原导出保持不变，不要另造第二份实现。
 
 先选择本次已批准的最小相关验证；不要为了清单擅自增加真实模型、真实QQ或完整矩阵。本次品牌任务仅包/lock断言、6个JS语法检查和UI单文件8/8；阶段8修前818项800通过/2失败/16旧跳过，修后38相关通过/11语法0，未重跑全量。临时CLI、manager/API和假DOM不等真实浏览器、账号、账单或部署。
 

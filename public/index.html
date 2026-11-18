@@ -902,7 +902,7 @@
                     <input id="inputDelayMs" name="inputDelayMs" type="number" min="1" max="10000" step="100" inputmode="numeric">
                   </label>
                 </div>
-                <p class="field-note">收到消息后先等待这么久，再合并连续消息并开始处理。它独立于打字延迟；修改后需重启 Alice 生效。</p>
+                <p class="field-note">收到消息后先等待这么久，再合并连续消息并开始处理。它独立于打字延迟；修改后需重启 bot-clotho 生效。</p>
               </fieldset>
 
               <fieldset class="settings-group">
@@ -1600,7 +1600,7 @@
             <span>修改标签</span>
             <input id="stickerTagEditorInput" type="text" maxlength="180" placeholder="逗号分隔，最多 8 个">
           </label>
-          <p class="field-note">标签会直接用于 Alice 挑选表情，保存后立即生效。</p>
+          <p class="field-note">标签会直接用于当前人格挑选表情，保存后立即生效。</p>
           <div class="inline-error" id="stickerTagEditorError" role="alert" hidden></div>
           <div class="sticker-dialog-actions">
             <button class="secondary-button" id="cancelStickerTagsButton" type="button">取消</button>

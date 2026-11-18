@@ -773,7 +773,7 @@ test("static serving blocks traversal and missing files", async (t) => {
     path: "/..%2Fpackage.json",
   });
   assert.notEqual(traversal.status, 200);
-  assert.doesNotMatch(traversal.body, /xiaoyu-qqbot/);
+  assert.doesNotMatch(traversal.body, /bot-clotho/);
 
   const missing = await fetch(`${app.base}/missing.js`);
   assert.equal(missing.status, 404);

@@ -9,7 +9,8 @@ import {
   defaultBridgeInstanceDraft,
 } from "./bridge-helpers.js";
 
-const TOKEN_KEY = "xiaoyu.console.token";
+const TOKEN_KEY = "clotho.console.token";
+const LEGACY_TOKEN_KEY = "xiaoyu.console.token";
 const LEDGER_PAGE_LIMIT = 50;
 const BACKUP_UPLOAD_LIMIT_BYTES = 64 * 1024 * 1024;
 const PRESET_LABELS = {
@@ -372,6 +373,69 @@ const elements = {
   toastRegion: document.querySelector("#toastRegion"),
 };
 
+function storeConsoleToken(token) {
+  try {
+    sessionStorage.setItem(TOKEN_KEY, token);
+  } catch {
+    // The token can still be used for this page load when storage is unavailable.
+  }
+  try {
+    sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+  } catch {
+    // A stale legacy key must never compete with the new key.
+  }
+}
+
+function readStoredToken() {
+  let current = null;
+  try {
+    current = sessionStorage.getItem(TOKEN_KEY);
+  } catch {
+    return "";
+  }
+  if (current !== null) {
+    try {
+      sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+    } catch {
+      // The current key remains authoritative.
+    }
+    return String(current).trim();
+  }
+  let legacy = null;
+  try {
+    legacy = sessionStorage.getItem(LEGACY_TOKEN_KEY);
+  } catch {
+    return "";
+  }
+  if (legacy === null) return "";
+  const token = String(legacy).trim();
+  let migrated = false;
+  try {
+    sessionStorage.setItem(TOKEN_KEY, token);
+    migrated = true;
+  } catch {
+    // Keep the legacy key when the migrated value cannot be persisted.
+  }
+  if (migrated) {
+    try {
+      sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+    } catch {
+      // Leave the legacy key if removal is unavailable.
+    }
+  }
+  return token;
+}
+
+function clearStoredToken() {
+  for (const key of [TOKEN_KEY, LEGACY_TOKEN_KEY]) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // Keep the in-memory session state.
+    }
+  }
+}
+
 function resolveConsoleToken() {
   const hash = window.location.hash.startsWith("#")
     ? window.location.hash.slice(1)
@@ -383,11 +447,7 @@ function resolveConsoleToken() {
       const params = new URLSearchParams(hash);
       hashToken = String(params.get("token") || "").trim();
       if (hashToken) {
-        try {
-          sessionStorage.setItem(TOKEN_KEY, hashToken);
-        } catch {
-          // The token can still be used for this page load when storage is unavailable.
-        }
+        storeConsoleToken(hashToken);
       }
       if (params.has("token") || hash.startsWith("token=")) {
         try {
@@ -416,11 +476,7 @@ function resolveConsoleToken() {
   }
 
   if (hashToken) return hashToken;
-  try {
-    return String(sessionStorage.getItem(TOKEN_KEY) || "").trim();
-  } catch {
-    return "";
-  }
+  return readStoredToken();
 }
 
 function safeServerText(value, fallback = "请求失败，请稍后重试。") {
@@ -494,11 +550,7 @@ function clearTokenProblem() {
 
 function markTokenInvalid(message) {
   state.token = "";
-  try {
-    sessionStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Keep the in-memory session state.
-  }
+  clearStoredToken();
   showTokenProblem(message);
   renderStatus();
 }
@@ -3725,7 +3777,7 @@ function renderStickers() {
   if (!state.stickers.length) {
     renderStickerEmpty(
       "还没有收藏表情",
-      "发几个可爱的表情包给 Alice，审核通过后就会出现在这里；也可以手动上传。",
+      "发几个可爱的表情包给机器人，审核通过后就会出现在这里；也可以手动上传。",
     );
     return;
   }

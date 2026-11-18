@@ -1,6 +1,6 @@
 # 拟人化 15 项验收矩阵
 
-> 本文记录 bot-clotho（内部默认人格 Alice）的拟人化行为与可复核证据。现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)；文中开发时内部记录未随仓库提供。
+> 本文记录 bot-clotho（默认人格汐，Alice 可显式选回）的拟人化行为与可复核证据。现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)；文中开发时内部记录未随仓库提供。
 
 本文件记录 bot-clotho 已实现的行为和可复核证据；条目整理自开发期镜像 `codex/alice-humanlike`（历史名称）的验收记录，框架现名 bot-clotho。运行层证据来自 Node 测试；语气、长度、自然程度最终仍受真实模型影响，不能由静态测试保证每次生成都完全符合。
 
@@ -26,7 +26,7 @@
 | HM-11 | 延续用户情绪 | `src/conversation-state.js` `normalizeUserEmotion`、`projectUserEmotion`、`updateTurn` 保存短时用户情绪；默认 6 小时 TTL、衰减、换题乘 0.45；`src/engine.js` 和 `src/follow-up.js` 只把它作为用户状态。 | `test/conversation-state.test.js`: `user emotion persists through unrelated chat, decays, weakens on topic change, and never mirrors into global mood`。 | 采用抽象枚举/强度，不推断原因；不会把用户低落直接写成 Alice 的全局低落。 |
 | HM-12 | 共同梗 | `src/conversation-state.js` `common_meme` 必须由当前用户原文逐字出现；首次保存为 `candidate`，同一短语再次由用户原文出现并被审校识别为共同梗时更新为 `confirmed`；`projectConversation` 只暴露 confirmed 且未过期项。 | `test/conversation-state.test.js`: `common memes require current user evidence and only expose after a second-context confirmation`；`test/follow-up.test.js`: `...structured short state`。 | 不会虚构线下共同经历；未确认候选不会作为“已确证共同梗”注入。 |
 | HM-13 | 不必面面俱到 | `src/style.js` 明确禁止逐点回应、复述、总结和资料清单；审校契约同样删除逐点客服式回应；`src/engine.js` 只把必要画像/上下文放入动态 user。 | `test/core.test.js`: `engine appends the short-reply style contract after other prompt sections`、`review updates state only in commitTurn...`。 | 这是提示词与审校策略；信息型问题仍需完整关键条件，无法用固定字数保证自然。 |
-| HM-14 | 打字节奏与偶尔分条 | `src/delivery.js` `planReplySegments` 只对 QQ/OneBot 长纯文本按概率拆最多两段；`src/index.js` `createReplyFlow` 发送前锁轮、成功段后提交，后续每段按该段实际可见字数、共享抖动和上限计算延迟；代码/URL/动作/媒体不分段；回访强制单段。 | `test/delivery.test.js`: `reply planning creates at most two natural sentences...`、`cancelled queued work returns immediately without letting later work bypass the active head...`；`test/reply-flow.test.js`: `each segment waits by its own text with shared jitter, cap, and slow pacing`、`segmented sends keep the first delivered segment...`、`disabled reply delay disables segmentation...`；`test/message-batcher.test.js` 的 ACK/补丁顺序测试。 | 分段是概率行为且最多两段；首段发出后不可撤回，后续失败只保留已成功段。 |
+| HM-14 | 打字节奏与偶尔分条 | `src/gateway/delivery.js` `planReplySegments`（兼容导入经 `src/compat/delivery.js`）只对 QQ/OneBot 长纯文本按概率拆最多两段；`src/index.js` `createReplyFlow` 发送前锁轮、成功段后提交，后续每段按该段实际可见字数、共享抖动和上限计算延迟；代码/URL/动作/媒体不分段；回访强制单段。 | `test/delivery.test.js`: `reply planning creates at most two natural sentences...`、`cancelled queued work returns immediately without letting later work bypass the active head...`；`test/reply-flow.test.js`: `each segment waits by its own text with shared jitter, cap, and slow pacing`、`segmented sends keep the first delivered segment...`、`disabled reply delay disables segmentation...`；`test/message-batcher.test.js` 的 ACK/补丁顺序测试。 | 分段是概率行为且最多两段；首段发出后不可撤回，后续失败只保留已成功段。 |
 | HM-15 | AI 机械习惯判断 | `src/conversation-style.js` `buildStyleFlags` 本地计算连续问句、重复开头、草稿相似度、表情重复；`src/engine.js` `_reviewReply` 只把 `style_flags` 和当前文本/草稿发给独立审校 AI；`src/conversation-state.js` 持久化数字/布尔统计，不存历史原文。 | `test/conversation-state.test.js`: `cross-turn style metrics persist only aggregate numbers and booleans`；`test/core.test.js`: `review updates state only in commitTurn...` 校验载荷键；`test/message-batcher.test.js`: `bounded in-memory burst habit...`。 | 审校 AI 可能误判或改得不自然；统计能提示常见重复，但不能保证识别所有语义习惯。 |
 
 ## 验证命令

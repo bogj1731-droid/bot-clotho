@@ -40,7 +40,7 @@ test("Nanjing weather parses Open-Meteo fields and maps codes", async () => {
   assert.match(requests[0].url, /latitude=32\.0603/);
   assert.match(requests[0].url, /longitude=118\.7969/);
   assert.match(requests[0].url, /timezone=Asia%2FShanghai/);
-  assert.match(requests[0].options.headers["User-Agent"], /xiaoyu-qqbot/);
+  assert.match(requests[0].options.headers["User-Agent"], /bot-clotho/);
 });
 
 test("weather codes and natural time context are deterministic", () => {

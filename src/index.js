@@ -23,7 +23,7 @@ import {
   deliveryCapabilities,
   planReplySegments,
   segmentReply,
-} from "./delivery.js";
+} from "./compat/delivery.js";
 import { maxUnitsFor } from "./gateway/expression-plan.js";
 import { createCorrectionCoordinator } from "./gateway/correction.js";
 import { appendDeliveredCorrection } from "./gateway/commit.js";
@@ -114,7 +114,7 @@ import { cleanupDeletedSources } from "./security/derived-cleanup.js";
 import { SourceService } from "./sources/service.js";
 import { DeliveryRepository } from "./storage/delivery.js";
 import { SqliteStorage } from "./storage/sqlite.js";
-import { TypingIndicator } from "./typing.js";
+import { TypingIndicator } from "./compat/typing.js";
 import { UserUnderstanding } from "./user-understanding.js";
 import { WebSearchClient } from "./web-search.js";
 import { fetchNanjingWeather } from "./weather.js";
@@ -960,9 +960,15 @@ function createLateStage3(state, logger = console) {
 
 async function main() {
   const logger = console;
-  const stateRoot = process.env.ALICE_STATE_ROOT
-    ? path.resolve(process.env.ALICE_STATE_ROOT)
-    : ROOT;
+  const clothoStateRoot = process.env.CLOTHO_STATE_ROOT;
+  if (clothoStateRoot !== undefined && clothoStateRoot.trim() === "") {
+    throw new Error(
+      "CLOTHO_STATE_ROOT 已定义但为空，拒绝启动；请提供有效路径或删除该变量",
+    );
+  }
+  const legacyStateRoot = process.env.ALICE_STATE_ROOT;
+  const stateRootValue = clothoStateRoot !== undefined ? clothoStateRoot : legacyStateRoot;
+  const stateRoot = stateRootValue ? path.resolve(stateRootValue) : ROOT;
   const gate = await loadRuntimeGate(stateRoot);
   const controller = createConfigController(await loadConfig(stateRoot));
   const baseGetConfig = controller.getConfig;
@@ -2603,8 +2609,11 @@ async function main() {
     }
   }
 
-  const disableWeb =
-    process.argv.includes("--no-web") || process.env.ALICE_DISABLE_WEB === "1";
+  const disableWebEnv =
+    process.env.CLOTHO_DISABLE_WEB !== undefined
+      ? process.env.CLOTHO_DISABLE_WEB
+      : process.env.ALICE_DISABLE_WEB;
+  const disableWeb = process.argv.includes("--no-web") || disableWebEnv === "1";
   let server = null;
   if (disableWeb) {
     console.log("Web 控制台已禁用，OneBot 和后台任务继续运行。");

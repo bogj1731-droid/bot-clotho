@@ -8,7 +8,7 @@ import test from "node:test";
 
 import { defaultConfig } from "../src/config.js";
 import { routeKey } from "../src/core/keys.js";
-import { ConversationDeliveryQueue, deliveryCapabilities, deliverExpressionPlan } from "../src/delivery.js";
+import { ConversationDeliveryQueue, deliveryCapabilities, deliverExpressionPlan } from "../src/compat/delivery.js";
 import { buildExpressionPlan } from "../src/gateway/expression-plan.js";
 import { assertPublicHttpsUrl, downloadBytes } from "../src/resources/download.js";
 import { createResourceAuthority } from "../src/resources/authority.js";

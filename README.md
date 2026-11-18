@@ -72,9 +72,9 @@ http://127.0.0.1:3210/#token=...
 node src/index.js --no-web
 ```
 
-也可继续使用 `ALICE_DISABLE_WEB=1`；PowerShell 中设置 `$env:ALICE_DISABLE_WEB="1"` 后启动。它只关闭控制台，不自动关闭已经启用的平台与后台工作。
+也可使用 `CLOTHO_DISABLE_WEB=1`；PowerShell 中设置 `$env:CLOTHO_DISABLE_WEB="1"` 后启动。新变量一旦定义就独占：只有字符串 `1` 关闭控制台，设为 `0` 或空也不会与旧值合并；仅当 `CLOTHO_DISABLE_WEB` 未定义时才读 `ALICE_DISABLE_WEB=1`。它只关闭控制台，不自动关闭已经启用的平台与后台工作。
 
-`ALICE_STATE_ROOT` 仍用于指定独立状态根，不因改名变更。已有状态目录与浏览器兼容存储键不做隐式迁移；严格匹配旧默认 Alice 指纹的配置在读取时一次性迁为汐，自定义人格/包保持不变。若升级正在使用的实例，先完整备份，在维护窗口停止旧进程后更新，不同时运行两个实例写同一数据根。
+`CLOTHO_STATE_ROOT` 可指定独立状态根；仅当它未定义时才读旧 `ALICE_STATE_ROOT`。新变量定义为空或空白会报明确错误并拒绝启动，不静默回落到旧根或项目根；旧变量单独使用时保持原行为，已有状态目录不做隐式迁移。控制台令牌在 `sessionStorage` 的主键是 `clotho.console.token`；仅当新键缺失时才读旧 `xiaoyu.console.token`，命中后写入新键并删除旧键，两键并存时新键胜并移除旧键，认证失效时同时清除两键。严格匹配旧默认 Alice 指纹的配置在读取时一次性迁为汐，自定义人格/包保持不变。若升级正在使用的实例，先完整备份，在维护窗口停止旧进程后更新，不同时运行两个实例写同一数据根。
 
 ### 检查与测试
 
@@ -129,7 +129,7 @@ npm test
 
 密钥不会由普通状态/配置读取接口返回；保存时空密钥保留原值，不等于删除。需要删除密钥时，先停止对应实例，在自己的环境中修改受保护配置；不要把文件发到工单或仓库。完整备份可能包含密钥，不能当作公开导出。
 
-保留 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB` 和既有存储键是兼容措施，不是漏改品牌。旧 JSON 和别名按明确兼容路径处理，不用编辑旧 JSON 的方式清空 SQLite 主库。
+`CLOTHO_STATE_ROOT`、`CLOTHO_DISABLE_WEB` 是新主名；仅在未定义时兼容读取 `ALICE_*` 旧变量，并保留旧 `sessionStorage` 键的迁移读取，这是兼容措施，不是漏改品牌。旧 JSON 和别名按明确兼容路径处理，不用编辑旧 JSON 的方式清空 SQLite 主库。
 
 ### 模型、联网与表达
 
@@ -216,7 +216,7 @@ napcat/NapCat.52230.Shell/napcat.bat
 
 ## 数据、备份与恢复
 
-默认状态根是项目根；`ALICE_STATE_ROOT` 可指向独立状态根。代码和静态文件仍来自安装目录，不要把改名当数据迁移。
+默认状态根是项目根；`CLOTHO_STATE_ROOT` 可指向独立状态根（仅未定义时兼容 `ALICE_STATE_ROOT`）。代码和静态文件仍来自安装目录，不要把改名当数据迁移。
 
 ```text
 data/config.json             私密运行配置
@@ -263,6 +263,7 @@ src/storage/                 SQLite迁移、完整备份/恢复与三线manager
 src/modules/ledger/          主库定位与年度账本查询
 src/learning/                学习材料、任务与版本水印
 src/gateway/                 统一表达、投递、提交、自消息与接管
+src/compat/                  旧模块名兼容转发（delivery/typing；原导出不变，旧根已移除）
 src/resources/               授权媒体、受控下载与短时hydrate
 src/input-media/             ASR/OCR与typed确认修订
 src/media-generation/        具体图片/TTS供应商与持久任务

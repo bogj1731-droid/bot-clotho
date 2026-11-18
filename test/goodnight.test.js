@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { normalizeOneBotEvent } from "../src/adapters/onebot-normalize.js";
 import { defaultConfig } from "../src/config.js";
 import { routeKey } from "../src/core/keys.js";
-import { ConversationDeliveryQueue } from "../src/delivery.js";
+import { ConversationDeliveryQueue } from "../src/compat/delivery.js";
 import { ActionService } from "../src/hub/actions.js";
 import { ActivityService } from "../src/hub/activity.js";
 import { GovernanceHub } from "../src/hub/governance.js";

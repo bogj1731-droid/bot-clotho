@@ -311,13 +311,23 @@ test("app.js boots on a fake DOM, renders nested restore verdicts and versioned 
     if (!nodes.has(selector)) nodes.set(selector, makeStubNode());
     return nodes.get(selector);
   };
+  const storedValues = new Map();
+  const storageWrites = [];
   const storage = {
-    getItem() {
-      return null;
+    getItem(key) {
+      return storedValues.has(key) ? storedValues.get(key) : null;
     },
-    setItem() {},
-    removeItem() {},
+    setItem(key, value) {
+      storedValues.set(key, String(value));
+      storageWrites.push(`set ${key}`);
+    },
+    removeItem(key) {
+      storedValues.delete(key);
+      storageWrites.push(`remove ${key}`);
+    },
   };
+  // A stale legacy key must never beat the token carried by the page URL.
+  storedValues.set("xiaoyu.console.token", "stale-token");
   const documentStub = {
     querySelector: nodeFor,
     querySelectorAll() {
@@ -368,6 +378,7 @@ test("app.js boots on a fake DOM, renders nested restore verdicts and versioned 
       url: target,
       method: init.method ?? "GET",
       body: init.body ?? null,
+      headers: init.headers ?? null,
     });
     if (target === "/api/restore/validate") {
       return jsonResponse({ ok: true, result: restoreResult });
@@ -404,6 +415,17 @@ test("app.js boots on a fake DOM, renders nested restore verdicts and versioned 
   assert.ok(calls.includes("/api/settings"), `boot calls: ${calls.join(", ")}`);
   assert.ok(calls.includes("/api/runtime"), `boot calls: ${calls.join(", ")}`);
   assert.ok(!calls.some((url) => url.startsWith("/api/chat")), "no chat endpoint may be called");
+
+  // A2: the URL token still has top priority; it migrates to the new key and
+  // removes the stale legacy key on the same boot.
+  assert.equal(storedValues.get("clotho.console.token"), "test-token");
+  assert.ok(!storedValues.has("xiaoyu.console.token"));
+  const bootStatus = requests.find((entry) => entry.url === "/api/status");
+  assert.equal(
+    bootStatus?.headers?.Authorization,
+    "Bearer test-token",
+    "the page URL token must win over the legacy session token",
+  );
 
   // F3: manager verdict is nested under result; the outer HTTP ok must not win.
   const restoreButton = nodes.get("#validateRestoreButton");
@@ -459,5 +481,76 @@ test("app.js boots on a fake DOM, renders nested restore verdicts and versioned 
   assert.equal(patches().length, before + 1, "409 must not be retried with a stale version");
   const debugError = nodes.get("#debugError");
   assert.match(debugError.textContent, /已刷新调试状态；新值未被覆盖/);
+
+  // A2: replay the sessionStorage compatibility contract through real boots of
+  // the same fake DOM fixture (one boot per scenario, no second browser stub).
+  const bootTokenCase = async (label, reply) => {
+    const seen = [];
+    globalThis.fetch = async (url, init = {}) => {
+      seen.push({
+        url: String(url),
+        authorization: init.headers?.Authorization ?? "",
+      });
+      return reply(String(url), init);
+    };
+    await import(new URL(`file://${appPath}?token-case=${label}`).href);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return seen;
+  };
+
+  storedValues.clear();
+  storageWrites.length = 0;
+  storedValues.set("xiaoyu.console.token", "legacy-token");
+  windowStub.location.hash = "";
+  let tokenRequests = await bootTokenCase("legacy-only", () => jsonResponse({}));
+  assert.deepEqual(storageWrites.slice(0, 2), [
+    "set clotho.console.token",
+    "remove xiaoyu.console.token",
+  ]);
+  assert.equal(storedValues.get("clotho.console.token"), "legacy-token");
+  assert.ok(!storedValues.has("xiaoyu.console.token"));
+  assert.equal(tokenRequests[0]?.authorization, "Bearer legacy-token");
+
+  storedValues.clear();
+  storageWrites.length = 0;
+  storedValues.set("clotho.console.token", "new-token");
+  storedValues.set("xiaoyu.console.token", "legacy-token");
+  windowStub.location.hash = "";
+  tokenRequests = await bootTokenCase("both-keys", () => jsonResponse({}));
+  assert.equal(tokenRequests[0]?.authorization, "Bearer new-token");
+  assert.equal(storedValues.get("clotho.console.token"), "new-token");
+  assert.ok(!storedValues.has("xiaoyu.console.token"));
+
+  storedValues.clear();
+  storageWrites.length = 0;
+  storedValues.set("clotho.console.token", "");
+  storedValues.set("xiaoyu.console.token", "legacy-token");
+  windowStub.location.hash = "";
+  tokenRequests = await bootTokenCase("empty-new-key", () => jsonResponse({}));
+  assert.equal(
+    tokenRequests.length,
+    0,
+    "an existing empty new key must not fall back to the legacy token",
+  );
+  assert.equal(storedValues.get("clotho.console.token"), "");
+  assert.ok(!storedValues.has("xiaoyu.console.token"));
+
+  storedValues.clear();
+  storageWrites.length = 0;
+  storedValues.set("xiaoyu.console.token", "legacy-token");
+  windowStub.location.hash = "";
+  tokenRequests = await bootTokenCase("invalid-401", (url) =>
+    url === "/api/status"
+      ? jsonResponse({ ok: false, message: "token 无效" }, 401)
+      : jsonResponse({}),
+  );
+  assert.equal(tokenRequests[0]?.authorization, "Bearer legacy-token");
+  assert.equal(
+    tokenRequests.length,
+    1,
+    "a 401 must not retry or revive the legacy token",
+  );
+  assert.ok(!storedValues.has("clotho.console.token"));
+  assert.ok(!storedValues.has("xiaoyu.console.token"));
 });
 

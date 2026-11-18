@@ -1,6 +1,6 @@
 # 开发历史索引
 
-bot-clotho 是框架名；Alice 仍是内部默认人格。本页把阶段0–8的开发记录按顺序串起来，便于区分历史记录与当前使用说明。项目仓库：<https://github.com/kerzeftu/bot-clotho>。
+bot-clotho 是框架名；默认人格是汐（Alice 可显式选回）。本页把阶段0–8的开发记录按顺序串起来，便于区分历史记录与当前使用说明。项目仓库：<https://github.com/kerzeftu/bot-clotho>。
 
 历史页面保留当时的实现、验证数字和限制，不应当作当前全量测试、真实平台验收或上线证明。阶段0–8的代码与约定隔离验收已完成；真实账号、完整浏览器/index 进程、部署和供应商计费仍未验证。当前能力与限制以 [README](../README.md)、[维护指南](MAINTENANCE.md)、[架构说明](ARCHITECTURE.md) 和代码为准。
 

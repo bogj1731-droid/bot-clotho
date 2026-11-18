@@ -1,6 +1,6 @@
 # bot-clotho 架构
 
-框架 bot-clotho 与人格 Alice 分离。当前实现为单Node.js进程、ESM、原生HTTP/前端、`node:sqlite` 和 `ws`，不新增Web框架。部署与操作见[维护指南](MAINTENANCE.md)；阶段0–8的实现检查点与限制见[开发历史](DEVELOPMENT-HISTORY.md)。本次发布不等于实际账号或浏览器联调。
+框架 bot-clotho 与人格（默认汐，Alice 可显式选回）分离。当前实现为单Node.js进程、ESM、原生HTTP/前端、`node:sqlite` 和 `ws`，不新增Web框架。部署与操作见[维护指南](MAINTENANCE.md)；阶段0–8的实现检查点与限制见[开发历史](DEVELOPMENT-HISTORY.md)。本次发布不等于实际账号或浏览器联调。
 
 ## 当前运行链路
 
@@ -32,7 +32,7 @@ QQ / OneBot 事件
 | `src/store.js`、`src/learning/` | SQLite历史/记忆引用与学习jobs、watermarks/epochs；旧JSON不再主写 |
 | `src/hub/` | 当前可信上下文、预算、actions、关系/作息/debug、恢复治理与场景调度 |
 | `src/engine.js`、`src/chat/` | 当前轮快照、受限上下文、模型/工具环；消息数不限仍有字符上限 |
-| `src/gateway/` | 唯一表达计划、typing、逐单元当前授权、实际transport settle与commit |
+| `src/gateway/` | 唯一表达计划、typing、逐单元当前授权、实际transport settle与commit；旧根 `src/delivery.js`、`src/typing.js` 已移除，兼容转发只在 `src/compat/delivery.js`、`src/compat/typing.js`（原导出不变） |
 | `src/edges/qzone.js` | Publisher/Comments/index共用的唯一空间协议；Cookie只在现有内存边界 |
 | `src/stickers.js`、`src/resources/` | 旧表情独立权威；新媒体仓储与只读桥，投递只存resourceId、发送时临时hydrate |
 | `src/input-media/`、`src/media-generation/` | 弱输入派生/typed修订、具体PNG/TTS任务；选中工作后按需付费，生成不是sent |
@@ -50,7 +50,7 @@ QQ / OneBot 事件
 
 `ScenarioScheduler`作为统一60秒场景owner；回访采用创建时固定dueAt+30分钟TTL，不让AI循环重选、不在重启后续命。空间协调器使用SQL013意图/attempt/幂等与显式@调用前阶段；过期旧任务不启动补发。新增初见/群参与/晚安默认关闭。feed、帖子like、video不可用，天气等已有能力不能替代事实来源。
 
-配置保存将expectedVersion比较放在串行持久队列内；debug更新用已有session.version，active/closing时普通配置只读。人格快照来自fallback→包→显式覆盖，不把框架品牌写进人格正文；保留 `ALICE_STATE_ROOT` 等兼容键。
+配置保存将expectedVersion比较放在串行持久队列内；debug更新用已有session.version，active/closing时普通配置只读。人格快照来自fallback→包→显式覆盖，不把框架品牌写进人格正文。环境主名为 `CLOTHO_STATE_ROOT`、`CLOTHO_DISABLE_WEB`；仅在新变量未定义时兼容读取旧 `ALICE_*`，已有状态根不做隐式迁移。
 
 备份管理器有独立timer与串行工作队列，关闭先于storage。interval30分钟/5、daily/7、calendar monthly/12使用独立引用，手动和仍被引用的快照不删；成功完整快照才参与轮转。统一清单覆盖主/年库、脱敏配置、`revocations.jsonl`、必要辅助状态、旧表情与新资源，不含登录态与备份自身。Web使用进程内屏障，CLI必须停机 `--offline`。
 

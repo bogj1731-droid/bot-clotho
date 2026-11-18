@@ -1,5 +1,5 @@
-// 兼容转发：发送实现已迁移到网关层唯一 authority（src/gateway/delivery.js）。
-// 保留旧导入路径，避免本批一次性迁移造成其他消费者回归。
+// 兼容转发：发送实现位于网关层唯一 authority（src/gateway/delivery.js）。
+// 本文件只归位旧根路径的转发，不复制实现。
 export {
   ConversationDeliveryQueue,
   buildCompatExpressionPlan,
@@ -17,5 +17,4 @@ export {
   segmentReply,
   validateExpressionPlan,
   visibleCharacterCount,
-} from "./gateway/delivery.js";
-
+} from "../gateway/delivery.js";

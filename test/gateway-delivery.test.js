@@ -15,7 +15,7 @@ import {
   ConversationDeliveryQueue,
   deliveryCapabilities,
   deliverExpressionPlan,
-} from "../src/delivery.js";
+} from "../src/compat/delivery.js";
 import { buildExpressionPlan } from "../src/gateway/expression-plan.js";
 import { GovernanceHub } from "../src/hub/governance.js";
 import { IdentityService } from "../src/identity/service.js";

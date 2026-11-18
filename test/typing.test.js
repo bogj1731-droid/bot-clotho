@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { TypingIndicator, typingEligible } from "../src/typing.js";
+import { TypingIndicator, typingEligible } from "../src/compat/typing.js";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 

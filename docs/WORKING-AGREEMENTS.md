@@ -1,6 +1,6 @@
 # 本项目的协作约定
 
-> 本约定适用于 bot-clotho（框架名；内部默认人格仍为 Alice）。现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)。
+> 本约定适用于 bot-clotho（框架名；默认人格汐，Alice 可显式选回）。现行使用与维护见 [README](../README.md) 与 [维护指南](MAINTENANCE.md)。
 
 依据项目所有者的开发要求，适用于后续维护；不改变应用自身的聊天模型配置，也不替代权限与安全约束。
 

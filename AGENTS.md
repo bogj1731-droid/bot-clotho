@@ -42,7 +42,7 @@ Windows 启动顺序：先 `start-onebot.bat`，再 `start.bat`。控制台令�
 - [Store](src/store.js)历史/记忆引用与[学习仓储](src/learning/repository.js)均以SQLite为权威；主库/年库、原正文/派生材料各司其职。旧JSON仅按明确迁移路径导入/只读，不再当主写源。
 - 入站先由[Ingress](src/hub/ingress.js)收集入账，再决定互动；collection不等于interaction。路由包含bot账号；合并同route+actor，不因为外发cooldown丢已采集事实。
 - [gateway](src/gateway/)是唯一delivery/typing/commit路径；ExpressionPlan默认maxUnits=4（1–8），不能沿用“固定两段”。只有真实sent单位进入assistant历史；unknown/在途保真，不能盲重发或取消后伪回滚费用。HTTP finish仅服务端写出边界。
-- 新消息可取消pending/生成/typing，但已开始transport必须等真实settle；当前动作槽覆盖投递和事实提交。旧delivery/typing入口只是兼容转发，不再独立实现。
+- 新消息可取消pending/生成/typing，但已开始transport必须等真实settle；当前动作槽覆盖投递和事实提交。旧 delivery/typing 入口已收拢到 `src/compat/delivery.js`、`src/compat/typing.js`（原导出不变，旧根不保留），`src/gateway/` 仍是唯一实现。
 - [身份](src/identity/)显式绑定/合并不自动共享受众；[来源](src/sources/)/[名单](src/security/)与ReadGate在读和发送前复查。私聊事实不因同身份流到群；已删/撤回正文不能从原始audit复活。
 - 旧[StickerLibrary](src/stickers.js)仍独立权威，新[资源服务](src/resources/)只读桥接旧库并管理新媒体。public/route/来源有效性逐单元校验；无来源旧素材不当公开授权，二进制不入队列/审计，发送时短暂hydrate。
 - [ScenarioScheduler](src/hub/scenarios/scenario-scheduler.js)统一60s场景owner；回访时间本地解析、创建后固定dueAt+30分钟TTL，不循环让AI重选、不无限重试未知发送。旧状态JSON保留处不意味着旧timer仍可双跑。

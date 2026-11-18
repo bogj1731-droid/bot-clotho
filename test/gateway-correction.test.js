@@ -11,7 +11,7 @@ import { defaultConfig } from "../src/config.js";
 import { conversationKeyFor } from "../src/core/conversation.js";
 import { routeKey } from "../src/core/keys.js";
 import { Engine } from "../src/engine.js";
-import { ConversationDeliveryQueue } from "../src/delivery.js";
+import { ConversationDeliveryQueue } from "../src/compat/delivery.js";
 import {
   buildExpressionPlan,
 } from "../src/gateway/expression-plan.js";

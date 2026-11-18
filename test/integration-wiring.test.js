@@ -15,7 +15,7 @@ import {
 } from "../src/hub/runtime-policy.js";
 import { conversationKeyFor } from "../src/core/conversation.js";
 import { routeKey } from "../src/core/keys.js";
-import { ConversationDeliveryQueue, deliverPlannedReply } from "../src/delivery.js";
+import { ConversationDeliveryQueue, deliverPlannedReply } from "../src/compat/delivery.js";
 import { Store } from "../src/store.js";
 import { DeliveryRepository } from "../src/storage/delivery.js";
 
