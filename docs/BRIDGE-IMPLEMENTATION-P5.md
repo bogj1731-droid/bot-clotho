@@ -8,6 +8,8 @@
 > **未打开真实浏览器、未启动完整应用、未连接真实 LLBot/Lagrange/NapCat、未做真实账号核验或外发。**
 > 本文只记录实际发生的事实，不把 `node --check`、fake manager 或直接 handler 调用当作真实后端/浏览器通过。
 
+当前设置页的导航和操作反馈已在后续[控制台改版](CONSOLE-UI-DESIGN.md)中更新。该批隔离 Chromium 用合成数据验证了模拟启动未就绪时的失败提示，不改变下方 P5 的历史结果，也不是 P6 真实后端验收。日常操作看[维护指南](MAINTENANCE.md#当前指南bridge-与人格升级)，下方行号属于当时检查点。
+
 ## 1. 范围与历史
 
 P5 按 `docs/BRIDGE-DEVELOPMENT.md` 的 P5 范围实现：复用既有设置页、Bearer/Host/Origin 边界、

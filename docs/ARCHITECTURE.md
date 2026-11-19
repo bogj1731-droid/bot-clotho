@@ -1,11 +1,12 @@
 # bot-clotho 架构
 
-框架 bot-clotho 与人格（默认汐，Alice 可显式选回）分离。当前实现为单Node.js进程、ESM、原生HTTP/前端、`node:sqlite` 和 `ws`，不新增Web框架。部署与操作见[维护指南](MAINTENANCE.md)；阶段0–8的实现检查点与限制见[开发历史](DEVELOPMENT-HISTORY.md)。本次发布不等于实际账号或浏览器联调。
+框架 bot-clotho 与人格（默认汐，Alice 可显式选回）分离。当前实现为单Node.js进程、ESM、原生HTTP/前端、`node:sqlite` 和 `ws`，不新增Web框架。部署与操作见[维护指南](MAINTENANCE.md)；阶段 0–8 及后续维护的检查点与限制见[开发历史](DEVELOPMENT-HISTORY.md)。已做隔离浏览器抽样，未联调真实 QQ 账号。
 
 ## 当前运行链路
 
 ```text
-QQ / OneBot 事件
+官方 QQ / NapCat / LuckyLilliaBot / Lagrange.OneBot 事件
+  → 官方适配器或 Bridge Manager + 公共 OneBot 客户端
   → adapter 标准化（真实平台事实，不在此逐条调用模型）
   → Ingress / 来源入账 → ReadGate / 名单 / 恢复治理
   → Hub：可信origin、作息、预算、全局/route动作槽
@@ -38,6 +39,12 @@ QQ / OneBot 事件
 | `src/input-media/`、`src/media-generation/` | 弱输入派生/typed修订、具体PNG/TTS任务；选中工作后按需付费，生成不是sent |
 | `src/console/`、`src/server.js`、`public/` | 管理与真实摘要，不作为第二聊天引擎、第二debug或第二备份实现 |
 
+## Bridge 生命周期和标识
+
+`src/bridges/` 负责 profile、实例生命周期和账号持有者；标准正向 OneBot 11 请求仍走同一个客户端实现，Bridge 不另建入站、预算或投递账本，官方 QQ 适配器不受此切换影响。能力声明不是运行证据：须经 `get_login_info` 核验真实账号，才可就绪；同命名空间、同账号的互斥是进程内保证，不是分布式锁。
+
+业务工作创建时捕获实例、账号、连接代次和进程代次，最终 RPC 仍验证原目标。重连使连接目标失效，但不改变持久消息去重域；新后端区分内部消息 ID 和平台原始 ID，保留旧 NapCat 历史键。切换先阻止旧目标接受新动作，在途请求仍按原通道结算，未知不重发。空间发布也固定目标，Cookie 会话不跨实例或账号复用。运行模式变化通过待手动重启门处理，不是热加载。
+
 ## 跨异步边界的规则
 
 - 捕获route、bot、actor、source/version、权限epoch、debug token与turn来源，定时器和队列不读取一个全局“当前用户”。发送与学习提交前重新核对当前权限。
@@ -58,7 +65,7 @@ QQ / OneBot 事件
 
 ## 当前验证与许可
 
-阶段8修前全量818/800通过/2失败/16旧跳过，修后38相关通过与11语法0，未重跑全量；本次品牌检查为JSON断言、6个JS语法与UI单文件8通过。临时CLI/manager/API与假DOM证明不了真实QQ/NapCat/provider/账单/浏览器/长期运行或部署。
+验证按[开发历史](DEVELOPMENT-HISTORY.md)分批记录，最近提交没有全量通过结论。控制台使用实际静态页面做过隔离浏览器抽样；分页区分显式回首页和刷新当前页，请求成功才提交游标状态；Bridge 操作反馈不因重绘消失。这些前端验证不覆盖真实账号、供应商计费或正式部署。
 
 代码默认AGPL-3.0-only，保留原MIT，只有 `personas/**/*.json` 独立MIT；新增自有贡献署名kerzeftu。依赖保持各自许可，见[许可说明](LICENSING.md)。
 

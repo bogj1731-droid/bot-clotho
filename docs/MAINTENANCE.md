@@ -1,6 +1,6 @@
 # bot-clotho 维护指南
 
-本节是当前操作指南，由主维护会话根据阶段0–8交付与本次品牌/许可结果编写。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回）。状态根与无 Web 模式的主环境变量是 `CLOTHO_STATE_ROOT`、`CLOTHO_DISABLE_WEB`；仅在它们未定义时兼容读取旧 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB`，不迁移已有状态。旧停止入口已由 `stop-bot-clotho.*` 取代。
+本节是当前操作指南，覆盖阶段 0–8，以及发布后的 Bridge、汐默认人格、命名兼容、控制台与 Windows 启动更新。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回）。状态根与无 Web 模式的主环境变量是 `CLOTHO_STATE_ROOT`、`CLOTHO_DISABLE_WEB`；仅在它们未定义时兼容读取旧 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB`，不迁移已有状态。旧停止入口已由 `stop-bot-clotho.*` 取代。
 
 ## 当前指南：安装与维护窗口
 
@@ -13,7 +13,7 @@ npm ci
 npm run setup
 ```
 
-获准部署时才运行 `npm start`。Windows 的 NapCat 需自行安装并人工登录，先 `start-onebot.bat`，再 `start.bat`；脚本中的实际 NapCat 目录须与安装匹配。控制台默认仅 `127.0.0.1:3210`，OneBot默认 `ws://127.0.0.1:3001`。令牌来自本次启动终端，不要贴到问题反馈或文档。
+获准部署时才运行 `npm start`。Windows 可双击 `start.bat`；手动从 PowerShell 安装或启动时可用 `npm.cmd ci`、`npm.cmd start`，避免选中受执行策略限制的 `npm.ps1`。`start-onebot.bat` 只是 NapCat 的可选辅助入口，要求安装目录与脚本约定一致。任何已配置的 OneBot 后端都需独立启动并完成人工登录；不用 OneBot 时不必启动该辅助脚本。控制台默认仅 `127.0.0.1:3210`，OneBot默认 `ws://127.0.0.1:3001`。令牌来自本次启动终端，不要贴到问题反馈或文档。
 
 `start.bat` 面向双击与普通 cmd：优先使用 PATH 上满足 Node ≥22.23.2 的 `node.exe` 及同目录 `npm.cmd`；若缺失或过旧且存在 `fnm.exe`，通过 `fnm exec --using=default` 使用 default 版本，不自动安装 Node，也不挑选最高版本。未设置 default 时按窗口提示执行 `fnm list` 与 `fnm default <已安装版本>`。维护时保持脚本正文为纯 ASCII、CRLF、无 BOM；错误保留窗口并以非零码退出。根目录 `.gitattributes` 通过 `text eol=crlf` 固定该入口的 Windows 换行；打包时直接核对 ZIP 内文件字节。本次只做静态与字节核对，未在 Windows 实机双击验证。
 
@@ -32,6 +32,13 @@ npm run setup
 - 旧 `POST /api/config`、`POST /api/chat`、`POST /api/import` 和 `GET /api/export` 已退役返回410，不能拿来绕过CAS或恢复数据。
 
 默认模型 `deepseek-flash`；产品的思考强度按配置选择，不等于开发子代理必须使用的 `max`。`chat.qualityMode=cost` 不另起普通回合审校/记忆judge，日周整理仍是独立链路。`ai.contextMaxChars` 默认32000、范围8000–128000，覆盖工具环；`historyMessages=0`不取消字符上限。
+
+## 当前指南：Bridge 与人格升级
+
+- **保留旧 OneBot 部署**：`bridges.mode=legacy` 继续读取 `onebot` 配置。要管理独立实例才选 `managed`；列表为空或实例全关时不会回落到旧连接。到「概览 → Bridge」或设置页查看声明启用、实际运行、账号核验、就绪和当前持有者，不能互相代替。
+- **添加实例**：在设置中选 NapCat、LuckyLilliaBot 或 Lagrange.OneBot，填后端的正向 WebSocket 地址、相应令牌和预期账号。新草稿默认关闭；保存配置后，按需启用并使用实例操作，确认实际就绪。后两种仅实现 OneBot 11 基础路径，后端版本、首装和 QQ 实机兼容未核验，不照搬 NapCat 扩展说明。
+- **切换与模式变更**：模式保存后若提示待重启，安排维护窗口手动重启；不将旧模式继续当可用目标。同账号不能由两个实例同时持有；手动切换只支持当前有唯一活动持有者的情形，不自动故障转移。旧目标的结果若为 `unknown`，保留记录，不借新实例补发。空间只在适用的 NapCat 实例上启用；多实例时明确选定空间目标。
+- **升级默认人格**：汐为默认，Alice 可显式选择 `fallback/alice.json`。只对严格命中的旧默认配置按新默认加载，不能确认的旧配置不靠猜测，显式包/覆盖保留。加载和持久化是两回事：升级后正常重启才加载，下次版本化保存才写入；聊天历史、记忆和关系仍按既有账号上下文沿用，两个人格并未隔离。详见[默认人格指南](XI-PERSONA.md)。
 
 ## 当前指南：数据与权限
 
@@ -76,7 +83,7 @@ node scripts/restore.js <backupDirectory> <newTargetRoot> --revocations <latestT
 
 投递与 typing 的唯一实现仍在 `src/gateway/`；旧根 `src/delivery.js`、`src/typing.js` 已移除，需要旧模块名时只经 `src/compat/delivery.js`、`src/compat/typing.js` 兼容导入，原导出保持不变，不要另造第二份实现。
 
-先选择本次已批准的最小相关验证；不要为了清单擅自增加真实模型、真实QQ或完整矩阵。本次品牌任务仅包/lock断言、6个JS语法检查和UI单文件8/8；阶段8修前818项800通过/2失败/16旧跳过，修后38相关通过/11语法0，未重跑全量。临时CLI、manager/API和假DOM不等真实浏览器、账号、账单或部署。
+先选择本次获准的最小相关验证，不自动增加全量、真实模型或真实 QQ。各次检查点及未覆盖项见[开发历史](DEVELOPMENT-HISTORY.md#发布后的维护里程碑)。控制台已用隔离 Chromium 和合成数据抽样，不代表真实 Bridge 已登录或备份已恢复；Windows 启动包已核对字节，不代表实机双击通过。
 
 开发定位见[架构](ARCHITECTURE.md)，故障处理见[排障](TROUBLESHOOTING.md)，阶段记录见[开发历史](DEVELOPMENT-HISTORY.md)。源码发布目标与非强推步骤见[发布指南](PUBLISHING.md)；许可为AGPL-3.0-only保原MIT，只有 `personas/**/*.json` 独立MIT，新增贡献署名kerzeftu，见[许可说明](LICENSING.md)。运行数据、登录态、备份和内部编排缓存不得进入Git。
 
