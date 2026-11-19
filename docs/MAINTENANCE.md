@@ -15,6 +15,8 @@ npm run setup
 
 获准部署时才运行 `npm start`。Windows 的 NapCat 需自行安装并人工登录，先 `start-onebot.bat`，再 `start.bat`；脚本中的实际 NapCat 目录须与安装匹配。控制台默认仅 `127.0.0.1:3210`，OneBot默认 `ws://127.0.0.1:3001`。令牌来自本次启动终端，不要贴到问题反馈或文档。
 
+`start.bat` 面向双击与普通 cmd：优先使用 PATH 上满足 Node ≥22.23.2 的 `node.exe` 及同目录 `npm.cmd`；若缺失或过旧且存在 `fnm.exe`，通过 `fnm exec --using=default` 使用 default 版本，不自动安装 Node，也不挑选最高版本。未设置 default 时按窗口提示执行 `fnm list` 与 `fnm default <已安装版本>`。维护时保持脚本正文为纯 ASCII、CRLF、无 BOM；错误保留窗口并以非零码退出。根目录 `.gitattributes` 通过 `text eol=crlf` 固定该入口的 Windows 换行；打包时直接核对 ZIP 内文件字节。本次只做静态与字节核对，未在 Windows 实机双击验证。
+
 `--no-web` 或 `CLOTHO_DISABLE_WEB=1` 只关闭管理HTTP，不关闭平台适配器和后台任务，不能当作安全演练开关。新变量一旦定义就独占（只有字符串 `1` 关闭）；仅当 `CLOTHO_DISABLE_WEB` 未定义时才读旧 `ALICE_DISABLE_WEB=1`，不与旧值做 OR。停止可用 `stop-bot-clotho.bat` / `stop-bot-clotho.ps1`（唯一实现；旧 `stop-alice.*` 已删除）。本次没有实际执行Windows停止脚本。
 
 升级前备份，停止和重启必须在获准维护窗口内完成。不要为了验证源码、修改文档或提交Git而启动正式账号。修改前端后刷新；修改服务端、校验或装配后要在维护窗口重启。不得同时启动两个指向相同正式状态根的实例。
