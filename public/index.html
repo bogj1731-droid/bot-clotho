@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="light">
+    <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f5f7f2">
     <title>bot-clotho · 本地控制台</title>
     <link rel="stylesheet" href="./styles.css">
@@ -171,7 +171,7 @@
         </div>
 
         <div class="views" id="views">
-          <section class="view is-active" id="view-overview" data-tabpanel="overview" aria-labelledby="nav-overview">
+          <section class="view is-active" id="view-overview" data-tabpanel="overview" aria-labelledby="nav-overview" tabindex="-1">
             <div class="view-heading">
               <div>
                 <div class="eyebrow">本机控制台</div>
@@ -187,6 +187,55 @@
             </div>
 
             <div class="inline-error" id="overviewError" role="alert" hidden></div>
+
+            <section class="status-section" aria-labelledby="overviewStatusTitle">
+              <div class="section-heading">
+                <h3 id="overviewStatusTitle">服务与运行状态</h3>
+                <span class="field-note">来自 /api/status</span>
+              </div>
+              <div class="status-grid">
+                <div class="status-item">
+                  <span class="status-label">控制台服务</span>
+                  <strong class="status-value" id="overviewServerStatus">待加载</strong>
+                </div>
+                <div class="status-item">
+                  <span class="status-label">AI Key</span>
+                  <strong class="status-value" id="overviewAiStatus">待加载</strong>
+                </div>
+                <div class="status-item">
+                  <span class="status-label">QQ 官方</span>
+                  <strong class="status-value" id="overviewQqStatus">待加载</strong>
+                </div>
+                <div class="status-item">
+                  <span class="status-label">OneBot</span>
+                  <strong class="status-value" id="overviewOnebotStatus">待加载</strong>
+                </div>
+                <div class="status-item">
+                  <span class="status-label">QQ 空间</span>
+                  <strong class="status-value" id="overviewQzoneStatus">待加载</strong>
+                </div>
+                <div class="status-item">
+                  <span class="status-label">暂停状态</span>
+                  <strong class="status-value" id="overviewPauseStatus">待加载</strong>
+                </div>
+                <div class="status-item">
+                  <span class="status-label">运行模式</span>
+                  <strong class="status-value" id="overviewModeStatus">待加载</strong>
+                </div>
+              </div>
+              <p class="status-note">“待加载”表示尚未收到服务端状态；未知不会显示为可用。单个通道未确认时只说明该通道，不推断账号或其他通道。</p>
+            </section>
+
+            <section class="entry-section" aria-labelledby="overviewEntryTitle">
+              <div class="section-heading">
+                <h3 id="overviewEntryTitle">需要处理时</h3>
+              </div>
+              <div class="entry-row">
+                <button class="link-button" type="button" data-goto-view="settings" data-goto-section="#bridgePanel">查看 Bridge 运行状态</button>
+                <button class="link-button" type="button" data-goto-view="diagnostics" data-goto-section="#backupSection">查看诊断与备份</button>
+              </div>
+              <p class="field-note">概览只做入口：Bridge 的实例操作与配置保存在设置页，备份创建与恢复前验证在诊断与备份页。</p>
+            </section>
 
             <div class="overview-grid">
               <article class="overview-card">
@@ -217,13 +266,13 @@
               <ul class="capability-list" id="overviewCapabilityList"></ul>
             </section>
 
-            <details class="details-panel" id="overviewDetails">
+            <details class="details-panel">
               <summary>原始运行字段</summary>
-              <dl class="detail-list"></dl>
+              <dl class="detail-list" id="overviewDetails"></dl>
             </details>
           </section>
 
-          <section class="view" id="view-identities" data-tabpanel="identities" aria-labelledby="nav-identities" hidden>
+          <section class="view" id="view-identities" data-tabpanel="identities" aria-labelledby="nav-identities" tabindex="-1" hidden>
             <div class="view-heading">
               <div>
                 <div class="eyebrow">来源与关系</div>
@@ -243,7 +292,7 @@
             <p class="panel-detail" id="identityDetail"></p>
           </section>
 
-          <section class="view" id="view-groups" data-tabpanel="groups" aria-labelledby="nav-groups" hidden>
+          <section class="view" id="view-groups" data-tabpanel="groups" aria-labelledby="nav-groups" tabindex="-1" hidden>
             <div class="view-heading">
               <div>
                 <div class="eyebrow">群聊与 QQ 空间</div>
@@ -334,7 +383,7 @@
             </div>
           </section>
 
-          <section class="view" id="view-extensions" data-tabpanel="extensions" aria-labelledby="nav-extensions" hidden>
+          <section class="view" id="view-extensions" data-tabpanel="extensions" aria-labelledby="nav-extensions" tabindex="-1" hidden>
             <div class="view-heading">
               <div>
                 <div class="eyebrow">表情、工具与扩展</div>
@@ -407,7 +456,7 @@
             <div id="stickerEmpty" hidden></div>
           </section>
 
-          <section class="view" id="view-memories" data-tabpanel="memories" aria-labelledby="nav-memories" hidden>
+          <section class="view" id="view-memories" data-tabpanel="memories" aria-labelledby="nav-memories" tabindex="-1" hidden>
             <div class="view-heading">
               <div>
                 <div class="eyebrow">自动 + 手动</div>
@@ -466,7 +515,7 @@
             <div class="memory-list" id="memoryList"></div>
           </section>
 
-          <section class="view" id="view-ledger" data-tabpanel="ledger" aria-labelledby="nav-ledger" hidden>
+          <section class="view" id="view-ledger" data-tabpanel="ledger" aria-labelledby="nav-ledger" tabindex="-1" hidden>
             <div class="view-heading">
               <div>
                 <div class="eyebrow">安全时间线</div>
@@ -506,14 +555,6 @@
             </form>
 
             <div class="inline-error" id="ledgerError" role="alert" hidden></div>
-            <div class="ledger-pager">
-              <span id="ledgerCursorInfo">尚未查询</span>
-              <span class="ledger-pager-buttons">
-                <button class="small-button" id="ledgerPrevButton" type="button" disabled>上一页</button>
-                <button class="small-button" id="ledgerNextButton" type="button" disabled>下一页</button>
-                <button class="secondary-button" id="exportLedgerButton" type="button">导出当前页</button>
-              </span>
-            </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -529,10 +570,19 @@
                 <tbody id="ledgerBody"></tbody>
               </table>
             </div>
-            <p class="field-note" id="ledgerEmpty" hidden>当前查询没有记录。</p>
+            <p class="field-note" id="ledgerEmpty" hidden>当前查询没有记录。可放宽路线或用户筛选、清空时间范围后重新查询。</p>
+            <div class="ledger-pager" role="group" aria-label="记录分页">
+              <span id="ledgerCursorInfo">尚未查询</span>
+              <span class="ledger-pager-buttons">
+                <button class="small-button" id="ledgerFirstButton" type="button" disabled>第一页</button>
+                <button class="small-button" id="ledgerPrevButton" type="button" disabled>上一页</button>
+                <button class="small-button" id="ledgerNextButton" type="button" disabled>下一页</button>
+                <button class="secondary-button" id="exportLedgerButton" type="button">导出当前页</button>
+              </span>
+            </div>
           </section>
 
-          <section class="view" id="view-persona" data-tabpanel="persona" aria-labelledby="nav-persona" hidden>
+          <section class="view" id="view-persona" data-tabpanel="persona" aria-labelledby="nav-persona" tabindex="-1" hidden>
             <div class="view-heading">
               <div>
                 <div class="eyebrow">当前人格快照</div>
@@ -546,7 +596,7 @@
             <p class="panel-detail" id="personaDetail"></p>
           </section>
 
-          <section class="view" id="view-settings" data-tabpanel="settings" aria-labelledby="nav-settings" hidden>
+          <section class="view" id="view-settings" data-tabpanel="settings" aria-labelledby="nav-settings" tabindex="-1" hidden>
             <div class="view-heading settings-heading">
               <div>
                 <div class="eyebrow">本机配置</div>
@@ -631,16 +681,25 @@
               </details>
             </section>
 
-            <section class="console-panel" aria-labelledby="bridgeTitle">
-              <h3 id="bridgeTitle">Bridge 平台状态</h3>
-              <p class="panel-note">能力来自模块声明与合成样本，不等于真实后端已验证；连接、账号核验与 owner 分开显示。legacy 只使用旧 OneBot 配置，managed 空实例保持停止且不会隐式回落。</p>
+            <section class="console-panel bridge-panel" id="bridgePanel" tabindex="-1" aria-labelledby="bridgeTitle">
+              <div class="panel-head">
+                <div>
+                  <h3 id="bridgeTitle">Bridge 平台状态</h3>
+                  <p class="panel-note">能力来自模块声明与合成样本，不等于真实后端已验证。每个实例按“连接 → 账号核验 → 当前 owner”阅读；实例操作立即生效，配置保存另在下方表单。</p>
+                </div>
+                <button class="secondary-button" id="refreshBridgeButton" type="button">刷新状态</button>
+              </div>
+              <p class="bridge-mode-line">当前模式 <strong id="bridgeModeState">待加载</strong></p>
               <div class="inline-error" id="bridgeError" role="alert" hidden></div>
               <p class="panel-note" id="bridgeStatusNote">尚未读取 Bridge 状态。</p>
+              <p class="field-note bridge-ops-hint">启动/停止/切换是实例操作，立即调用 manager，不需要保存设置；修改模式、实例开关或 token 属于配置，必须在下方“Bridge 平台实例”表单保存。保存返回 409 表示配置已被其他操作更新：先“重新读取”，再重新修改保存，不会自动覆盖。</p>
               <div class="console-list" id="bridgeStatusList"></div>
-              <p class="settings-section-label">模块能力声明</p>
-              <div class="console-list" id="bridgeModuleList"></div>
+              <details class="details-panel">
+                <summary>模块能力声明</summary>
+                <div class="console-list" id="bridgeModuleList"></div>
+              </details>
               <div class="action-row">
-                <button class="secondary-button" id="refreshBridgeButton" type="button">刷新 Bridge 状态</button>
+                <button class="secondary-button" id="bridgeEditConfigButton" type="button" data-goto-section="#bridgeInstancesFieldset">编辑实例配置</button>
               </div>
             </section>
 
@@ -1092,14 +1151,15 @@
                 </div>
               </fieldset>
 
-              <fieldset class="settings-group">
+              <fieldset class="settings-group" id="bridgeInstancesFieldset" tabindex="-1">
                 <legend>
                   <span class="legend-icon" aria-hidden="true">
                     <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h7"></path><path d="M17 14v6M14 17h6"></path></svg>
                   </span>
                   Bridge 平台实例
                 </legend>
-                <p class="field-note">新实例默认关闭；enabled 只是配置意图，实际连接、账号核验与 owner 以上方状态为准。Token 留空保持原值，遮敏星号不会保存。启动/停止/切换只按显式操作调用 manager，返回失败时不会提示成功。</p>
+                <p class="field-note">这里是配置，只在保存设置时写入；启动/停止/切换在上方“Bridge 平台状态”里执行，两者互不替代。保存返回 409 表示配置已被其他操作更新：先“重新读取”，再重新修改保存，不会自动覆盖。</p>
+                <p class="field-note">新实例默认关闭；enabled 只是配置意图，实际连接、账号核验与 owner 以上方状态为准。Token 留空保持原值，遮敏星号不会保存。改模式或传输后需手动重启服务才生效；启动/停止/切换只按显式操作调用 manager，返回失败时不会提示成功。</p>
                 <div class="form-grid">
                   <label class="field">
                     <span>配置模式</span>
@@ -1383,7 +1443,7 @@
             </form>
           </section>
 
-          <section class="view" id="view-diagnostics" data-tabpanel="diagnostics" aria-labelledby="nav-diagnostics" hidden>
+          <section class="view" id="view-diagnostics" data-tabpanel="diagnostics" aria-labelledby="nav-diagnostics" tabindex="-1" hidden>
             <div class="view-heading">
               <div>
                 <div class="eyebrow">诊断与备份</div>
@@ -1399,7 +1459,9 @@
               </button>
             </div>
 
-            <div class="diagnostic-grid" id="diagnosticGrid">
+            <section class="diagnostics-group" id="diagnosticsStatusSection" tabindex="-1" aria-labelledby="diagnosticsStatusTitle">
+              <h3 id="diagnosticsStatusTitle">当前诊断状态</h3>
+              <div class="diagnostic-grid" id="diagnosticGrid">
               <div class="diagnostic-item">
                 <span>服务器</span>
                 <strong id="diagServer">未连接</strong>
@@ -1465,54 +1527,61 @@
               </button>
             </div>
 
-            <section class="backup-panel" aria-labelledby="backupTitle">
-              <div class="section-label-row">
-                <h3 id="backupTitle">备份与恢复验证</h3>
+              <div class="inline-error" id="diagnosticError" role="alert" hidden></div>
+              <div class="operation-result" id="diagnosticResult" role="status" hidden></div>
+            </section>
+
+            <section class="diagnostics-group" id="backupSection" tabindex="-1" aria-labelledby="backupTitle">
+              <div class="section-heading">
+                <h3 id="backupTitle">备份</h3>
                 <button class="secondary-button" id="refreshBackupsButton" type="button">刷新备份</button>
               </div>
-              <p class="field-note" id="backupSummary">尚未读取备份状态。</p>
-              <div class="inline-error" id="backupError" role="alert" hidden></div>
-              <div class="action-row">
-                <button class="primary-button" id="requestBackupButton" type="button">立即备份</button>
-                <span class="field-note" id="backupRequestState">未请求。</span>
-              </div>
-
-              <h4>三条线路</h4>
-              <p class="panel-note">半小时线 / 每日线 / 每月线各自独立保留；失败不会清理旧副本，共享快照会在最后一处引用消失后才删除。</p>
-              <div class="table-wrap" id="backupLinesBody"></div>
-
-              <h4>最近任务</h4>
-              <div class="table-wrap" id="backupJobsBody"></div>
-
-              <h4>快照</h4>
-              <div id="backupSnapshots"></div>
-
-              <p class="field-note" id="backupOffsite"></p>
-              <p class="field-note" id="backupLastValidation"></p>
-
-              <div class="restore-panel">
-                <h4>受控上传与恢复验证</h4>
-                <p class="panel-note">选择备份目录时会去掉顶层目录名前缀；请求 JSON 总大小不得超过 64 MiB，超限请使用维护 CLI。网页只取得 resourceId 并调用 /restore/validate，正式恢复仍只走 CLI。</p>
-                <div class="upload-row">
-                  <input id="backupUploadFiles" type="file" multiple webkitdirectory directory aria-label="选择备份目录">
-                  <button class="secondary-button" id="uploadBackupButton" type="button">上传载荷</button>
-                </div>
-                <p class="field-note" id="backupUploadNote">尚未上传。</p>
-                <div class="inline-error" id="backupUploadError" role="alert" hidden></div>
-                <label class="field">
-                  <span>资源 ID</span>
-                  <input id="backupResourceId" type="text" autocomplete="off" placeholder="resourceId">
-                </label>
+              <div class="backup-group">
+                <h4>备份状态与创建</h4>
+                <p class="field-note" id="backupSummary">尚未读取备份状态。</p>
+                <div class="inline-error" id="backupError" role="alert" hidden></div>
                 <div class="action-row">
-                  <button class="secondary-button" id="validateRestoreButton" type="button">验证资源</button>
+                  <button class="primary-button" id="requestBackupButton" type="button">立即备份</button>
+                  <span class="field-note" id="backupRequestState">未请求。</span>
                 </div>
-                <div class="restore-result" id="validateRestoreResult"></div>
-                <p class="field-note" id="backupCliNote">正式恢复只通过维护 CLI；网页不会切换数据根，也不会启用异地外发。</p>
+
+                <h4>三条线路</h4>
+                <p class="panel-note">半小时线 / 每日线 / 每月线各自独立保留；失败不会清理旧副本，共享快照会在最后一处引用消失后才删除。</p>
+                <div class="table-wrap" id="backupLinesBody"></div>
+
+                <h4>最近任务</h4>
+                <div class="table-wrap" id="backupJobsBody"></div>
+
+                <h4>快照</h4>
+                <div id="backupSnapshots"></div>
+
+                <p class="field-note" id="backupOffsite"></p>
               </div>
             </section>
 
-            <div class="inline-error" id="diagnosticError" role="alert" hidden></div>
-            <div class="operation-result" id="diagnosticResult" role="status" hidden></div>
+            <section class="diagnostics-group" id="backupVerifyGroup" tabindex="-1" aria-labelledby="backupVerifyTitle">
+              <div class="section-heading">
+                <h3 id="backupVerifyTitle">恢复前验证</h3>
+                <span class="badge badge-neutral">仅验证，不恢复</span>
+              </div>
+              <p class="panel-note">这里只做恢复前的只读验证：上传备份目录（去掉顶层目录名前缀，请求 JSON 总大小不得超过 64 MiB，超限请使用维护 CLI），取得 resourceId 后调用 /restore/validate。验证通过≠恢复成功，也≠已验证真实账号或生产数据根；正式恢复仍只走维护 CLI。</p>
+              <div class="upload-row">
+                <input id="backupUploadFiles" type="file" multiple webkitdirectory directory aria-label="选择备份目录">
+                <button class="secondary-button" id="uploadBackupButton" type="button">上传载荷</button>
+              </div>
+              <p class="field-note" id="backupUploadNote">尚未上传。</p>
+              <div class="inline-error" id="backupUploadError" role="alert" hidden></div>
+              <label class="field">
+                <span>资源 ID</span>
+                <input id="backupResourceId" type="text" autocomplete="off" placeholder="resourceId">
+              </label>
+              <div class="action-row">
+                <button class="secondary-button" id="validateRestoreButton" type="button">验证资源</button>
+              </div>
+              <div class="restore-result" id="validateRestoreResult"></div>
+              <p class="field-note" id="backupLastValidation"></p>
+              <p class="field-note" id="backupCliNote">正式恢复只通过维护 CLI；网页不会切换数据根，也不会启用异地外发。</p>
+            </section>
           </section>
         </div>
 

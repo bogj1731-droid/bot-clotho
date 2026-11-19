@@ -296,6 +296,7 @@ Qzone 网页协议、编解码器范围、官方通道限制及模型输出质�
 主许可 [AGPL-3.0-only](LICENSE)，保留 [原MIT声明](LICENSE-MIT)；仅 `personas/**/*.json` 适用 [人格数据MIT](personas/LICENSE)。这不是整个项目可任选 MIT 或 AGPL；第三方依赖和素材保留自身权利。新增贡献署名为 kerzeftu，范围见 [LICENSE-EXCEPTIONS](LICENSE-EXCEPTIONS) 与 [许可说明](docs/LICENSING.md)。
 
 - [维护指南](docs/MAINTENANCE.md)：启动、升级、版本化配置、备份和恢复
+- [控制台 UI 开发提示词](docs/CONSOLE-UI-DESIGN.md)：配色、导航、操作反馈与分页设计
 - [架构](docs/ARCHITECTURE.md)：权威归属、数据与调用边界
 - [排障](docs/TROUBLESHOOTING.md)：连接、权限、费用、调试和恢复
 - [开发历史](docs/DEVELOPMENT-HISTORY.md)：阶段0–8索引和历史验证语境

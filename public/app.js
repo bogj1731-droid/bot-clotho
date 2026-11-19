@@ -68,7 +68,7 @@ const state = {
   debugStatus: null,
   debugPollTimer: null,
   debugLoadedAt: null,
-  ledger: { items: [], cursor: null, nextCursor: null, cursors: [] },
+  ledger: { items: [], cursor: null, nextCursor: null, cursors: [], pending: false },
   backups: null,
   backupRequest: null,
   backupPollTimer: null,
@@ -117,6 +117,13 @@ const elements = {
   overviewBackup: document.querySelector("#overviewBackup"),
   overviewDetails: document.querySelector("#overviewDetails"),
   overviewCapabilityList: document.querySelector("#overviewCapabilityList"),
+  overviewServerStatus: document.querySelector("#overviewServerStatus"),
+  overviewAiStatus: document.querySelector("#overviewAiStatus"),
+  overviewQqStatus: document.querySelector("#overviewQqStatus"),
+  overviewOnebotStatus: document.querySelector("#overviewOnebotStatus"),
+  overviewQzoneStatus: document.querySelector("#overviewQzoneStatus"),
+  overviewPauseStatus: document.querySelector("#overviewPauseStatus"),
+  overviewModeStatus: document.querySelector("#overviewModeStatus"),
   qzoneForm: document.querySelector("#qzoneForm"),
   qzoneText: document.querySelector("#qzoneText"),
   qzoneImages: document.querySelector("#qzoneImages"),
@@ -242,6 +249,7 @@ const elements = {
   bridgeQzoneInstanceId: document.querySelector("#bridgeQzoneInstanceId"),
   bridgeInstances: document.querySelector("#bridgeInstances"),
   bridgeAddInstance: document.querySelector("#bridgeAddInstance"),
+  bridgeModeState: document.querySelector("#bridgeModeState"),
   bridgeStatusNote: document.querySelector("#bridgeStatusNote"),
   bridgeStatusList: document.querySelector("#bridgeStatusList"),
   bridgeModuleList: document.querySelector("#bridgeModuleList"),
@@ -362,10 +370,12 @@ const elements = {
   ledgerFrom: document.querySelector("#ledgerFrom"),
   ledgerTo: document.querySelector("#ledgerTo"),
   ledgerLimit: document.querySelector("#ledgerLimit"),
+  ledgerSubmitButton: document.querySelector("#ledgerSubmitButton"),
   ledgerBody: document.querySelector("#ledgerBody"),
   ledgerEmpty: document.querySelector("#ledgerEmpty"),
   ledgerError: document.querySelector("#ledgerError"),
   ledgerCursorInfo: document.querySelector("#ledgerCursorInfo"),
+  ledgerFirstButton: document.querySelector("#ledgerFirstButton"),
   ledgerPrevButton: document.querySelector("#ledgerPrevButton"),
   ledgerNextButton: document.querySelector("#ledgerNextButton"),
   ledgerRefreshButton: document.querySelector("#ledgerRefreshButton"),
@@ -819,7 +829,7 @@ function renderStatus() {
   const onebotText = displayChannel(status?.onebot);
   const qzoneText = displayChannel(status?.qzone);
   const demo = status?.demo;
-  const demoText = demo === true ? "本地演示" : demo === false ? "运行时" : "本地演示";
+  const demoText = demo === true ? "本地演示" : demo === false ? "运行时" : "未知";
   const pauseText =
     status?.paused === true
       ? "已暂停"
@@ -851,6 +861,21 @@ function renderStatus() {
   setNodeText(elements.autonomyNextAt, nextAt);
   setNodeText(elements.autonomyLastStatus, lastStatus);
   setNodeText(elements.autonomyLastError, lastError);
+
+  const overviewStatusEntries = [
+    [elements.overviewServerStatus, serverText],
+    [elements.overviewAiStatus, aiText],
+    [elements.overviewQqStatus, qqText],
+    [elements.overviewOnebotStatus, onebotText],
+    [elements.overviewQzoneStatus, qzoneText],
+    [elements.overviewPauseStatus, pauseText],
+    [elements.overviewModeStatus, demoText],
+  ];
+  for (const [node, value] of overviewStatusEntries) {
+    setNodeText(node, value);
+    if (!node) continue;
+    node.className = `status-value ${statusClass(value)}`.trim();
+  }
 
   setNodeText(elements.connectionBadge, state.serverReachable ? "已连接" : "未连接");
   setNodeText(elements.serverBadge, state.serverReachable ? "控制台已连接" : "未连接");
@@ -1426,44 +1451,101 @@ function createBridgeModuleRow(module) {
   return card;
 }
 
+const bridgeActionStatusNodes = new Map();
+const bridgeActionResults = new Map();
+
+function renderBridgeActionResult(instanceId) {
+  const entry = bridgeActionStatusNodes.get(instanceId);
+  if (!entry) return;
+  const result = bridgeActionResults.get(instanceId);
+  entry.status.hidden = !result;
+  entry.status.className = `field-note bridge-action-status${result?.tone ? ` is-${result.tone}` : ""}`;
+  entry.status.textContent = result?.message ?? "";
+  for (const button of entry.buttons) button.disabled = result?.pending === true;
+}
+
+function bridgeFactLine(label, value, tone = "") {
+  const line = document.createElement("p");
+  line.className = `bridge-fact${tone ? ` is-${tone}` : ""}`;
+  const term = document.createElement("span");
+  term.className = "bridge-fact-label";
+  term.textContent = label;
+  const detail = document.createElement("span");
+  detail.className = "bridge-fact-value";
+  detail.textContent = value;
+  line.append(term, detail);
+  return line;
+}
+
+function bridgeTransportFact(row) {
+  if (row.transportConnected) {
+    const self = row.selfId ? ` · selfId ${row.selfId}` : "";
+    return `已连接${self} · 代次 ${row.connectionGeneration}`;
+  }
+  return `未连接 · 代次 ${row.connectionGeneration}`;
+}
+
+function bridgeAccountFact(row) {
+  if (row.accountMismatch) {
+    return `不匹配 · expected ${row.expectedId || "未设置"} · observed ${
+      row.observedId || "未知"
+    }`;
+  }
+  if (row.accountVerified) {
+    return `已确认 · ${row.observedId || row.expectedId || "账号已对上"}`;
+  }
+  return `${row.accountVerification} · expected ${
+    row.expectedId || "未设置"
+  } · observed ${row.observedId || "未知"}`;
+}
+
+function bridgeOwnerFact(row) {
+  if (row.owner) return "本实例";
+  return "本实例未持有";
+}
+
+function bridgeStateFact(row) {
+  const parts = [row.running ? "运行中" : "未运行", row.ready ? "就绪" : "未就绪"];
+  if (row.fenced) parts.push("已 fence");
+  if (row.declaredEnabled && !row.running) parts.push("声明启用但未运行");
+  if (!row.declaredEnabled && row.running) parts.push("配置未启用但仍在运行");
+  return `${row.state} · ${parts.join(" · ")}`;
+}
+
 function createBridgeStatusRow(row) {
   const card = document.createElement("div");
-  card.className = "console-item";
+  card.className = "console-item bridge-instance";
   const title = document.createElement("strong");
   title.textContent = `${row.label}（${row.instanceId}）`;
   card.append(title);
 
-  const declared = document.createElement("p");
-  declared.textContent = `声明 ${
-    row.declaredEnabled ? "已启用" : "未启用"
-  } · 运行 ${row.running ? "中" : "未运行"} · 就绪 ${
-    row.ready ? "是" : "否"
-  } · owner ${row.owner ? "是" : "否"} · 状态 ${row.state}${
-    row.fenced ? " · 已 fence" : ""
-  }`;
-  card.append(declared);
-
-  const account = document.createElement("p");
-  account.textContent = `账号核验 ${row.accountVerification}（verified=${
-    row.accountVerified ? "是" : "否"
-  }，mismatch=${row.accountMismatch ? "是" : "否"}，expected=${
-    row.expectedId || "未设置"
-  }，observed=${row.observedId || "未知"}）`;
-  card.append(account);
-
-  const transport = document.createElement("p");
-  transport.textContent = `传输 ${
-    row.transportConnected ? "已连接" : "未连接"
-  } · selfId ${row.selfId || "未知"} · 代次 ${
-    row.connectionGeneration
-  } · epoch ${row.epoch} · Token ${
-    row.declaredToken ? "已配置（不回显）" : "未配置"
-  }`;
-  card.append(transport);
+  card.append(
+    bridgeFactLine("配置声明", row.declaredEnabled ? "已启用" : "未启用"),
+    bridgeFactLine(
+      "连接",
+      bridgeTransportFact(row),
+      row.transportConnected ? "" : row.declaredEnabled ? "warning" : "",
+    ),
+    bridgeFactLine(
+      "账号核验",
+      bridgeAccountFact(row),
+      row.accountMismatch ? "danger" : row.accountVerified ? "success" : "",
+    ),
+    bridgeFactLine(
+      "当前 owner",
+      bridgeOwnerFact(row),
+      row.owner ? "success" : "",
+    ),
+    bridgeFactLine(
+      "运行状态",
+      bridgeStateFact(row),
+      row.declaredEnabled && !row.running ? "warning" : "",
+    ),
+  );
 
   if (row.errorText) {
     const error = document.createElement("p");
-    error.className = "field-note";
+    error.className = "field-note is-danger";
     error.textContent = `最后错误：${row.errorText}`;
     card.append(error);
   }
@@ -1482,6 +1564,7 @@ function createBridgeStatusRow(row) {
   if (row.managementAvailable) {
     const actions = document.createElement("div");
     actions.className = "action-row";
+    const buttons = [];
     for (const [action, label] of [
       ["start", "启动"],
       ["stop", "停止"],
@@ -1494,8 +1577,16 @@ function createBridgeStatusRow(row) {
       button.addEventListener("click", () => {
         runBridgeAction(row.instanceId, action);
       });
+      buttons.push(button);
       actions.append(button);
     }
+    const status = document.createElement("p");
+    status.className = "field-note bridge-action-status";
+    status.setAttribute("role", "status");
+    status.hidden = true;
+    bridgeActionStatusNodes.set(row.instanceId, { status, buttons });
+    renderBridgeActionResult(row.instanceId);
+    actions.append(status);
     card.append(actions);
   }
   return card;
@@ -1504,6 +1595,21 @@ function createBridgeStatusRow(row) {
 function renderBridgeStatus() {
   const view = bridgeStatusView(state.bridgeStatus);
   setNodeText(elements.bridgeStatusNote, view.note);
+  const mode = state.bridgeStatus?.status?.mode ?? state.bridgeStatus?.mode;
+  const modeParts = [
+    mode === "managed" ? "managed（多实例）" : mode === "legacy" ? "legacy（旧 OneBot 配置）" : "运行模式未返回",
+  ];
+  if (mode && view.configuredMode && view.configuredMode !== mode) {
+    modeParts.push(`配置为 ${view.configuredMode}，需手动重启服务后生效`);
+  } else if (view.requiresRestart) {
+    modeParts.push("改模式或传输后需手动重启服务");
+  }
+  setNodeText(elements.bridgeModeState, modeParts.join(" · "));
+  if (elements.bridgeModeState) {
+    elements.bridgeModeState.className = view.requiresRestart ? "is-warning" : "";
+  }
+  setInlineError(elements.bridgeError, view.globalError || "");
+  bridgeActionStatusNodes.clear();
   elements.bridgeStatusList.replaceChildren();
   for (const row of view.rows) {
     elements.bridgeStatusList.append(createBridgeStatusRow(row));
@@ -1512,9 +1618,11 @@ function renderBridgeStatus() {
     const empty = document.createElement("p");
     empty.className = "console-empty";
     empty.textContent =
-      view.mode === "managed"
+      mode === "managed"
         ? "没有实例。添加实例时默认关闭；保存后仍需显式启动。"
-        : "legacy 模式没有独立实例状态。";
+        : mode === "legacy"
+          ? "legacy 模式没有独立实例状态。"
+          : "未取得实例状态，可刷新重试。";
     elements.bridgeStatusList.append(empty);
   }
   elements.bridgeModuleList.replaceChildren();
@@ -1531,9 +1639,12 @@ function renderBridgeStatus() {
 }
 
 async function runBridgeAction(instanceId, action) {
-  setInlineError(elements.bridgeError, "");
   const label =
     action === "start" ? "启动" : action === "stop" ? "停止" : "切换";
+  if (bridgeActionResults.get(instanceId)?.pending) return;
+  bridgeActionResults.set(instanceId, { pending: true, message: `正在${label}…` });
+  renderBridgeActionResult(instanceId);
+  let result;
   try {
     const body = {};
     if (action === "switch") {
@@ -1545,17 +1656,19 @@ async function runBridgeAction(instanceId, action) {
       { method: "POST", body },
     );
     const outcome = bridgeActionOutcome(action, payload);
-    if (outcome.ok) {
-      showToast(outcome.message);
-    } else {
-      setInlineError(elements.bridgeError, outcome.message);
-      showToast(outcome.message, "error");
-    }
+    result = {
+      tone: outcome.ok ? (outcome.level === "warning" ? "warning" : "success") : "danger",
+      message: outcome.message,
+    };
     await loadBridgeStatus();
   } catch (error) {
-    const message = `${label}失败：${getErrorMessage(error)}`;
-    setInlineError(elements.bridgeError, message);
-    showToast(message, "error");
+    result = { tone: "danger", message: `${label}失败：${getErrorMessage(error)}` };
+  } finally {
+    bridgeActionResults.set(instanceId, result);
+    if (!bridgeActionStatusNodes.has(instanceId) && result) {
+      showToast(result.message, result.tone === "danger" ? "error" : undefined);
+    }
+    renderBridgeActionResult(instanceId);
   }
 }
 
@@ -2537,6 +2650,22 @@ function renderLedgerRow(item) {
   return row;
 }
 
+function syncLedgerControls() {
+  const pending = state.ledger.pending;
+  if (elements.ledgerNextButton) {
+    elements.ledgerNextButton.disabled = pending || !state.ledger.nextCursor;
+  }
+  if (elements.ledgerPrevButton) {
+    elements.ledgerPrevButton.disabled = pending || state.ledger.cursors.length === 0;
+  }
+  if (elements.ledgerFirstButton) {
+    elements.ledgerFirstButton.disabled =
+      pending || (state.ledger.cursor === null && state.ledger.cursors.length === 0);
+  }
+  if (elements.ledgerSubmitButton) elements.ledgerSubmitButton.disabled = pending;
+  if (elements.ledgerRefreshButton) elements.ledgerRefreshButton.disabled = pending;
+}
+
 function renderLedgerPage(payload) {
   const data = isPlainObject(payload) ? payload : {};
   const items = Array.isArray(data.items) ? data.items : [];
@@ -2549,24 +2678,36 @@ function renderLedgerPage(payload) {
     for (const item of items) body.append(renderLedgerRow(item));
   }
   if (elements.ledgerEmpty) elements.ledgerEmpty.hidden = items.length > 0;
-  if (elements.ledgerNextButton) elements.ledgerNextButton.disabled = !state.ledger.nextCursor;
-  if (elements.ledgerPrevButton) {
-    elements.ledgerPrevButton.disabled = state.ledger.cursors.length === 0;
-  }
+  syncLedgerControls();
   const parts = [`本页 ${items.length} 条`];
   parts.push(state.ledger.nextCursor ? "还有下一页" : "已到当前查询末页");
-  if (state.ledger.cursors.length) parts.push(`返回层级 ${state.ledger.cursors.length}`);
   setNodeText(elements.ledgerCursorInfo, parts.join(" · "));
 }
 
-async function loadLedger({ notify = false, cursor = null, reset = false } = {}) {
+async function loadLedger({
+  notify = false,
+  cursor = undefined,
+  reset = false,
+  stackAfter = null,
+} = {}) {
   if (!state.token) return false;
+  if (state.ledger.pending) {
+    if (notify) showToast("上一页记录请求还在进行，请稍候。");
+    return false;
+  }
+  const target = reset ? null : cursor === undefined ? state.ledger.cursor : cursor;
+  state.ledger.pending = true;
+  syncLedgerControls();
   setInlineError(elements.ledgerError, "");
   try {
-    if (reset) state.ledger.cursors = [];
-    const params = ledgerQueryParams(cursor ?? state.ledger.cursor);
+    const params = ledgerQueryParams(target);
     const payload = await requestJson(`/api/ledger?${params.toString()}`);
-    state.ledger.cursor = cursor ?? state.ledger.cursor;
+    if (reset) {
+      state.ledger.cursors = [];
+    } else if (stackAfter) {
+      state.ledger.cursors = stackAfter;
+    }
+    state.ledger.cursor = target;
     renderLedgerPage(payload);
     if (notify) showToast("记录已刷新。");
     return true;
@@ -2574,7 +2715,14 @@ async function loadLedger({ notify = false, cursor = null, reset = false } = {})
     setInlineError(elements.ledgerError, getErrorMessage(error));
     if (notify) showToast(getErrorMessage(error), "error");
     return false;
+  } finally {
+    state.ledger.pending = false;
+    syncLedgerControls();
   }
+}
+
+function ledgerGoToFirstPage() {
+  loadLedger({ reset: true });
 }
 
 function ledgerNextPage() {
@@ -2582,14 +2730,17 @@ function ledgerNextPage() {
     showToast("已经到当前查询的最后一页。");
     return;
   }
-  state.ledger.cursors.push(state.ledger.cursor);
-  loadLedger({ cursor: state.ledger.nextCursor });
+  loadLedger({
+    cursor: state.ledger.nextCursor,
+    stackAfter: [...state.ledger.cursors, state.ledger.cursor],
+  });
 }
 
 function ledgerPreviousPage() {
   if (!state.ledger.cursors.length) return;
-  const cursor = state.ledger.cursors.pop() ?? null;
-  loadLedger({ cursor });
+  const cursors = state.ledger.cursors.slice(0, -1);
+  const cursor = state.ledger.cursors[state.ledger.cursors.length - 1] ?? null;
+  loadLedger({ cursor, stackAfter: cursors });
 }
 
 function ledgerFileName() {
@@ -2652,7 +2803,7 @@ function renderBackups(payload) {
   state.backups = data;
   setNodeText(
     elements.backupSummary,
-    `备份${data.enabled === false ? "未启用" : "已启用"} · 时区 ${safeServerText(data.timezone, "服务未返回")} · 自动任务与手动请求分开记录`,
+    `${data.enabled === true ? "备份已启用" : data.enabled === false ? "备份未启用" : "备份启用状态未返回"} · 时区 ${safeServerText(data.timezone, "服务未返回")} · 自动任务与手动请求分开记录`,
   );
 
   const linesBody = elements.backupLinesBody;
@@ -4376,6 +4527,34 @@ const viewTitles = {
   diagnostics: "诊断与备份",
 };
 
+function focusTarget(node, announce = false) {
+  if (!node || typeof node.focus !== "function") return false;
+  node.focus();
+  if (announce) showToast("已定位到对应区域。");
+  return true;
+}
+
+function goToSection(selector, announce = false) {
+  if (!selector) return false;
+  const node = document.querySelector(selector);
+  if (!node) return false;
+  if (typeof node.closest === "function") {
+    const panel = node.closest("details");
+    if (panel && !panel.open) panel.open = true;
+  }
+  if (!focusTarget(node, announce)) return false;
+  if (typeof node.scrollIntoView === "function") {
+    node.scrollIntoView({ block: "start" });
+  }
+  return true;
+}
+
+function goToView(name, section = "") {
+  if (!name) return;
+  activateView(name);
+  if (section) goToSection(section, true);
+}
+
 function activateView(name) {
   if (!viewTitles[name]) return;
   for (const button of document.querySelectorAll("[data-view]")) {
@@ -4393,6 +4572,7 @@ function activateView(name) {
     section.hidden = !active;
   }
   setNodeText(elements.viewTitle, viewTitles[name]);
+  focusTarget(document.querySelector(`#view-${name}`));
   if (!state.token) return;
   if (name === "overview") {
     loadRuntime();
@@ -4417,6 +4597,17 @@ function activateView(name) {
 function bindEvents() {
   for (const button of document.querySelectorAll("[data-view]")) {
     button.addEventListener("click", () => activateView(button.dataset.view));
+  }
+  for (const button of document.querySelectorAll("[data-goto-view]")) {
+    button.addEventListener("click", () => {
+      goToView(button.dataset.gotoView, button.dataset.gotoSection || "");
+    });
+  }
+  for (const button of document.querySelectorAll("[data-goto-section]")) {
+    if (button.dataset.gotoView) continue;
+    button.addEventListener("click", () => {
+      goToSection(button.dataset.gotoSection || "", true);
+    });
   }
 
   elements.pauseToggle.addEventListener("change", () => {
@@ -4544,6 +4735,7 @@ function bindEvents() {
     event.preventDefault();
     loadLedger({ notify: true, reset: true });
   });
+  elements.ledgerFirstButton.addEventListener("click", ledgerGoToFirstPage);
   elements.ledgerNextButton.addEventListener("click", ledgerNextPage);
   elements.ledgerPrevButton.addEventListener("click", ledgerPreviousPage);
   elements.ledgerRefreshButton.addEventListener("click", () => {

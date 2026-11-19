@@ -554,3 +554,201 @@ test("app.js boots on a fake DOM, renders nested restore verdicts and versioned 
   assert.ok(!storedValues.has("xiaoyu.console.token"));
 });
 
+test("ledger paging keeps the server cursor across refresh, filters, failures and in-flight clicks", async () => {
+  const nodes = new Map();
+  const nodeFor = (selector) => {
+    if (!nodes.has(selector)) nodes.set(selector, makeStubNode());
+    return nodes.get(selector);
+  };
+  const jsonResponse = (payload, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    text: async () => JSON.stringify(payload),
+    json: async () => payload,
+  });
+  const ledgerRequests = [];
+  let nextReply = { items: [], nextCursor: null };
+  let failNext = false;
+  let holdNext = false;
+  let releaseHold = null;
+  const storage = {
+    getItem(key) {
+      return key === "clotho.console.token" ? "test-token" : null;
+    },
+    setItem() {},
+    removeItem() {},
+  };
+  const documentStub = {
+    querySelector: nodeFor,
+    querySelectorAll() {
+      return [];
+    },
+    getElementById(id) {
+      return nodeFor(`#${id}`);
+    },
+    createElement() {
+      return makeStubNode();
+    },
+    createDocumentFragment() {
+      return makeStubNode();
+    },
+    addEventListener() {},
+    body: makeStubNode(),
+    documentElement: makeStubNode(),
+    title: "",
+  };
+  const windowStub = {
+    location: {
+      hash: "#token=test-token",
+      pathname: "/",
+      search: "",
+      href: "http://127.0.0.1:3210/",
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia() {
+      return { matches: false, addEventListener() {} };
+    },
+    history: { replaceState() {} },
+    setInterval() {
+      return 1;
+    },
+    clearInterval() {},
+    setTimeout(callback) {
+      return globalThis.setTimeout(callback, 0);
+    },
+    clearTimeout() {},
+  };
+  globalThis.document = documentStub;
+  globalThis.window = windowStub;
+  globalThis.history = windowStub.history;
+  globalThis.sessionStorage = storage;
+  globalThis.localStorage = storage;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.startsWith("/api/ledger?")) {
+      ledgerRequests.push(target);
+      if (holdNext) {
+        holdNext = false;
+        await new Promise((resolve) => {
+          releaseHold = resolve;
+        });
+      }
+      if (failNext) {
+        failNext = false;
+        return jsonResponse({ ok: false, message: "记录查询失败" }, 500);
+      }
+      return jsonResponse({ ok: true, ...nextReply });
+    }
+    return jsonResponse({});
+  };
+  await import(new URL(`file://${appPath}?ledger-case=1`).href);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const page = (label, count, nextCursor = null) => ({
+    items: Array.from({ length: count }, (_, index) => ({
+      occurredAt: "2026-11-19T03:00:00.000Z",
+      routeId: `route-${label}`,
+      userId: "user-1",
+      role: "user",
+      source: "test",
+      body: `${label}-${index + 1}`,
+    })),
+    nextCursor,
+  });
+  const lastUrl = () => ledgerRequests[ledgerRequests.length - 1] || "";
+  const rows = () =>
+    nodes
+      .get("#ledgerBody")
+      .children.map((row) => row.children.map((cell) => cell.textContent).join("|"));
+  const cursorInfo = () => nodes.get("#ledgerCursorInfo").textContent;
+  const submit = async () => {
+    nodes.get("#ledgerForm").listeners.get("submit")[0]({ preventDefault() {} });
+    await tick();
+  };
+  const click = async (selector) => {
+    nodes.get(selector).listeners.get("click")[0]();
+    await tick();
+  };
+  nodes.get("#ledgerLimit").value = "50";
+  nodes.get("#ledgerRouteId").value = "";
+
+  // 1) 新查询从第一页开始：不带游标，结果与分页状态就地更新。
+  nextReply = page("first", 2, "c2");
+  await submit();
+  assert.equal(ledgerRequests.length, 1, ledgerRequests.join(", "));
+  assert.ok(!lastUrl().includes("cursor="), lastUrl());
+  assert.equal(nodes.get("#ledgerNextButton").disabled, false);
+  assert.equal(nodes.get("#ledgerPrevButton").disabled, true);
+  assert.equal(nodes.get("#ledgerFirstButton").disabled, true);
+  assert.match(cursorInfo(), /本页 2 条/);
+  assert.match(cursorInfo(), /还有下一页/);
+  assert.equal(rows().length, 2);
+
+  // 2) 下一页使用服务器返回的游标。
+  nextReply = page("second", 1, "c3");
+  await click("#ledgerNextButton");
+  assert.match(lastUrl(), /cursor=c2/);
+  assert.equal(nodes.get("#ledgerPrevButton").disabled, false);
+  assert.equal(nodes.get("#ledgerFirstButton").disabled, false);
+  assert.match(rows()[0], /second-1/);
+
+  // 3) 翻页失败：保留原结果、游标与返回栈，错误就地显示。
+  const beforeRows = rows();
+  const beforeInfo = cursorInfo();
+  failNext = true;
+  await click("#ledgerNextButton");
+  assert.match(lastUrl(), /cursor=c3/);
+  assert.match(nodes.get("#ledgerError").textContent, /失败/);
+  assert.deepEqual(rows(), beforeRows);
+  assert.equal(cursorInfo(), beforeInfo);
+  assert.equal(nodes.get("#ledgerPrevButton").disabled, false);
+
+  // 4) 刷新保持当前页：仍带当前页游标，而不是回到第一页。
+  nextReply = page("refreshed", 2, "c4");
+  await click("#ledgerRefreshButton");
+  assert.match(lastUrl(), /cursor=c2/);
+  assert.match(rows()[0], /refreshed-1/);
+  assert.match(cursorInfo(), /还有下一页/);
+
+  // 5) 走到末页后下一页禁用，文案说明已到末页。
+  nextReply = page("last", 1, null);
+  await click("#ledgerNextButton");
+  assert.match(lastUrl(), /cursor=c4/);
+  assert.equal(nodes.get("#ledgerNextButton").disabled, true);
+  assert.match(cursorInfo(), /已到当前查询末页/);
+
+  // 6) 显式回第一页：请求不得携带游标（回归 cursor ?? current 缺陷）。
+  nextReply = page("first-again", 2, "c2b");
+  await click("#ledgerFirstButton");
+  assert.ok(!lastUrl().includes("cursor="), lastUrl());
+  assert.equal(nodes.get("#ledgerFirstButton").disabled, true);
+  assert.equal(nodes.get("#ledgerPrevButton").disabled, true);
+  assert.match(rows()[0], /first-again-1/);
+
+  // 7) 新筛选（提交表单）同样从第一页开始，并带上筛选参数。
+  nodes.get("#ledgerRouteId").value = "route-9";
+  nextReply = page("filtered", 1, "c8");
+  await submit();
+  assert.ok(!lastUrl().includes("cursor="), lastUrl());
+  assert.match(lastUrl(), /routeId=route-9/);
+  assert.equal(nodes.get("#ledgerPrevButton").disabled, true);
+
+  // 8) 同一分页请求进行中时，重复点击不会发出第二个请求。
+  nextReply = page("final", 1, null);
+  holdNext = true;
+  const beforeHold = ledgerRequests.length;
+  nodes.get("#ledgerNextButton").listeners.get("click")[0]();
+  await tick();
+  assert.equal(ledgerRequests.length, beforeHold + 1, ledgerRequests.join(", "));
+  assert.equal(nodes.get("#ledgerNextButton").disabled, true, "pending paging must disable paging");
+  nodes.get("#ledgerNextButton").listeners.get("click")[0]();
+  await tick();
+  assert.equal(ledgerRequests.length, beforeHold + 1, "duplicate click must not page twice");
+  releaseHold();
+  await tick();
+  assert.match(rows()[0], /final-1/);
+  assert.equal(nodes.get("#ledgerNextButton").disabled, true);
+});
