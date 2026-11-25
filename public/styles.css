@@ -229,12 +229,6 @@ textarea {
   letter-spacing: 0;
 }
 
-.brand-copy small {
-  margin-top: 2px;
-  color: var(--muted);
-  font-size: 11px;
-}
-
 .badge-row,
 .topbar-status {
   display: flex;
@@ -3373,12 +3367,6 @@ td code,
   font-weight: 600;
   letter-spacing: 0.02em;
   line-height: 1.3;
-}
-
-.brand-copy small {
-  color: var(--muted);
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
 }
 
 .drawer-close {
