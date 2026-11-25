@@ -63,12 +63,26 @@ const state = {
   settingsMetadata: {},
   settingsPresets: {},
   settingsBaseline: null,
+  settingsDraftBaseline: null,
   settingsLocked: false,
+  settingsGroup: "model",
+  settingsDirty: false,
   presetDraft: null,
   debugStatus: null,
   debugPollTimer: null,
   debugLoadedAt: null,
-  ledger: { items: [], cursor: null, nextCursor: null, cursors: [], pending: false },
+  ledger: {
+    items: [],
+    cursor: null,
+    nextCursor: null,
+    cursors: [],
+    pending: false,
+    applied: null,
+    pageIndex: 0,
+    seq: 0,
+    lastFailure: null,
+    lastLoadedAt: null,
+  },
   backups: null,
   backupRequest: null,
   backupPollTimer: null,
@@ -379,6 +393,21 @@ const elements = {
   ledgerNextButton: document.querySelector("#ledgerNextButton"),
   ledgerRefreshButton: document.querySelector("#ledgerRefreshButton"),
   exportLedgerButton: document.querySelector("#exportLedgerButton"),
+  ledgerAppliedInfo: document.querySelector("#ledgerAppliedInfo"),
+  ledgerRetryRow: document.querySelector("#ledgerRetryRow"),
+  ledgerRetryButton: document.querySelector("#ledgerRetryButton"),
+  ledgerRetryHint: document.querySelector("#ledgerRetryHint"),
+  ledgerExportScope: document.querySelector("#ledgerExportScope"),
+  settingsDraftState: document.querySelector("#settingsDraftState"),
+  discardConfigButton: document.querySelector("#discardConfigButton"),
+  settingsGroupHint: document.querySelector("#settingsGroupHint"),
+  settingsSearch: document.querySelector("#settingsSearch"),
+  settingsSearchResults: document.querySelector("#settingsSearchResults"),
+  bridgeStatusFreshness: document.querySelector("#bridgeStatusFreshness"),
+  bridgeActionLog: document.querySelector("#bridgeActionLog"),
+  overviewProblemConnection: document.querySelector("#overviewProblemConnection"),
+  overviewProblemBridge: document.querySelector("#overviewProblemBridge"),
+  overviewProblemBackup: document.querySelector("#overviewProblemBackup"),
   toastRegion: document.querySelector("#toastRegion"),
 };
 
@@ -920,6 +949,7 @@ function renderStatus() {
   } else {
     setNodeText(elements.railReminder, "等待适配器状态");
   }
+  renderOverviewProblems();
 }
 
 function extractStatus(payload) {
@@ -995,6 +1025,7 @@ function normalizeStringArray(value) {
 }
 
 function fillConfigForm(config) {
+  state.settingsDraftBaseline = null;
   state.config = config;
   state.configLoaded = true;
   setNodeText(elements.configSaveState, "配置已载入");
@@ -1394,6 +1425,7 @@ async function loadBridgeStatus({ notify = false } = {}) {
   try {
     const payload = await requestJson("/api/bridges");
     state.bridgeStatus = isPlainObject(payload) ? payload : {};
+    state.bridgeStatusLoadedAt = Date.now();
     renderBridgeStatus();
     if (payload?.ok === false) {
       setInlineError(
@@ -1411,6 +1443,7 @@ async function loadBridgeStatus({ notify = false } = {}) {
       available: false,
       reason: getErrorMessage(error),
     };
+    state.bridgeStatusLoadedAt = Date.now();
     renderBridgeStatus();
     setInlineError(elements.bridgeError, getErrorMessage(error));
     if (notify) showToast(getErrorMessage(error), "error");
@@ -1586,6 +1619,43 @@ function createBridgeStatusRow(row) {
   return card;
 }
 
+function bridgeTargetDescription(instanceId) {
+  const parts = [`实例 ${instanceId}`];
+  let draft = null;
+  try {
+    draft =
+      bridgeInstanceDraftsFromConfig(state.config ?? {}).find(
+        (item) => item.instanceId === instanceId,
+      ) ?? null;
+  } catch {
+    draft = null;
+  }
+  if (draft?.moduleId) parts.push(`模块 ${draft.moduleId}`);
+  if (draft?.expectedAccountId) parts.push(`期望账号 ${draft.expectedAccountId}`);
+  return parts.join(" · ");
+}
+
+const BRIDGE_ACTION_EFFECTS = {
+  start: "这会尝试连接后端并可能切换投递方；未就绪时不会显示成功。",
+  stop: "这会停止该实例的连接，之后需要手动重新启动。",
+  switch: "这会把投递方切到该实例，切换后仍需重新核验就绪与账号持有者。",
+};
+
+function appendBridgeActionLog(text, tone = "") {
+  const log = elements.bridgeActionLog;
+  if (!log) return;
+  log.hidden = false;
+  const entry = document.createElement("p");
+  entry.className = `bridge-action-log-entry${tone === "danger" ? " is-danger" : ""}`;
+  entry.textContent = `${new Date().toLocaleTimeString("zh-CN")} · ${text}`;
+  if (typeof log.prepend === "function") log.prepend(entry);
+  else log.append(entry);
+  while (typeof log.childElementCount === "number" && log.childElementCount > 6) {
+    if (typeof log.lastElementChild?.remove !== "function") break;
+    log.lastElementChild.remove();
+  }
+}
+
 function renderBridgeStatus() {
   const view = bridgeStatusView(state.bridgeStatus);
   setNodeText(elements.bridgeStatusNote, view.note);
@@ -1630,12 +1700,30 @@ function renderBridgeStatus() {
       "模块清单不可用；不会用 NapCat 能力替代未知模块。";
     elements.bridgeModuleList.append(empty);
   }
+  setNodeText(
+    elements.bridgeStatusFreshness,
+    state.bridgeStatusLoadedAt
+      ? `读取于 ${new Date(state.bridgeStatusLoadedAt).toLocaleTimeString("zh-CN")}；仅代表上一次读取，启动/停止/切换后会自动重读，不假装实时。`
+      : "尚未读取运行状态。",
+  );
+  renderOverviewProblems();
 }
 
 async function runBridgeAction(instanceId, action) {
   const label =
     action === "start" ? "启动" : action === "stop" ? "停止" : "切换";
   if (bridgeActionResults.get(instanceId)?.pending) return;
+  const target = bridgeTargetDescription(instanceId);
+  if (typeof window.confirm === "function") {
+    const confirmed = window.confirm(
+      `即将对「${target}」执行「${label}」。${BRIDGE_ACTION_EFFECTS[action] ?? ""}\n\n确认只作用于这个实例；失败或结果未知时不会自动重发。`,
+    );
+    if (!confirmed) {
+      appendBridgeActionLog(`已取消${label} · ${target}`);
+      return;
+    }
+  }
+  appendBridgeActionLog(`开始${label} · ${target}（等待服务端结果，不自动重发）`);
   bridgeActionResults.set(instanceId, { pending: true, message: `正在${label}…` });
   renderBridgeActionResult(instanceId);
   let result;
@@ -1659,6 +1747,10 @@ async function runBridgeAction(instanceId, action) {
     result = { tone: "danger", message: `${label}失败：${getErrorMessage(error)}` };
   } finally {
     bridgeActionResults.set(instanceId, result);
+    appendBridgeActionLog(
+      `${label} · ${target}：${result?.message ?? "未返回结果"}`,
+      result?.tone === "danger" ? "danger" : "",
+    );
     if (!bridgeActionStatusNodes.has(instanceId) && result) {
       showToast(result.message, result.tone === "danger" ? "error" : undefined);
     }
@@ -2097,6 +2189,287 @@ function renderSettingsMeta() {
   container.append(table);
 }
 
+const SETTINGS_GROUPS = {
+  connection: {
+    label: "连接与账号",
+    hint: "AI、QQ 与 OneBot 的地址和凭据，以及 Bridge 实例配置。保存只写配置，不会连接、启动或切换实例。",
+  },
+  model: {
+    label: "模型与回复",
+    hint: "选择模型、思考强度与回复风格，并决定历史、联网搜索和工具调用的范围。",
+  },
+  auto: {
+    label: "自动行为",
+    hint: "记忆、表情与延迟、主动离开和回访都属于自动行为；修改后按字段说明决定生效时机。",
+  },
+  runtime: {
+    label: "显示与运行",
+    hint: "演示模式、暂停、自动行动白名单与 QQ 空间属于运行开关；配置保存不等于实例已启动。",
+  },
+};
+
+const SETTINGS_FIELD_INDEX = [
+  ["persona.name", "personaName", "人格名称", "model"],
+  ["ai.baseUrl", "aiBaseUrl", "AI 服务地址", "model"],
+  ["ai.apiKey", "aiApiKey", "AI 服务密钥", "model"],
+  ["ai.model", "aiModel", "模型名称", "model"],
+  ["ai.reasoningEffort", "aiReasoningEffort", "思考强度", "model"],
+  ["ai.temperature", "aiTemperature", "回复随机度", "model"],
+  ["ai.historyMessages", "aiHistoryMessages", "注入历史条数", "model"],
+  ["ai.systemPrompt", "aiSystemPrompt", "系统提示词", "model"],
+  ["webSearch.enabled", "webSearchEnabled", "启用联网搜索", "model"],
+  ["webSearch.searchEnabled", "webSearchSearchEnabled", "启用搜索", "model"],
+  ["webSearch.fetchEnabled", "webSearchFetchEnabled", "启用抓取", "model"],
+  ["webSearch.apiKey", "webSearchApiKey", "搜索服务密钥", "model"],
+  ["webSearch.maxCallsPerTurn", "webSearchMaxCallsPerTurn", "每轮搜索上限", "model"],
+  ["webSearch.maxResults", "webSearchMaxResults", "搜索结果条数", "model"],
+  ["webSearch.maxContentChars", "webSearchMaxContentChars", "单页正文上限", "model"],
+  ["maxToolCallsPerTurn", "maxToolCallsPerTurn", "每轮最多工具调用", "model"],
+  ["memory.enabled", "memoryEnabled", "启用长期记忆", "auto"],
+  ["memory.autoExtract", "memoryAutoExtract", "自动提取记忆", "auto"],
+  ["memory.minImportance", "memoryMinImportance", "最低重要度", "auto"],
+  ["memory.maxPerKey", "memoryMaxPerKey", "单库上限", "auto"],
+  ["memory.maxInjected", "memoryMaxInjected", "注入条数", "auto"],
+  ["memory.judgeModel", "memoryJudgeModel", "记忆判断模型", "auto"],
+  ["stickers.enabled", "stickerEnabled", "启用表情库", "auto"],
+  ["stickers.autoCollect", "stickerAutoCollect", "自动收藏表情", "auto"],
+  ["stickers.maxItems", "stickerMaxItems", "图库上限", "auto"],
+  ["stickers.maxFileSizeBytes", "stickerMaxFileSizeMb", "单张表情上限", "auto"],
+  ["stickers.minCuteScore", "stickerMinCuteScore", "可爱阈值", "auto"],
+  ["stickers.minInterestingScore", "stickerMinInterestingScore", "有趣阈值", "auto"],
+  ["stickers.proactiveCooldownMinutes", "stickerProactiveCooldownMinutes", "主动发表情间隔", "auto"],
+  ["inputDelayMs", "inputDelayMs", "输入前延迟", "auto"],
+  ["replyDelay.enabled", "replyDelayEnabled", "启用打字延迟", "auto"],
+  ["replyDelay.typingIndicator", "replyDelayTypingIndicator", "显示正在输入", "auto"],
+  ["replyDelay.baseMs", "replyDelayBaseMs", "基础延迟", "auto"],
+  ["replyDelay.msPerChar", "replyDelayMsPerChar", "每字延迟", "auto"],
+  ["replyDelay.maxMs", "replyDelayMaxMs", "最大延迟", "auto"],
+  ["chatExit.enabled", "chatExitEnabled", "启用私聊结束判断", "auto"],
+  ["chatExit.idleMinutes", "chatExitIdleMinutes", "无回复终止", "auto"],
+  ["chatExit.minConfidence", "chatExitMinConfidence", "最低置信度", "auto"],
+  ["chatExit.judgeModel", "chatExitJudgeModel", "结束判断模型", "auto"],
+  ["chatExit.judgeTimeoutMs", "chatExitJudgeTimeoutMs", "判断超时", "auto"],
+  ["followUp.enabled", "followUpEnabled", "启用主动回访", "auto"],
+  ["followUp.minMinutes", "followUpMinMinutes", "最短回访", "auto"],
+  ["followUp.maxMinutes", "followUpMaxMinutes", "最长回访", "auto"],
+  ["followUp.quietHours.start", "followUpQuietStart", "安静时段开始", "auto"],
+  ["followUp.quietHours.end", "followUpQuietEnd", "安静时段结束", "auto"],
+  ["followUp.timezone", "followUpTimezone", "回访时区", "auto"],
+  ["followUp.retryDelayMinutes", "followUpRetryDelayMinutes", "失败重试间隔", "auto"],
+  ["qq.appId", "qqAppId", "QQ 应用 App ID", "connection"],
+  ["qq.secret", "qqSecret", "QQ 应用 Secret", "connection"],
+  ["qq.enabled", "qqEnabled", "启用 QQ 官方连接", "connection"],
+  ["qq.sandbox", "qqSandbox", "QQ 沙箱环境", "connection"],
+  ["onebot.url", "onebotUrl", "OneBot WebSocket 地址", "connection"],
+  ["onebot.token", "onebotToken", "OneBot 访问 Token", "connection"],
+  ["onebot.enabled", "onebotEnabled", "启用 OneBot 连接", "connection"],
+  ["bridges.mode", "bridgeMode", "Bridge 配置模式", "connection"],
+  ["bridges.qzoneInstanceId", "bridgeQzoneInstanceId", "空间实例 ID", "connection"],
+  ["bridges.instances", "bridgeInstancesFieldset", "Bridge 平台实例", "connection"],
+  ["demo", "demoMode", "演示模式", "runtime"],
+  ["policy.autoActions", "policyAutoActions", "允许自动行动", "runtime"],
+  ["policy.paused", "policyPaused", "暂停机器人", "runtime"],
+  ["policy.allowedUsers", "policyAllowedUsers", "允许的用户", "runtime"],
+  ["policy.allowedGroups", "policyAllowedGroups", "允许的群", "runtime"],
+  ["policy.actionUsers", "policyActionUsers", "允许执行动作的用户", "runtime"],
+  ["policy.cooldownMs", "policyCooldownMs", "动作冷却时间", "runtime"],
+  ["policy.maxActionsPerHour", "policyMaxActionsPerHour", "每小时动作上限", "runtime"],
+  ["qzone.enabled", "qzoneEnabled", "启用空间能力", "runtime"],
+  ["qzone.autoPublish", "settingsQzoneAutoPublish", "允许空间发布", "runtime"],
+  ["qzone.headless", "qzoneHeadless", "空间 Headless", "runtime"],
+  ["qzoneComments.enabled", "qzoneCommentsEnabled", "启用空间评论回复", "advanced"],
+  ["qzoneComments.dryRun", "qzoneCommentsDryRun", "空间评论只检测不回复", "advanced"],
+  ["qzoneComments.onlyFriends", "qzoneCommentsOnlyFriends", "空间评论只回复好友", "advanced"],
+  ["qzoneComments.aiDecide", "qzoneCommentsAiDecide", "AI 可决定不回复", "advanced"],
+  ["qzoneComments.nestedReplyFallback", "qzoneCommentsNestedReplyFallback", "楼中楼失败时回退", "advanced"],
+  ["qzoneComments.pollMinutes", "qzoneCommentsPollMinutes", "空间评论空闲轮询间隔", "advanced"],
+  ["qzoneComments.activePollMinutes", "qzoneCommentsActivePollMinutes", "空间评论活跃轮询间隔", "advanced"],
+  ["qzoneComments.activeWindowMinutes", "qzoneCommentsActiveWindowMinutes", "空间评论活跃窗口", "advanced"],
+  ["qzoneComments.pollJitterPercent", "qzoneCommentsPollJitterPercent", "空间评论轮询抖动", "advanced"],
+  ["qzoneComments.cookieRefreshMinutes", "qzoneCommentsCookieRefreshMinutes", "空间评论 Cookie 刷新间隔", "advanced"],
+  ["qzoneComments.ownTrackHours", "qzoneCommentsOwnTrackHours", "空间评论自己说说跟踪", "advanced"],
+  ["qzoneComments.externalTrackHours", "qzoneCommentsExternalTrackHours", "空间评论外部说说跟踪", "advanced"],
+  ["qzoneComments.maxRepliesPerCycle", "qzoneCommentsMaxRepliesPerCycle", "空间评论每轮回复上限", "advanced"],
+  ["qzoneComments.maxRepliesPerHour", "qzoneCommentsMaxRepliesPerHour", "空间评论每小时回复上限", "advanced"],
+  ["qzoneComments.delayMinSeconds", "qzoneCommentsDelayMinSeconds", "空间评论最短延迟", "advanced"],
+  ["qzoneComments.delayMaxSeconds", "qzoneCommentsDelayMaxSeconds", "空间评论最长延迟", "advanced"],
+  ["qzoneComments.maxReplyChars", "qzoneCommentsMaxReplyChars", "空间评论回复最长字数", "advanced"],
+  ["qzoneComments.allowedUsers", "qzoneCommentsAllowedUsers", "空间评论额外允许用户", "advanced"],
+  ["qzoneComments.blockedUsers", "qzoneCommentsBlockedUsers", "空间评论黑名单用户", "advanced"],
+  ["qzoneComments.replyPrompt", "qzoneCommentsReplyPrompt", "空间评论提示词", "advanced"],
+  ["autonomy.enabled", "autonomyEnabled", "启用定时空间", "advanced"],
+  ["autonomy.intervalMinutes", "autonomyIntervalMinutes", "定时空间间隔", "advanced"],
+  ["autonomy.prompt", "autonomyPrompt", "定时空间提示词", "advanced"],
+  ["autonomy.quietHours.start", "autonomyQuietStart", "定时空间安静时段开始", "advanced"],
+  ["autonomy.quietHours.end", "autonomyQuietEnd", "定时空间安静时段结束", "advanced"],
+  ["autonomy.timezone", "autonomyTimezone", "定时空间时区", "advanced"],
+];
+
+function applySettingsGroup(group, { focus = false } = {}) {
+  const key = SETTINGS_GROUPS[group] ? group : "model";
+  state.settingsGroup = key;
+  for (const tab of document.querySelectorAll("[data-settings-group-tab]")) {
+    const active = tab.dataset?.settingsGroupTab === key;
+    if (typeof tab.classList?.toggle === "function") {
+      tab.classList.toggle("is-active", active);
+    }
+    tab.setAttribute?.("aria-selected", active ? "true" : "false");
+  }
+  for (const fieldset of document.querySelectorAll("[data-settings-group]")) {
+    fieldset.hidden = fieldset.dataset?.settingsGroup !== key;
+  }
+  setNodeText(elements.settingsGroupHint, SETTINGS_GROUPS[key].hint);
+  if (focus) {
+    const target = document.querySelector(
+      `[data-settings-group-tab="${key}"]`,
+    );
+    target?.focus?.();
+  }
+}
+
+function activateSettingsSearchResult(item) {
+  if (item.group === "advanced") {
+    const advanced = document.querySelector("#settingsAdvanced");
+    if (advanced) advanced.open = true;
+  } else {
+    applySettingsGroup(item.group);
+  }
+  goToSection(`#${item.id}`, true);
+}
+
+function renderSettingsSearch(query) {
+  const container = elements.settingsSearchResults;
+  if (!container) return;
+  container.replaceChildren();
+  const text = String(query ?? "").trim().toLowerCase();
+  if (!text) {
+    setNodeText(
+      container,
+      "输入关键词后显示匹配字段；技术键、默认值与范围仍以字段元数据为准。",
+    );
+    return;
+  }
+  const matches = SETTINGS_FIELD_INDEX.filter(
+    (item) =>
+      item[0].toLowerCase().includes(text) ||
+      item[2].toLowerCase().includes(text),
+  ).slice(0, 12);
+  if (!matches.length) {
+    setNodeText(container, `没有匹配“${query}”的字段；试试中文用途或技术键的一部分。`);
+    return;
+  }
+  for (const item of matches) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "settings-search-result";
+    const label = document.createElement("strong");
+    label.textContent = item[2];
+    const path = document.createElement("code");
+    path.textContent = item[0];
+    const group = document.createElement("span");
+    group.textContent =
+      item[3] === "advanced"
+        ? "高级设置"
+        : SETTINGS_GROUPS[item[3]]?.label ?? item[3];
+    button.append(label, path, group);
+    button.addEventListener("click", () => activateSettingsSearchResult({
+      id: item[1],
+      path: item[0],
+      label: item[2],
+      group: item[3],
+    }));
+    container.append(button);
+  }
+}
+
+function renderSettingsDraftState() {
+  if (!elements.settingsDraftState) return;
+  let text;
+  if (state.settingsLocked) text = "调试会话中：持久设置只读";
+  else if (!state.configLoaded) text = "尚未读取设置";
+  else if (state.settingsDirty) text = "正在编辑：草稿未保存";
+  else text = "已保存：与服务端版本一致";
+  setNodeText(elements.settingsDraftState, text);
+  if (elements.discardConfigButton) {
+    elements.discardConfigButton.disabled = !(state.settingsDirty && !state.settingsLocked);
+  }
+}
+
+function discardSettingsDraft() {
+  if (!state.settingsDirty) return;
+  const canConfirm = typeof window !== "undefined" && typeof window.confirm === "function";
+  if (canConfirm && !window.confirm("放弃所有未保存的设置修改，恢复为上次读取的配置？")) {
+    return;
+  }
+  if (!isPlainObject(state.settingsBaseline)) {
+    showToast("没有可恢复的已保存配置。", "error");
+    return;
+  }
+  fillConfigForm(state.settingsBaseline);
+  state.settingsDirty = false;
+  setNodeText(elements.configSaveState, "已放弃草稿，恢复为上次读取的配置");
+  renderSettingsDraftState();
+  applySettingsGroup(state.settingsGroup);
+  showToast("未保存的修改已放弃。");
+}
+
+function renderOverviewProblems() {
+  const status = state.status;
+  if (!status) {
+    setNodeText(elements.overviewProblemConnection, "尚未读取 AI / QQ / OneBot 状态");
+  } else {
+    const notes = [];
+    const aiText = displayAiReady(status.aiReady);
+    if (aiText === "未就绪") notes.push("AI Key 未就绪，聊天不会使用真实模型");
+    else if (aiText === "未知") notes.push("AI Key 状态未知");
+    for (const [label, value] of [
+      ["QQ", displayChannel(status.qq)],
+      ["OneBot", displayChannel(status.onebot)],
+    ]) {
+      if (!value) continue;
+      if (/未连接|未确认|不可用/.test(value)) notes.push(`${label} ${value}`);
+    }
+    setNodeText(
+      elements.overviewProblemConnection,
+      notes.length ? `需要确认：${notes.join("；")}` : "AI / QQ / OneBot 未报告明确问题；未连接或未知仍以状态区为准",
+    );
+  }
+
+  const bridge = state.bridgeStatus;
+  if (!bridge || bridge.ok === false || !Array.isArray(bridge.instances)) {
+    setNodeText(
+      elements.overviewProblemBridge,
+      bridge?.reason ? `未读取到实例状态：${bridge.reason}` : "尚未读取 Bridge 运行状态",
+    );
+  } else {
+    const instances = bridge.instances;
+    const declared = instances.filter((item) => item.enabled || item.declaredEnabled);
+    const notRunning = declared.filter((item) => !(item.running || item.ready));
+    setNodeText(
+      elements.overviewProblemBridge,
+      instances.length
+        ? `共 ${instances.length} 个实例；配置声明启用 ${declared.length} 个，其中 ${notRunning.length} 个未运行或未就绪。运行操作在设置页逐行确认。`
+        : "没有配置 Bridge 实例；需要时在设置页添加并保存，再显式启动。",
+    );
+  }
+
+  if (!state.backups) {
+    setNodeText(
+      elements.overviewProblemBackup,
+      "备份创建与恢复前验证在诊断页逐项读取；概览不做推断",
+    );
+  } else {
+    const lines = Array.isArray(state.backups.lines) ? state.backups.lines : [];
+    const failed = lines.filter((line) => line?.lastSuccess === false);
+    setNodeText(
+      elements.overviewProblemBackup,
+      failed.length
+        ? `${failed.length} 条备份线路报告上次未成功；打开诊断页查看原因与下一步。`
+        : "已读取备份线路状态；创建与验证仍需在诊断页显式操作",
+    );
+  }
+}
+
 function renderPresetPreview() {
   const target = elements.presetPreview;
   if (!target) return;
@@ -2145,7 +2518,12 @@ function applyPresetToForm() {
 }
 
 function markSettingsDirty() {
-  setNodeText(elements.configSaveState, "有未保存的修改");
+  state.settingsDirty = true;
+  setNodeText(
+    elements.configSaveState,
+    "有未保存的修改（切换分组或普通页内导航不会丢失）",
+  );
+  renderSettingsDraftState();
 }
 
 function applySettingsPayload(payload) {
@@ -2158,12 +2536,14 @@ function applySettingsPayload(payload) {
     state.settingsBaseline = normalizeBridgeBaseline(data.config);
     state.configLoaded = true;
     fillConfigForm(data.config);
+    state.settingsDirty = false;
   }
   state.settingsMetadata = normalizeMetadata(data.metadata ?? state.settingsMetadata);
   state.settingsPresets = isPlainObject(data.presets) ? data.presets : {};
   renderSettingsMeta();
   renderPresetPreview();
   renderDebugStatus();
+  renderSettingsDraftState();
 }
 
 async function patchSettings(patch, { successMessage = "设置已保存" } = {}) {
@@ -2196,7 +2576,9 @@ async function saveSettings() {
   }
 
   const nextConfig = collectConfigPatch();
-  const patch = diffConfig(state.settingsBaseline ?? {}, nextConfig);
+  // A refreshed server baseline does not change the values still in the draft form.
+  const edits = diffConfig(state.settingsDraftBaseline ?? state.settingsBaseline ?? {}, nextConfig);
+  const patch = diffConfig(state.settingsBaseline ?? {}, edits);
   if (!Object.keys(patch).length) {
     setNodeText(elements.configSaveState, "没有需要保存的修改");
     showToast("没有需要保存的修改。");
@@ -2220,13 +2602,13 @@ async function saveSettings() {
       body: { expectedVersion: state.settingsVersion, patch },
     });
     applySettingsPayload(response);
+    const needsRestart =
+      transportChanged || response?.transportRestartRequired === true;
     setNodeText(
       elements.configSaveState,
-      `已保存（版本 ${state.settingsVersion ?? "未知"}）`,
+      `已保存（版本 ${state.settingsVersion ?? "未知"}）${needsRestart ? " · 连接设置需重启生效" : ""}`,
     );
-    elements.reconnectNotice.hidden = !(
-      transportChanged || response?.transportRestartRequired === true
-    );
+    elements.reconnectNotice.hidden = !needsRestart;
     showToast("设置已保存。");
     await Promise.allSettled([
       loadStatus(),
@@ -2235,13 +2617,39 @@ async function saveSettings() {
     ]);
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
-      await loadSettings();
-      setNodeText(elements.configSaveState, "冲突：已重新读取最新配置");
+      try {
+        const fresh = await requestJson("/api/settings");
+        if (
+          !isPlainObject(fresh?.config) ||
+          !(typeof fresh.version === "number" ||
+            (typeof fresh.version === "string" && fresh.version.trim()))
+        ) {
+          throw new Error("服务端未返回完整的设置与版本");
+        }
+        state.settingsDraftBaseline ??= state.settingsBaseline ?? {};
+        state.settingsVersion = fresh.version;
+        state.settingsBaseline = normalizeBridgeBaseline(fresh.config);
+        state.settingsMetadata = normalizeMetadata(
+          fresh?.metadata ?? state.settingsMetadata,
+        );
+        state.settingsPresets = isPlainObject(fresh?.presets)
+          ? fresh.presets
+          : state.settingsPresets;
+        renderSettingsMeta();
+        renderPresetPreview();
+        renderSettingsDraftState();
+      } catch (refreshError) {
+        setInlineError(
+          elements.configError,
+          `保存冲突后读取最新配置失败：${getErrorMessage(refreshError)}`,
+        );
+      }
+      setNodeText(elements.configSaveState, "冲突：草稿保留，未自动覆盖");
       setInlineError(
         elements.configError,
-        "配置已被其他页面修改（409）。页面已重新读取最新版本，未覆盖他人的修改，请重新确认后再保存。",
+        "配置已被其他页面修改（409）。你的未保存草稿已保留，页面没有用服务端版本覆盖它；请对照版本号与字段人工确认后再保存。",
       );
-      showToast("保存冲突，已刷新最新配置。", "error");
+      showToast("保存冲突；草稿保留，请人工确认后重试。", "error");
     } else {
       setNodeText(elements.configSaveState, "保存失败");
       setInlineError(elements.configError, getErrorMessage(error));
@@ -2604,21 +3012,38 @@ function toIsoOrEmpty(value) {
   return Number.isNaN(date.getTime()) ? "" : date.toISOString();
 }
 
-function ledgerQueryParams(cursor) {
-  const params = new URLSearchParams();
-  const routeId = elements.ledgerRouteId?.value?.trim() ?? "";
-  const userId = elements.ledgerUserId?.value?.trim() ?? "";
-  const from = toIsoOrEmpty(elements.ledgerFrom?.value);
-  const to = toIsoOrEmpty(elements.ledgerTo?.value);
+function collectLedgerConditions() {
   const rawLimit = Number.parseInt(elements.ledgerLimit?.value ?? "", 10);
-  const limit = Number.isFinite(rawLimit)
-    ? Math.min(Math.max(rawLimit, 1), 200)
-    : LEDGER_PAGE_LIMIT;
-  if (routeId) params.set("routeId", routeId);
-  if (userId) params.set("userId", userId);
-  if (from) params.set("from", from);
-  if (to) params.set("to", to);
-  params.set("limit", String(limit));
+  return {
+    routeId: elements.ledgerRouteId?.value?.trim() ?? "",
+    userId: elements.ledgerUserId?.value?.trim() ?? "",
+    from: toIsoOrEmpty(elements.ledgerFrom?.value),
+    to: toIsoOrEmpty(elements.ledgerTo?.value),
+    limit: Number.isFinite(rawLimit)
+      ? Math.min(Math.max(rawLimit, 1), 200)
+      : LEDGER_PAGE_LIMIT,
+  };
+}
+
+function ledgerConditionsLabel(conditions) {
+  const data = conditions ?? {};
+  const parts = [];
+  if (data.routeId) parts.push(`路线 ${data.routeId}`);
+  if (data.userId) parts.push(`用户 ${data.userId}`);
+  if (data.from) parts.push(`从 ${formatTime(data.from)}`);
+  if (data.to) parts.push(`到 ${formatTime(data.to)}`);
+  parts.push(`每页 ${data.limit ?? LEDGER_PAGE_LIMIT}`);
+  return parts.join(" · ");
+}
+
+function ledgerQueryParams(conditions, cursor) {
+  const params = new URLSearchParams();
+  const data = conditions ?? state.ledger.applied ?? collectLedgerConditions();
+  if (data.routeId) params.set("routeId", data.routeId);
+  if (data.userId) params.set("userId", data.userId);
+  if (data.from) params.set("from", data.from);
+  if (data.to) params.set("to", data.to);
+  params.set("limit", String(data.limit ?? LEDGER_PAGE_LIMIT));
   if (cursor) params.set("cursor", cursor);
   return params;
 }
@@ -2672,69 +3097,139 @@ function renderLedgerPage(payload) {
     for (const item of items) body.append(renderLedgerRow(item));
   }
   if (elements.ledgerEmpty) elements.ledgerEmpty.hidden = items.length > 0;
+  if (elements.ledgerRetryRow) elements.ledgerRetryRow.hidden = true;
   syncLedgerControls();
-  const parts = [`本页 ${items.length} 条`];
+  const page = state.ledger.pageIndex + 1;
+  const parts = [`第 ${page} 页`, `本页 ${items.length} 条`];
   parts.push(state.ledger.nextCursor ? "还有下一页" : "已到当前查询末页");
   setNodeText(elements.ledgerCursorInfo, parts.join(" · "));
+  const conditions = ledgerConditionsLabel(state.ledger.applied);
+  setNodeText(
+    elements.ledgerAppliedInfo,
+    `当前显示：第 ${page} 页 · ${conditions}。修改上方条件后点“查询”才会从第一页应用新条件。`,
+  );
+  setNodeText(
+    elements.ledgerExportScope,
+    `导出范围：第 ${page} 页（${conditions}，${state.ledger.cursor ? `游标 ${state.ledger.cursor}` : "第一页"}）。服务端记录可能继续变化，不承诺不可变快照；撤回正文与秘密不会包含在导出中。`,
+  );
 }
 
-async function loadLedger({
-  notify = false,
-  cursor = undefined,
-  reset = false,
-  stackAfter = null,
-} = {}) {
+function ledgerIntent(kind) {
+  const ledger = state.ledger;
+  const applied = ledger.applied ?? collectLedgerConditions();
+  if (kind === "new") {
+    return {
+      action: "按新条件从第一页查询",
+      conditions: collectLedgerConditions(),
+      cursor: null,
+      pageIndex: 0,
+      stackAfter: [],
+    };
+  }
+  if (kind === "first") {
+    return {
+      action: "回到第一页",
+      conditions: applied,
+      cursor: null,
+      pageIndex: 0,
+      stackAfter: [],
+    };
+  }
+  if (kind === "next") {
+    if (!ledger.nextCursor) {
+      showToast("已经到当前查询的最后一页。");
+      return null;
+    }
+    return {
+      action: "查看下一页",
+      conditions: applied,
+      cursor: ledger.nextCursor,
+      pageIndex: ledger.pageIndex + 1,
+      stackAfter: [...ledger.cursors, ledger.cursor],
+    };
+  }
+  if (kind === "prev") {
+    if (!ledger.cursors.length) return null;
+    return {
+      action: "回到上一页",
+      conditions: applied,
+      cursor: ledger.cursors[ledger.cursors.length - 1] ?? null,
+      pageIndex: Math.max(ledger.pageIndex - 1, 0),
+      stackAfter: ledger.cursors.slice(0, -1),
+    };
+  }
+  return {
+    action: "刷新当前页",
+    conditions: applied,
+    cursor: ledger.cursor,
+    pageIndex: ledger.pageIndex,
+    stackAfter: ledger.cursors,
+  };
+}
+
+async function loadLedger(kind = "refresh", { notify = false } = {}) {
   if (!state.token) return false;
   if (state.ledger.pending) {
     if (notify) showToast("上一页记录请求还在进行，请稍候。");
     return false;
   }
-  const target = reset ? null : cursor === undefined ? state.ledger.cursor : cursor;
+  const intent = typeof kind === "object" && kind !== null ? kind : ledgerIntent(kind);
+  if (!intent) return false;
+  const seq = state.ledger.seq + 1;
+  state.ledger.seq = seq;
   state.ledger.pending = true;
   syncLedgerControls();
   setInlineError(elements.ledgerError, "");
+  if (elements.ledgerRetryRow) elements.ledgerRetryRow.hidden = true;
   try {
-    const params = ledgerQueryParams(target);
+    const params = ledgerQueryParams(intent.conditions, intent.cursor);
     const payload = await requestJson(`/api/ledger?${params.toString()}`);
-    if (reset) {
-      state.ledger.cursors = [];
-    } else if (stackAfter) {
-      state.ledger.cursors = stackAfter;
-    }
-    state.ledger.cursor = target;
+    if (seq !== state.ledger.seq) return false;
+    state.ledger.applied = intent.conditions;
+    state.ledger.cursor = intent.cursor;
+    state.ledger.cursors = Array.isArray(intent.stackAfter) ? intent.stackAfter : [];
+    state.ledger.pageIndex = intent.pageIndex ?? 0;
+    state.ledger.lastFailure = null;
+    state.ledger.lastLoadedAt = Date.now();
     renderLedgerPage(payload);
-    if (notify) showToast("记录已刷新。");
+    if (notify) showToast(`${intent.action}完成。`);
     return true;
   } catch (error) {
-    setInlineError(elements.ledgerError, getErrorMessage(error));
-    if (notify) showToast(getErrorMessage(error), "error");
+    if (seq !== state.ledger.seq) return false;
+    const message = getErrorMessage(error);
+    state.ledger.lastFailure = { ...intent };
+    setInlineError(elements.ledgerError, message);
+    if (elements.ledgerRetryRow) elements.ledgerRetryRow.hidden = false;
+    setNodeText(
+      elements.ledgerRetryHint,
+      `${intent.action}失败；已显示页与位置保持不变，可重试同一请求。`,
+    );
+    if (notify) showToast(message, "error");
     return false;
   } finally {
-    state.ledger.pending = false;
-    syncLedgerControls();
+    if (seq === state.ledger.seq) {
+      state.ledger.pending = false;
+      syncLedgerControls();
+    }
   }
 }
 
 function ledgerGoToFirstPage() {
-  loadLedger({ reset: true });
+  loadLedger("first");
 }
 
 function ledgerNextPage() {
-  if (!state.ledger.nextCursor) {
-    showToast("已经到当前查询的最后一页。");
-    return;
-  }
-  loadLedger({
-    cursor: state.ledger.nextCursor,
-    stackAfter: [...state.ledger.cursors, state.ledger.cursor],
-  });
+  loadLedger("next");
 }
 
 function ledgerPreviousPage() {
-  if (!state.ledger.cursors.length) return;
-  const cursors = state.ledger.cursors.slice(0, -1);
-  const cursor = state.ledger.cursors[state.ledger.cursors.length - 1] ?? null;
-  loadLedger({ cursor, stackAfter: cursors });
+  loadLedger("prev");
+}
+
+function ledgerRetryLastAction() {
+  const failed = state.ledger.lastFailure;
+  if (!failed) return;
+  loadLedger({ ...failed }, { notify: true });
 }
 
 function ledgerFileName() {
@@ -2748,10 +3243,17 @@ async function exportLedger() {
     showToast("需要有效的控制台 token。", "error");
     return;
   }
+  if (!state.ledger.applied) {
+    setInlineError(elements.ledgerError, "请先查询记录，再导出当前显示页。");
+    showToast("请先查询；导出只使用已显示页的条件与游标。", "error");
+    return;
+  }
   setInlineError(elements.ledgerError, "");
   setBusy(elements.exportLedgerButton, true);
+  const conditions = state.ledger.applied;
+  const page = state.ledger.pageIndex + 1;
   try {
-    const params = ledgerQueryParams(state.ledger.cursor);
+    const params = ledgerQueryParams(conditions, state.ledger.cursor);
     const response = await requestResponse(`/api/ledger/export?${params.toString()}`, {
       method: "GET",
     });
@@ -2764,7 +3266,9 @@ async function exportLedger() {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    showToast("已导出当前页安全记录（撤回正文与秘密不包含在导出中）。");
+    showToast(
+      `已导出第 ${page} 页（${ledgerConditionsLabel(conditions)}）；服务端记录可能继续变化，不作为不可变快照。`,
+    );
   } catch (error) {
     setInlineError(elements.ledgerError, getErrorMessage(error));
     showToast(getErrorMessage(error), "error");
@@ -4533,6 +5037,11 @@ function goToSection(selector, announce = false) {
   const node = document.querySelector(selector);
   if (!node) return false;
   if (typeof node.closest === "function") {
+    const groupField = node.closest("[data-settings-group]");
+    const group = groupField?.dataset?.settingsGroup;
+    if (group && group !== state.settingsGroup) {
+      applySettingsGroup(group);
+    }
     const panel = node.closest("details");
     if (panel && !panel.open) panel.open = true;
   }
@@ -4640,7 +5149,7 @@ function activateView(name) {
   } else if (["identities", "groups", "persona"].includes(name)) {
     loadConsole();
   } else if (name === "ledger") {
-    loadLedger({ reset: true });
+    loadLedger(state.ledger.applied ? "refresh" : "new");
   } else if (name === "settings") {
     if (!state.configLoaded) loadSettings();
     loadDebugStatus();
@@ -4766,6 +5275,21 @@ function bindEvents() {
     event.preventDefault();
     saveSettings();
   });
+  elements.configForm.addEventListener("input", () => markSettingsDirty());
+  elements.configForm.addEventListener("change", () => markSettingsDirty());
+  for (const button of document.querySelectorAll("[data-settings-group-tab]")) {
+    button.addEventListener("click", () => {
+      applySettingsGroup(button.dataset.settingsGroupTab, { focus: false });
+    });
+  }
+  if (elements.settingsSearch) {
+    elements.settingsSearch.addEventListener("input", () => {
+      renderSettingsSearch(elements.settingsSearch.value);
+    });
+  }
+  if (elements.discardConfigButton) {
+    elements.discardConfigButton.addEventListener("click", discardSettingsDraft);
+  }
   elements.refreshSettingsButton.addEventListener("click", () => {
     loadSettings({ notify: true });
   });
@@ -4797,14 +5321,17 @@ function bindEvents() {
 
   elements.ledgerForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    loadLedger({ notify: true, reset: true });
+    loadLedger("new", { notify: true });
   });
   elements.ledgerFirstButton.addEventListener("click", ledgerGoToFirstPage);
   elements.ledgerNextButton.addEventListener("click", ledgerNextPage);
   elements.ledgerPrevButton.addEventListener("click", ledgerPreviousPage);
   elements.ledgerRefreshButton.addEventListener("click", () => {
-    loadLedger({ notify: true });
+    loadLedger("refresh", { notify: true });
   });
+  if (elements.ledgerRetryButton) {
+    elements.ledgerRetryButton.addEventListener("click", ledgerRetryLastAction);
+  }
   elements.exportLedgerButton.addEventListener("click", exportLedger);
 
   elements.refreshBackupsButton.addEventListener("click", () => {
@@ -4827,6 +5354,9 @@ async function initialize() {
   state.token = resolveConsoleToken();
   state.authInvalid = !state.token;
   bindEvents();
+  applySettingsGroup(state.settingsGroup);
+  renderSettingsDraftState();
+  renderOverviewProblems();
   renderMemories();
   renderStickers();
   renderStatus();

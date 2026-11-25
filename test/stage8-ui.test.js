@@ -752,3 +752,150 @@ test("ledger paging keeps the server cursor across refresh, filters, failures an
   assert.match(rows()[0], /final-1/);
   assert.equal(nodes.get("#ledgerNextButton").disabled, true);
 });
+
+test("ledger keeps applied conditions separate from edited fields and retries the same failed action", async () => {
+  const nodes = new Map();
+  const nodeFor = (selector) => {
+    if (!nodes.has(selector)) nodes.set(selector, makeStubNode());
+    return nodes.get(selector);
+  };
+  const jsonResponse = (payload, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    text: async () => JSON.stringify(payload),
+    json: async () => payload,
+  });
+  const ledgerRequests = [];
+  let nextReply = { items: [], nextCursor: null };
+  let failNext = false;
+  const storage = {
+    getItem(key) {
+      return key === "clotho.console.token" ? "test-token" : null;
+    },
+    setItem() {},
+    removeItem() {},
+  };
+  const documentStub = {
+    querySelector: nodeFor,
+    querySelectorAll() {
+      return [];
+    },
+    getElementById(id) {
+      return nodeFor(`#${id}`);
+    },
+    createElement() {
+      return makeStubNode();
+    },
+    createDocumentFragment() {
+      return makeStubNode();
+    },
+    addEventListener() {},
+    body: makeStubNode(),
+    documentElement: makeStubNode(),
+    title: "",
+  };
+  const windowStub = {
+    location: {
+      hash: "#token=test-token",
+      pathname: "/",
+      search: "",
+      href: "http://127.0.0.1:3210/",
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia() {
+      return { matches: false, addEventListener() {} };
+    },
+    history: { replaceState() {} },
+    setInterval() {
+      return 1;
+    },
+    clearInterval() {},
+    setTimeout(callback) {
+      return globalThis.setTimeout(callback, 0);
+    },
+    clearTimeout() {},
+  };
+  globalThis.document = documentStub;
+  globalThis.window = windowStub;
+  globalThis.history = windowStub.history;
+  globalThis.sessionStorage = storage;
+  globalThis.localStorage = storage;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.startsWith("/api/ledger?")) {
+      ledgerRequests.push(target);
+      if (failNext) {
+        failNext = false;
+        return jsonResponse({ ok: false, message: "记录查询失败" }, 500);
+      }
+      return jsonResponse({ ok: true, ...nextReply });
+    }
+    return jsonResponse({});
+  };
+  await import(new URL(`file://${appPath}?ledger-applied-case=1`).href);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const page = (label, count, nextCursor = null) => ({
+    items: Array.from({ length: count }, (_, index) => ({
+      occurredAt: "2026-11-19T03:00:00.000Z",
+      routeId: `route-${label}`,
+      userId: "user-1",
+      role: "user",
+      source: "test",
+      body: `${label}-${index + 1}`,
+    })),
+    nextCursor,
+  });
+  const lastUrl = () => ledgerRequests[ledgerRequests.length - 1] || "";
+  const cursorInfo = () => nodes.get("#ledgerCursorInfo").textContent;
+  const submit = async () => {
+    nodes.get("#ledgerForm").listeners.get("submit")[0]({ preventDefault() {} });
+    await tick();
+  };
+  const click = async (selector) => {
+    nodes.get(selector).listeners.get("click")[0]();
+    await tick();
+  };
+  nodes.get("#ledgerLimit").value = "50";
+  nodes.get("#ledgerRouteId").value = "route-1";
+
+  // 1) 查询后显示本地页次，请求使用刚提交的条件。
+  nextReply = page("applied-first", 2, "c2");
+  await submit();
+  assert.match(lastUrl(), /routeId=route-1/);
+  assert.match(cursorInfo(), /第 1 页/);
+
+  // 2) 只改表单不查询：翻页仍用已应用条件，不被未提交输入污染。
+  nodes.get("#ledgerRouteId").value = "route-edited";
+  nextReply = page("applied-second", 1, "c3");
+  await click("#ledgerNextButton");
+  assert.match(lastUrl(), /routeId=route-1/);
+  assert.ok(!lastUrl().includes("route-edited"), lastUrl());
+  assert.match(lastUrl(), /cursor=c2/);
+  assert.match(cursorInfo(), /第 2 页/);
+  assert.match(cursorInfo(), /本页 1 条/);
+
+  // 3) 刷新使用已应用条件与当前页游标，而不是回到第一页。
+  nextReply = page("applied-refresh", 2, "c3");
+  await click("#ledgerRefreshButton");
+  assert.match(lastUrl(), /routeId=route-1/);
+  assert.match(lastUrl(), /cursor=c2/);
+  assert.match(cursorInfo(), /第 2 页/);
+
+  // 4) 失败保留已显示页，并能重试同一动作（同一游标与条件）。
+  failNext = true;
+  await click("#ledgerNextButton");
+  const failedUrl = lastUrl();
+  assert.match(failedUrl, /cursor=c3/);
+  assert.match(nodes.get("#ledgerError").textContent, /失败/);
+  assert.match(nodes.get("#ledgerRetryHint").textContent, /重试同一请求/);
+  nextReply = page("retried", 1, null);
+  await click("#ledgerRetryButton");
+  assert.equal(lastUrl(), failedUrl);
+  assert.equal(nodes.get("#ledgerRetryRow").hidden, true);
+  assert.match(nodes.get("#ledgerBody").children[0].children.map((cell) => cell.textContent).join("|"), /retried-1/);
+  assert.match(cursorInfo(), /第 3 页/);
+});
