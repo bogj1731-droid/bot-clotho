@@ -89,6 +89,10 @@ const elements = {
   demoBadge: document.querySelector("#demoBadge"),
   mobileDemoBadge: document.querySelector("#mobileDemoBadge"),
   mobilePauseButton: document.querySelector("#mobilePauseButton"),
+  sidebar: document.querySelector("#sidebar"),
+  drawerScrim: document.querySelector("#drawerScrim"),
+  mobileMenuButton: document.querySelector("#mobileMenuButton"),
+  drawerCloseButton: document.querySelector("#drawerCloseButton"),
   connectionBadge: document.querySelector("#connectionBadge"),
   serverBadge: document.querySelector("#serverBadge"),
   statusFreshness: document.querySelector("#statusFreshness"),
@@ -97,11 +101,6 @@ const elements = {
   sideQq: document.querySelector("#sideQq"),
   sideOnebot: document.querySelector("#sideOnebot"),
   sideQzone: document.querySelector("#sideQzone"),
-  contextServer: document.querySelector("#contextServer"),
-  contextAi: document.querySelector("#contextAi"),
-  contextQq: document.querySelector("#contextQq"),
-  contextOnebot: document.querySelector("#contextOnebot"),
-  contextQzone: document.querySelector("#contextQzone"),
   pauseToggle: document.querySelector("#pauseToggle"),
   pauseLabel: document.querySelector("#pauseLabel"),
   railReminder: document.querySelector("#railReminder"),
@@ -846,11 +845,6 @@ function renderStatus() {
   setNodeText(elements.sideQq, qqText);
   setNodeText(elements.sideOnebot, onebotText);
   setNodeText(elements.sideQzone, qzoneText);
-  setNodeText(elements.contextServer, serverText);
-  setNodeText(elements.contextAi, aiText);
-  setNodeText(elements.contextQq, qqText);
-  setNodeText(elements.contextOnebot, onebotText);
-  setNodeText(elements.contextQzone, qzoneText);
   setNodeText(elements.diagServer, serverText);
   setNodeText(elements.diagAi, aiText);
   setNodeText(elements.diagQq, qqText);
@@ -902,11 +896,11 @@ function renderStatus() {
   elements.mobilePauseButton.title = state.paused ? "恢复机器人" : "暂停机器人";
 
   const statusMappings = [
-    [elements.contextServer?.parentElement, serverText],
-    [elements.contextAi?.parentElement, aiText],
-    [elements.contextQq?.parentElement, qqText],
-    [elements.contextOnebot?.parentElement, onebotText],
-    [elements.contextQzone?.parentElement, qzoneText],
+    [elements.sideServer?.parentElement, serverText],
+    [elements.sideAi?.parentElement, aiText],
+    [elements.sideQq?.parentElement, qqText],
+    [elements.sideOnebot?.parentElement, onebotText],
+    [elements.sideQzone?.parentElement, qzoneText],
   ];
   for (const [row, value] of statusMappings) {
     if (!row) continue;
@@ -4555,8 +4549,69 @@ function goToView(name, section = "") {
   if (section) goToSection(section, true);
 }
 
+const drawerMedia =
+  typeof window.matchMedia === "function"
+    ? window.matchMedia("(max-width: 900px)")
+    : null;
+
+function drawerIsOpen() {
+  return Boolean(
+    document.body && document.body.classList.contains("drawer-open"),
+  );
+}
+
+function openDrawer() {
+  if (drawerMedia && !drawerMedia.matches) return;
+  document.body.classList.add("drawer-open");
+  elements.sidebar.classList.add("is-open");
+  elements.drawerScrim.hidden = false;
+  elements.mobileMenuButton.setAttribute("aria-expanded", "true");
+  const first = elements.sidebar.querySelector(".nav-item");
+  if (first) first.focus();
+}
+
+function closeDrawer({ restoreFocus = true } = {}) {
+  if (!drawerIsOpen()) return;
+  document.body.classList.remove("drawer-open");
+  elements.sidebar.classList.remove("is-open");
+  elements.drawerScrim.hidden = true;
+  elements.mobileMenuButton.setAttribute("aria-expanded", "false");
+  if (restoreFocus) elements.mobileMenuButton.focus();
+}
+
+function toggleDrawer() {
+  if (drawerIsOpen()) {
+    closeDrawer();
+  } else {
+    openDrawer();
+  }
+}
+
+function handleDrawerKeydown(event) {
+  if (event.key === "Escape" && drawerIsOpen()) {
+    event.preventDefault();
+    closeDrawer();
+    return;
+  }
+  if (event.key !== "Tab" || !drawerIsOpen()) return;
+  const focusable = elements.sidebar.querySelectorAll(
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  );
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function activateView(name) {
   if (!viewTitles[name]) return;
+  if (drawerIsOpen()) closeDrawer({ restoreFocus: false });
   for (const button of document.querySelectorAll("[data-view]")) {
     const active = button.dataset.view === name;
     button.classList.toggle("is-active", active);
@@ -4595,6 +4650,15 @@ function activateView(name) {
 }
 
 function bindEvents() {
+  elements.mobileMenuButton.addEventListener("click", toggleDrawer);
+  elements.drawerCloseButton.addEventListener("click", () => closeDrawer());
+  elements.drawerScrim.addEventListener("click", () => closeDrawer());
+  window.addEventListener("keydown", handleDrawerKeydown);
+  if (drawerMedia && typeof drawerMedia.addEventListener === "function") {
+    drawerMedia.addEventListener("change", (event) => {
+      if (!event.matches) closeDrawer({ restoreFocus: false });
+    });
+  }
   for (const button of document.querySelectorAll("[data-view]")) {
     button.addEventListener("click", () => activateView(button.dataset.view));
   }

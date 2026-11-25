@@ -16,14 +16,14 @@ const app = await readFile(appPath, "utf8");
 
 const EXPECTED_VIEWS = [
   "overview",
+  "settings",
+  "diagnostics",
+  "ledger",
   "identities",
   "groups",
   "memories",
-  "ledger",
   "persona",
   "extensions",
-  "settings",
-  "diagnostics",
 ];
 
 function htmlIds() {
