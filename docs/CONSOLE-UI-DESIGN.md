@@ -29,7 +29,7 @@ HTML 负责语义，CSS 负责呈现，JS 复用现有行为。正式运行时�
 
 ## 字体维护
 
-主字体是简体中文思源宋体（Source Han Serif SC）。全局字体栈位于 [public/styles.css 的 `:root`](../public/styles.css#L3187-L3191)，顺序为 `"Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "Songti SC", STSong, SimSun, serif`；代码、ID 和日志继续使用等宽字体。浏览器按本机可用字体逐字回退，不保证所有系统都实际命中思源宋体。
+主字体是简体中文思源宋体（Source Han Serif SC）。全局字体栈位于 [public/styles.css 的 `:root`](../public/styles.css#L3186-L3188)，顺序为 `"Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "Songti SC", STSong, SimSun, serif`；代码、ID 和日志继续使用等宽字体。浏览器按本机可用字体逐字回退，不保证所有系统都实际命中思源宋体。
 
 - **只改本机字体**：把已安装字体放到 `:root` 的 `font-family` 最前面，保留中文字体和 `serif` 回退；不需要改等宽字体。
 - **多台机器统一**：如需保证所有机器都显示思源宋体，需要本地托管一份许可允许再分发的 WOFF2，用 `@font-face` 引用并加到字体栈前；不依赖第三方 CDN，随包保留许可声明。当前没有默认打包字体，新增字体会涉及许可与包体积，需另行确认。
