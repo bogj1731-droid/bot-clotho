@@ -9,6 +9,7 @@
 | Node不支持SQLite或启动报版本错误 | 使用Node.js≥22.23.2；首次 `npm ci`，不安装替代SQLite驱动或Web框架 |
 | Windows 双击 `start.bat` 闪退、出现 `cho`/`rrorlevel` 或乱码 | 脚本应为纯 ASCII、CRLF、无 BOM；不要用编辑器另存为 UTF-8 BOM/LF。Node 由 PATH 上的 `node.exe` 及同目录 `npm.cmd` 检查；使用 fnm 时普通 cmd 不继承 PowerShell 的 PATH，先在终端执行 `fnm list` 与 `fnm default <已安装版本>`，脚本会通过 `fnm exec` 使用 default。不会自动安装 Node；错误窗口会保留。 |
 | 管理页连不上 | 先确认是否获准启动；默认仅127.0.0.1:3210，检查端口而不扩大监听；`--no-web` 或 `CLOTHO_DISABLE_WEB=1`（仅新变量未定义时才读旧 `ALICE_DISABLE_WEB=1`）本就不启动管理HTTP，但平台可能仍运行 |
+| 窄屏找不到侧栏或页面入口 | 点左上“导航”打开带标签抽屉；Tab 在抽屉内循环，Esc 关闭并还焦“导航”按钮。九个页面和三组导航都保留，不靠横向滑动寻找入口 |
 | 401/403 | 使用本次启动终端的新令牌/正确回环地址；保持Bearer、Host/Origin，不删校验、不开公网、不给日志贴令牌 |
 | 旧本机聊天或配置写接口410 | 已退役，不是临时故障；使用九视图与settings CAS，不能恢复LocalChat或旧import/export |
 | 普通配置409 | GET最新settings/version，由人合并；不要自动重放旧patch覆盖别人修改 |
