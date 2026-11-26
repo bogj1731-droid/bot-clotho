@@ -1,0 +1,56 @@
+[
+  {
+    "direction": "A",
+    "width": {
+      "client": 1440,
+      "scroll": 1440
+    },
+    "mobile": {
+      "client": 375,
+      "scroll": 375
+    },
+    "fonts": [
+      {
+        "family": "SimSun",
+        "glyphs": 2
+      }
+    ],
+    "errors": []
+  },
+  {
+    "direction": "B",
+    "width": {
+      "client": 1440,
+      "scroll": 1440
+    },
+    "mobile": {
+      "client": 375,
+      "scroll": 375
+    },
+    "fonts": [
+      {
+        "family": "SimSun",
+        "glyphs": 2
+      }
+    ],
+    "errors": []
+  },
+  {
+    "direction": "C",
+    "width": {
+      "client": 1440,
+      "scroll": 1440
+    },
+    "mobile": {
+      "client": 375,
+      "scroll": 375
+    },
+    "fonts": [
+      {
+        "family": "SimSun",
+        "glyphs": 12
+      }
+    ],
+    "errors": []
+  }
+]
