@@ -1,0 +1,60 @@
+{
+  "stage": "continuous-second",
+  "checks": [
+    "run-desktop no page overflow",
+    "four task roots, not nine domains",
+    "new connection reviewed as disabled without auto start",
+    "save is not enable or start",
+    "actual state and account verification remain separate",
+    "failed start settles busy state without automatic retry",
+    "connection-not-ready no page overflow",
+    "identity links do not grant audience",
+    "person list page and invoking focus restored",
+    "people-page-two no page overflow",
+    "explicit scope carried into shared activity",
+    "failed next preserves applied page",
+    "activity-failed no page overflow",
+    "record return preserves query page and invoking focus",
+    "global activity does not silently retain person scope",
+    "409 requires explicit per-field resolution",
+    "changes-conflict no page overflow",
+    "resubmission retains unrelated new server field",
+    "drawer navigation closes modal",
+    "objects-mobile-dark no page overflow",
+    "escape closes menu and restores focus",
+    "connection-mobile-dark no page overflow",
+    "no network requests",
+    "no page errors"
+  ],
+  "screenshots": [
+    "run-desktop.png",
+    "connection-not-ready.png",
+    "people-page-two.png",
+    "activity-failed.png",
+    "changes-conflict.png",
+    "objects-mobile-dark.png",
+    "connection-mobile-dark.png"
+  ],
+  "fonts": [
+    {
+      "selector": "h1",
+      "fonts": [
+        {
+          "family": "SimSun",
+          "glyphs": 6
+        }
+      ]
+    },
+    {
+      "selector": "#start",
+      "fonts": [
+        {
+          "family": "SimSun",
+          "glyphs": 4
+        }
+      ]
+    }
+  ],
+  "network": [],
+  "errors": []
+}
