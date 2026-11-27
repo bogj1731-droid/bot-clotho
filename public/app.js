@@ -8,6 +8,15 @@ import {
   bridgeStatusView,
   defaultBridgeInstanceDraft,
 } from "./bridge-helpers.js";
+import {
+  PAGE_TITLES,
+  ROBOT_PURPOSES,
+  ROOT_TITLES,
+  buildPath,
+  legacyViewToPath,
+  parseRoute,
+  routeForSection,
+} from "./task-routes.js";
 
 const TOKEN_KEY = "clotho.console.token";
 const LEGACY_TOKEN_KEY = "xiaoyu.console.token";
@@ -409,6 +418,200 @@ const elements = {
   overviewProblemBridge: document.querySelector("#overviewProblemBridge"),
   overviewProblemBackup: document.querySelector("#overviewProblemBackup"),
   toastRegion: document.querySelector("#toastRegion"),
+};
+
+// 任务架构自己的控件与状态；旧的控件映射保持不动，避免重写已工作的动作。
+const taskElements = {
+  roots: {
+    run: document.querySelector("#view-run"),
+    objects: document.querySelector("#view-objects"),
+    robot: document.querySelector("#view-robot"),
+    maintenance: document.querySelector("#view-maintenance"),
+  },
+  pages: [...document.querySelectorAll("[data-task-page]")],
+  runSummaryHost: document.querySelector('[data-compose="run-summary"]'),
+  runConnectionsHost: document.querySelector('[data-compose="run-connections"]'),
+  runConnectionConfigHost: document.querySelector('[data-compose="run-connection-config"]'),
+  connectionConfigFormHost: document.querySelector("#connectionConfigFormHost"),
+  objectsLegacyHost: document.querySelector('[data-compose="objects-legacy"]'),
+  objectsMemoryHost: document.querySelector('[data-compose="objects-memory"]'),
+  robotHeaderHost: document.querySelector('[data-compose="robot-header"]'),
+  purposeConfigHost: document.querySelector('[data-compose="purpose-config"]'),
+  purposeConfigFormHost: document.querySelector("#purposeConfigFormHost"),
+  personaEffectiveHost: document.querySelector("#personaEffectiveHost"),
+  purposeSpaceHost: document.querySelector("#purposeSpaceHost"),
+  reviewMetaHost: document.querySelector('[data-compose="review-meta"]'),
+  reviewFormHost: document.querySelector("#reviewFormHost"),
+  maintenanceDiagnosticsHost: document.querySelector('[data-compose="maintenance-diagnostics"]'),
+  maintenanceDebugHost: document.querySelector('[data-compose="maintenance-debug"]'),
+  maintenanceBackupHost: document.querySelector('[data-compose="maintenance-backup"]'),
+  connectionsRefreshButton: document.querySelector("#connectionsRefreshButton"),
+  connectionsContext: document.querySelector("#connectionsContext"),
+  connectionDetailTitle: document.querySelector("#connectionDetailTitle"),
+  connectionDetailError: document.querySelector("#connectionDetailError"),
+  connectionDetailBody: document.querySelector("#connectionDetailBody"),
+  connectionDetailActions: document.querySelector("#connectionDetailActions"),
+  activityContextNote: document.querySelector("#activityContextNote"),
+  activityDetailContext: document.querySelector("#activityDetailContext"),
+  activityDetailError: document.querySelector("#activityDetailError"),
+  activityDetailBody: document.querySelector("#activityDetailBody"),
+  activityDetailBackButton: document.querySelector("#activityDetailBackButton"),
+  objectKind: document.querySelector("#objectKind"),
+  objectQuery: document.querySelector("#objectQuery"),
+  objectSearchButton: document.querySelector("#objectSearchButton"),
+  objectError: document.querySelector("#objectError"),
+  objectRetryButton: document.querySelector("#objectRetryButton"),
+  objectRetryHint: document.querySelector("#objectRetryHint"),
+  objectList: document.querySelector("#objectList"),
+  objectEmpty: document.querySelector("#objectEmpty"),
+  objectPageInfo: document.querySelector("#objectPageInfo"),
+  objectPrevButton: document.querySelector("#objectPrevButton"),
+  objectNextButton: document.querySelector("#objectNextButton"),
+  objectResetButton: document.querySelector("#objectResetButton"),
+  objectDetailTitle: document.querySelector("#objectDetailTitle"),
+  objectDetailMeta: document.querySelector("#objectDetailMeta"),
+  objectDetailError: document.querySelector("#objectDetailError"),
+  objectDetailKindRow: document.querySelector("#objectDetailKindRow"),
+  contextError: document.querySelector("#contextError"),
+  contextRetryButton: document.querySelector("#contextRetryButton"),
+  contextRetryHint: document.querySelector("#contextRetryHint"),
+  contextList: document.querySelector("#contextList"),
+  contextEmpty: document.querySelector("#contextEmpty"),
+  contextPageInfo: document.querySelector("#contextPageInfo"),
+  contextPrevButton: document.querySelector("#contextPrevButton"),
+  contextNextButton: document.querySelector("#contextNextButton"),
+  contextResetButton: document.querySelector("#contextResetButton"),
+  selectedContextPanel: document.querySelector("#selectedContextPanel"),
+  selectedContextSummary: document.querySelector("#selectedContextSummary"),
+  selectedContextScope: document.querySelector("#selectedContextScope"),
+  viewContextActivityButton: document.querySelector("#viewContextActivityButton"),
+  openContextMemoryButton: document.querySelector("#openContextMemoryButton"),
+  clearContextButton: document.querySelector("#clearContextButton"),
+  memoryTargetNote: document.querySelector("#memoryTargetNote"),
+  purposeTitle: document.querySelector("#purposeTitle"),
+  purposeDescription: document.querySelector("#purposeDescription"),
+  purposeContext: document.querySelector("#purposeContext"),
+  purposeNav: document.querySelector("#purposeNav"),
+  reviewVersion: document.querySelector("#reviewVersion"),
+  reviewDraftState: document.querySelector("#reviewDraftState"),
+  reviewError: document.querySelector("#reviewError"),
+  reviewSummaryText: document.querySelector("#reviewSummaryText"),
+  reviewDiff: document.querySelector("#reviewDiff"),
+  reviewSecretNote: document.querySelector("#reviewSecretNote"),
+  reviewConflictPanel: document.querySelector("#reviewConflictPanel"),
+  reviewConflictHint: document.querySelector("#reviewConflictHint"),
+  reviewConflictList: document.querySelector("#reviewConflictList"),
+  reviewConflictApplyButton: document.querySelector("#reviewConflictApplyButton"),
+  reviewConflictRefreshButton: document.querySelector("#reviewConflictRefreshButton"),
+  diagnosticsRefreshButton: document.querySelector("#diagnosticsRefreshButton"),
+  settingsGroupNav: document.querySelector(".settings-group-nav"),
+  settingsSectionLabel: document.querySelector(".settings-section-label"),
+};
+
+const REVIEW_SECRET_PATHS = new Set([
+  "ai.apiKey",
+  "webSearch.apiKey",
+  "qq.secret",
+  "onebot.token",
+]);
+
+const SECRET_PATH_PATTERN = /(apikey|api_key|secret|token|cookie|password)/i;
+const MASKED_VALUE = "（写保护字段：不以明文显示）";
+
+const PURPOSE_META = {
+  persona: {
+    title: "人格",
+    description: "当前人格快照、名称与来源；人格包内容不在网页编辑，避免猜测未返回的覆盖。",
+    context: "正在编辑：人格名称与当前人格快照",
+  },
+  model: {
+    title: "模型与工具",
+    description: "AI 服务、模型、推理强度、联网搜索与工具调用上限；密钥留空表示不更改。",
+    context: "正在编辑：模型、搜索与工具字段",
+  },
+  interaction: {
+    title: "互动方式",
+    description: "长期记忆、表情阈值、输入与打字延迟、主动离开、主动回访与行为策略。",
+    context: "正在编辑：互动与自动行为字段",
+  },
+  space: {
+    title: "空间与媒体",
+    description: "QQ 空间登录与发布、评论轮询、定时空间，以及素材库与表情库操作。",
+    context: "正在编辑：空间与素材字段和操作",
+  },
+};
+
+// 字段集的归属只按 legend 匹配一次；未知字段集不会被静默隐藏，而是回到“核对”页提示。
+const FIELDSET_PURPOSE_RULES = [
+  ["人格", "persona"],
+  ["AI 服务", "model"],
+  ["联网搜索", "model"],
+  ["工具调用", "model"],
+  ["长期记忆", "interaction"],
+  ["表情库", "interaction"],
+  ["输入前延迟", "interaction"],
+  ["打字延迟", "interaction"],
+  ["主动离开聊天", "interaction"],
+  ["主动回访", "interaction"],
+  ["行为策略", "interaction"],
+  ["QQ 官方", "connection"],
+  ["OneBot", "connection"],
+  ["Bridge 平台实例", "connection"],
+  ["Bridge 实例", "connection"],
+  ["运行与显示", "connection"],
+  ["QQ 空间", "space"],
+  ["空间评论", "space"],
+  ["定时空间", "space"],
+];
+
+const taskState = {
+  route: null,
+  routeSerial: 0,
+  composed: false,
+  objects: {
+    kind: "person",
+    query: "",
+    items: [],
+    applied: null,
+    nextCursor: null,
+    cursors: [],
+    cursor: null,
+    pageIndex: 0,
+    pending: false,
+    seq: 0,
+    lastFailure: null,
+    loadedAt: 0,
+  },
+  objectSelected: null,
+  objectDetail: {
+    kind: "",
+    objectId: "",
+    contexts: [],
+    nextCursor: null,
+    cursors: [],
+    cursor: null,
+    pageIndex: 0,
+    pending: false,
+    seq: 0,
+    lastFailure: null,
+  },
+  selectedContext: null,
+  activityDetail: {
+    recordId: "",
+    seq: 0,
+    pending: false,
+    payload: null,
+    error: "",
+  },
+  activityReturn: null,
+  personaEffective: { loading: false, seq: 0, payload: null, error: "" },
+  reviewConflict: null,
+  reviewChoices: {},
+  reviewFocusPath: "",
+  runLoaded: false,
+  bootPending: false,
+  memoryTarget: null,
+  pendingRestore: null,
 };
 
 function storeConsoleToken(token) {
@@ -1588,6 +1791,15 @@ function createBridgeStatusRow(row) {
     line.textContent = `${capability.line} · 证据 ${capability.evidenceText}`;
     card.append(line);
   }
+  const detailLink = document.createElement("a");
+  detailLink.className = "small-button";
+  detailLink.href = buildPath({
+    root: "run",
+    page: "run-connection-detail",
+    params: { connectionId: row.instanceId },
+  });
+  detailLink.textContent = "查看详情";
+  card.append(detailLink);
   if (row.managementAvailable) {
     const actions = document.createElement("div");
     actions.className = "action-row";
@@ -1707,6 +1919,7 @@ function renderBridgeStatus() {
       : "尚未读取运行状态。",
   );
   renderOverviewProblems();
+  syncTaskViewsFromBridgeStatus();
 }
 
 async function runBridgeAction(instanceId, action) {
@@ -2315,8 +2528,19 @@ function applySettingsGroup(group, { focus = false } = {}) {
     }
     tab.setAttribute?.("aria-selected", active ? "true" : "false");
   }
-  for (const fieldset of document.querySelectorAll("[data-settings-group]")) {
-    fieldset.hidden = fieldset.dataset?.settingsGroup !== key;
+  // 任务页按用途显示字段集；旧的分组 tab 只保留状态，不再直接控制 hidden，
+  // 否则会把“用途编辑”里应显示的字段一起藏掉。在核对页（全部字段）仍让
+  // 分组 tab 只作为分区过滤，便于逐段检查；高级设置与无分组字段始终显示。
+  const form = elements.configForm;
+  if (
+    form &&
+    taskElements.reviewFormHost &&
+    form.parentElement === taskElements.reviewFormHost
+  ) {
+    for (const fieldset of form.querySelectorAll("fieldset")) {
+      const fieldGroup = fieldset.dataset?.settingsGroup;
+      fieldset.hidden = Boolean(fieldGroup) && fieldGroup !== key;
+    }
   }
   setNodeText(elements.settingsGroupHint, SETTINGS_GROUPS[key].hint);
   if (focus) {
@@ -2328,13 +2552,32 @@ function applySettingsGroup(group, { focus = false } = {}) {
 }
 
 function activateSettingsSearchResult(item) {
-  if (item.group === "advanced") {
-    const advanced = document.querySelector("#settingsAdvanced");
-    if (advanced) advanced.open = true;
-  } else {
-    applySettingsGroup(item.group);
+  const node = document.getElementById(item.id);
+  const fieldset =
+    node && typeof node.closest === "function" ? node.closest("fieldset") : null;
+  const purpose = fieldset?.dataset.purpose ?? "";
+  const target =
+    purpose === "connection"
+      ? "#/run/connections/config"
+      : ROBOT_PURPOSES.includes(purpose)
+        ? `#/robot/${purpose}`
+        : purpose
+          ? "#/robot/review"
+          : "";
+  const current = buildPath(parseRoute(window.location.hash || "#/run"));
+  const jump = () => {
+    if (item.group === "advanced") {
+      const advanced = document.querySelector("#settingsAdvanced");
+      if (advanced) advanced.open = true;
+    }
+    goToSection(`#${item.id}`, true);
+  };
+  if (target && target !== current) {
+    routeTo(target);
+    setTimeout(jump, 0);
+    return;
   }
-  goToSection(`#${item.id}`, true);
+  jump();
 }
 
 function renderSettingsSearch(query) {
@@ -2393,6 +2636,8 @@ function renderSettingsDraftState() {
   if (elements.discardConfigButton) {
     elements.discardConfigButton.disabled = !(state.settingsDirty && !state.settingsLocked);
   }
+  renderPurposeDraftBanner();
+  renderReviewPanel();
 }
 
 function discardSettingsDraft() {
@@ -2406,7 +2651,10 @@ function discardSettingsDraft() {
     return;
   }
   fillConfigForm(state.settingsBaseline);
+  state.settingsDraftBaseline = state.settingsBaseline;
   state.settingsDirty = false;
+  taskState.reviewConflict = null;
+  taskState.reviewChoices = {};
   setNodeText(elements.configSaveState, "已放弃草稿，恢复为上次读取的配置");
   renderSettingsDraftState();
   applySettingsGroup(state.settingsGroup);
@@ -2526,17 +2774,22 @@ function markSettingsDirty() {
   renderSettingsDraftState();
 }
 
-function applySettingsPayload(payload) {
+function applySettingsPayload(payload, { preserveDraft = false } = {}) {
   const data = isPlainObject(payload) ? payload : {};
   if (typeof data.version === "number" || (typeof data.version === "string" && data.version.trim())) {
     state.settingsVersion = data.version;
   }
   if (isPlainObject(data.config)) {
+    const keepDraft = preserveDraft && state.settingsDirty;
     state.config = data.config;
     state.settingsBaseline = normalizeBridgeBaseline(data.config);
     state.configLoaded = true;
-    fillConfigForm(data.config);
-    state.settingsDirty = false;
+    if (!keepDraft) {
+      fillConfigForm(data.config);
+      state.settingsDirty = false;
+      taskState.reviewConflict = null;
+      taskState.reviewChoices = {};
+    }
   }
   state.settingsMetadata = normalizeMetadata(data.metadata ?? state.settingsMetadata);
   state.settingsPresets = isPlainObject(data.presets) ? data.presets : {};
@@ -2556,12 +2809,12 @@ async function patchSettings(patch, { successMessage = "设置已保存" } = {})
     method: "PATCH",
     body: { expectedVersion: state.settingsVersion, patch },
   });
-  applySettingsPayload(response);
+  applySettingsPayload(response, { preserveDraft: true });
   if (successMessage) showToast(successMessage);
   return response;
 }
 
-async function saveSettings() {
+async function saveSettings(options = {}) {
   if (!state.token) {
     showTokenProblem();
     showToast("需要有效的控制台 token。", "error");
@@ -2572,6 +2825,15 @@ async function saveSettings() {
   if (state.settingsVersion === null) await loadSettings();
   if (state.settingsVersion === null) {
     setInlineError(elements.configError, "无法读取当前配置版本，未提交修改。");
+    return;
+  }
+  if (taskState.reviewConflict?.entries?.length) {
+    const message =
+      "还有未解决的配置冲突：原草稿已保留，请在「机器人 → 核对并保存」逐字段选择后再保存。";
+    setInlineError(elements.configError, message);
+    setNodeText(elements.configSaveState, "存在未解决的冲突");
+    showToast(message, "error");
+    routeTo("#/robot/review");
     return;
   }
 
@@ -2615,6 +2877,9 @@ async function saveSettings() {
       loadQzoneCommentsStatus(),
       loadBridgeStatus(),
     ]);
+    if (taskState.route?.page === "run-connection-config") {
+      routeTo("#/run/connections");
+    }
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
       try {
@@ -2635,21 +2900,48 @@ async function saveSettings() {
         state.settingsPresets = isPlainObject(fresh?.presets)
           ? fresh.presets
           : state.settingsPresets;
+        const entries = conflictEntries(state.settingsBaseline, nextConfig);
+        taskState.reviewConflict = entries.length ? { entries } : null;
+        taskState.reviewChoices = {};
         renderSettingsMeta();
         renderPresetPreview();
         renderSettingsDraftState();
+        renderReviewPanel();
+        if (!entries.length && options?.conflictRetry !== true) {
+          setNodeText(
+            elements.configSaveState,
+            "服务端已更新其他字段；已刷新基线，正在按新基线重试一次",
+          );
+          await saveSettings({ conflictRetry: true });
+          return;
+        }
+        if (entries.length) {
+          setNodeText(
+            elements.configSaveState,
+            `冲突：草稿保留，${entries.length} 个字段等待逐项选择`,
+          );
+          setInlineError(
+            elements.configError,
+            "配置已被其他页面修改（409）。原始基线与你的草稿都已保留，服务端最新值没有覆盖草稿；请逐字段选择「保留我的」或「采用新的」，未改字段会保留服务端最新值。",
+          );
+          showToast("保存冲突；请在核对页逐字段选择后再次保存。", "error");
+          routeTo("#/robot/review");
+          return;
+        }
+        setNodeText(
+          elements.configSaveState,
+          "服务端已更新无关字段；草稿未变，请再次保存",
+        );
+        showToast("服务端已更新其他字段；草稿未覆盖，请再次保存。", "error");
+        routeTo("#/robot/review");
       } catch (refreshError) {
+        setNodeText(elements.configSaveState, "冲突：无法读取最新配置");
         setInlineError(
           elements.configError,
           `保存冲突后读取最新配置失败：${getErrorMessage(refreshError)}`,
         );
+        showToast("保存冲突；读取最新配置失败，未自动覆盖草稿。", "error");
       }
-      setNodeText(elements.configSaveState, "冲突：草稿保留，未自动覆盖");
-      setInlineError(
-        elements.configError,
-        "配置已被其他页面修改（409）。你的未保存草稿已保留，页面没有用服务端版本覆盖它；请对照版本号与字段人工确认后再保存。",
-      );
-      showToast("保存冲突；草稿保留，请人工确认后重试。", "error");
     } else {
       setNodeText(elements.configSaveState, "保存失败");
       setInlineError(elements.configError, getErrorMessage(error));
@@ -3066,6 +3358,20 @@ function renderLedgerRow(item) {
     cell.textContent = value;
     row.append(cell);
   }
+  const detailCell = document.createElement("td");
+  const recordId = data.recordId ?? data.id ?? "";
+  if (recordId) {
+    const detailButton = document.createElement("button");
+    detailButton.type = "button";
+    detailButton.className = "small-button";
+    detailButton.dataset.recordId = String(recordId);
+    detailButton.textContent = "查看详情";
+    detailButton.addEventListener("click", () => openActivityDetail(String(recordId)));
+    detailCell.append(detailButton);
+  } else {
+    detailCell.textContent = "—";
+  }
+  row.append(detailCell);
   return row;
 }
 
@@ -3169,10 +3475,8 @@ function ledgerIntent(kind) {
 
 async function loadLedger(kind = "refresh", { notify = false } = {}) {
   if (!state.token) return false;
-  if (state.ledger.pending) {
-    if (notify) showToast("上一页记录请求还在进行，请稍候。");
-    return false;
-  }
+  // 仅新条件查询可以打断旧请求；同页操作仍须阻止重复事件。
+  if (state.ledger.pending && kind !== "new") return false;
   const intent = typeof kind === "object" && kind !== null ? kind : ledgerIntent(kind);
   if (!intent) return false;
   const seq = state.ledger.seq + 1;
@@ -5034,6 +5338,13 @@ function focusTarget(node, announce = false) {
 
 function goToSection(selector, announce = false) {
   if (!selector) return false;
+  const routed =
+    typeof routeForSection === "function" ? routeForSection(selector) : "";
+  if (routed) {
+    routeTo(routed);
+    if (announce) showToast("已定位到对应区域。");
+    return true;
+  }
   const node = document.querySelector(selector);
   if (!node) return false;
   if (typeof node.closest === "function") {
@@ -5054,7 +5365,8 @@ function goToSection(selector, announce = false) {
 
 function goToView(name, section = "") {
   if (!name) return;
-  activateView(name);
+  const path = typeof legacyViewToPath === "function" ? legacyViewToPath(name) : "";
+  routeTo(path || "#/run");
   if (section) goToSection(section, true);
 }
 
@@ -5119,42 +5431,1770 @@ function handleDrawerKeydown(event) {
 }
 
 function activateView(name) {
-  if (!viewTitles[name]) return;
+  const path = typeof legacyViewToPath === "function" ? legacyViewToPath(name) : "";
+  if (path) routeTo(path);
+}
+
+// ---------- 任务架构：四根、子路由与页面装载 ----------
+
+const ROOT_KEYS = ["run", "objects", "robot", "maintenance"];
+
+function taskPage(key) {
+  return document.querySelector(`[data-task-page="${key}"]`);
+}
+
+function insertAfter(node, anchor) {
+  if (!node || !anchor) return;
+  const parent = anchor.parentElement;
+  if (typeof anchor.after === "function") {
+    anchor.after(node);
+    return;
+  }
+  if (parent && typeof parent.insertBefore === "function") {
+    parent.insertBefore(node, anchor.nextSibling ?? null);
+    return;
+  }
+  if (parent) parent.append(node);
+}
+
+function takeActionRow(host, ...buttons) {
+  if (!host) return null;
+  const row = document.createElement("div");
+  row.className = "action-row";
+  const parent = host.parentElement;
+  if (typeof host.before === "function") {
+    host.before(row);
+  } else if (parent && typeof parent.insertBefore === "function") {
+    parent.insertBefore(row, host);
+  } else if (parent) {
+    parent.append(row);
+  }
+  for (const button of buttons) {
+    if (button) row.append(button);
+  }
+  return row;
+}
+
+function fieldsetPurpose(fieldset) {
+  const legend = fieldset.querySelector("legend");
+  const text = `${legend?.textContent ?? ""} ${fieldset.id ?? ""}`;
+  for (const [keyword, purpose] of FIELDSET_PURPOSE_RULES) {
+    if (text.includes(keyword)) return purpose;
+  }
+  return "";
+}
+
+function composeTaskPages() {
+  if (taskState.composed) return;
+  taskState.composed = true;
+  const hostFor = (name) => document.querySelector(`[data-compose="${name}"]`);
+  const moveChildren = (from, to) => {
+    if (!from || !to) return;
+    for (const child of [...from.children]) to.append(child);
+  };
+  const headingOf = (view) => (view ? view.querySelector(".view-heading") : null);
+  const dropView = (id) => document.querySelector(`#${id}`)?.remove();
+
+  const overview = document.querySelector("#view-overview");
+  const summaryHost = hostFor("run-summary");
+  if (overview && summaryHost) {
+    const heading = headingOf(overview);
+    const refresh = heading?.querySelector("#refreshOverviewButton");
+    takeActionRow(summaryHost, refresh);
+    heading?.remove();
+    moveChildren(overview, summaryHost);
+    dropView("view-overview");
+  }
+
+  const ledger = document.querySelector("#view-ledger");
+  const activityHost = hostFor("run-activity");
+  if (ledger && activityHost) {
+    const heading = headingOf(ledger);
+    const refresh = heading?.querySelector("#ledgerRefreshButton");
+    takeActionRow(activityHost, refresh);
+    heading?.remove();
+    moveChildren(ledger, activityHost);
+    dropView("view-ledger");
+  }
+
+  const bridgePanel = document.querySelector("#bridgePanel");
+  if (bridgePanel && taskElements.runConnectionsHost) {
+    taskElements.runConnectionsHost.append(bridgePanel);
+  }
+
+  const identities = document.querySelector("#view-identities");
+  if (identities && taskElements.objectsLegacyHost) {
+    moveChildren(identities, taskElements.objectsLegacyHost);
+    dropView("view-identities");
+  }
+
+  const spaceOps = document.createElement("section");
+  spaceOps.className = "console-panel space-ops";
+  spaceOps.id = "spaceOpsPanel";
+  const spaceTitle = document.createElement("h3");
+  spaceTitle.textContent = "空间登录、发布与素材";
+  spaceOps.append(spaceTitle);
+
+  const groups = document.querySelector("#view-groups");
+  if (groups) {
+    const groupPanel = groups.querySelector(".console-panel");
+    if (groupPanel && taskElements.objectsLegacyHost) {
+      taskElements.objectsLegacyHost.append(groupPanel);
+    }
+    const loginRow = document.createElement("div");
+    loginRow.className = "action-row";
+    const loginButton = groups.querySelector("#qzoneLoginButton");
+    if (loginButton) loginRow.append(loginButton);
+    if (loginRow.childElementCount) spaceOps.append(loginRow);
+    const spaceGrid = groups.querySelector(".space-grid");
+    if (spaceGrid) spaceOps.append(spaceGrid);
+    const loginState = groups.querySelector("#qzoneLoginState");
+    if (loginState) spaceOps.append(loginState);
+    const qzoneResult = groups.querySelector("#qzoneResult");
+    if (qzoneResult) spaceOps.append(qzoneResult);
+    dropView("view-groups");
+  }
+
+  const extensions = document.querySelector("#view-extensions");
+  if (extensions) {
+    const heading = headingOf(extensions);
+    const refresh = heading?.querySelector("#refreshStickersButton");
+    const refreshRow = document.createElement("div");
+    refreshRow.className = "action-row";
+    if (refresh) refreshRow.append(refresh);
+    if (refreshRow.childElementCount) spaceOps.append(refreshRow);
+    heading?.remove();
+    moveChildren(extensions, spaceOps);
+    dropView("view-extensions");
+  }
+  if (taskElements.purposeSpaceHost) taskElements.purposeSpaceHost.append(spaceOps);
+
+  const memories = document.querySelector("#view-memories");
+  if (memories && taskElements.objectsMemoryHost) {
+    const heading = headingOf(memories);
+    const refresh = heading?.querySelector("#refreshMemoriesButton");
+    takeActionRow(taskElements.objectsMemoryHost, refresh);
+    heading?.remove();
+    moveChildren(memories, taskElements.objectsMemoryHost);
+    dropView("view-memories");
+  }
+
+  const persona = document.querySelector("#view-persona");
+  if (persona && taskElements.personaEffectiveHost) {
+    const legacy = document.createElement("section");
+    legacy.className = "console-panel";
+    legacy.id = "personaLegacyHost";
+    const legacyTitle = document.createElement("h3");
+    legacyTitle.textContent = "人格来源（旧只读视图）";
+    legacy.append(legacyTitle);
+    moveChildren(persona, legacy);
+    insertAfter(legacy, taskElements.personaEffectiveHost);
+    dropView("view-persona");
+  }
+
+  const settings = document.querySelector("#view-settings");
+  if (settings) {
+    const form = settings.querySelector("#configForm");
+    const meta = settings.querySelector("#settingsMetaSection");
+    const presetButton = document.querySelector("#applyPresetButton");
+    const preset =
+      presetButton && typeof presetButton.closest === "function"
+        ? presetButton.closest("section.console-panel")
+        : null;
+    const debugPanel = settings.querySelector("#debugPanel");
+    const settingsHeading = headingOf(settings);
+    const settingsNav = settings.querySelector(".section-nav");
+    const notices = [
+      settings.querySelector("#configError"),
+      settings.querySelector("#debugLockNote"),
+      settings.querySelector("#reconnectNotice"),
+    ];
+    if (form) {
+      for (const notice of notices) if (notice) form.prepend(notice);
+      form.querySelectorAll("fieldset").forEach((fieldset) => {
+        fieldset.dataset.purpose = fieldsetPurpose(fieldset);
+      });
+    }
+    const reviewMetaHost = hostFor("review-meta");
+    if (reviewMetaHost) {
+      if (settingsHeading) reviewMetaHost.prepend(settingsHeading);
+      if (meta) reviewMetaHost.append(meta);
+      if (preset) reviewMetaHost.append(preset);
+    }
+    if (debugPanel && taskElements.maintenanceDebugHost) {
+      taskElements.maintenanceDebugHost.append(debugPanel);
+    }
+    if (form && taskElements.reviewFormHost) taskElements.reviewFormHost.append(form);
+    settingsNav?.remove();
+    dropView("view-settings");
+  }
+
+  const diagnostics = document.querySelector("#view-diagnostics");
+  if (diagnostics) {
+    const statusSection = diagnostics.querySelector("#diagnosticsStatusSection");
+    const backupSection = diagnostics.querySelector("#backupSection");
+    const backupVerify = diagnostics.querySelector("#backupVerifyGroup");
+    if (statusSection) taskElements.maintenanceDiagnosticsHost?.append(statusSection);
+    if (backupSection) taskElements.maintenanceBackupHost?.append(backupSection);
+    if (backupVerify) taskElements.maintenanceBackupHost?.append(backupVerify);
+    dropView("view-diagnostics");
+  }
+}
+
+function placeConfigForm(route) {
+  const form = elements.configForm;
+  if (!form || !route) return;
+  let host = null;
+  let purpose = "";
+  let showAll = false;
+  if (route.page === "run-connection-config") {
+    host = taskElements.connectionConfigFormHost;
+    purpose = "connection";
+  } else if (route.page === "robot-editor") {
+    host = taskElements.purposeConfigFormHost;
+    purpose = String(route.params?.purpose ?? "");
+  } else if (route.page === "robot-review") {
+    host = taskElements.reviewFormHost;
+    showAll = true;
+  }
+  if (!host) return;
+  if (form.parentElement !== host) host.append(form);
+  for (const fieldset of form.querySelectorAll("fieldset")) {
+    if (!fieldset.dataset.purpose) {
+      fieldset.dataset.purpose = fieldsetPurpose(fieldset);
+    }
+    fieldset.hidden = showAll ? false : fieldset.dataset.purpose !== purpose;
+  }
+  if (taskElements.settingsGroupNav) {
+    taskElements.settingsGroupNav.hidden = !showAll;
+  }
+  if (taskElements.settingsSectionLabel) {
+    taskElements.settingsSectionLabel.hidden = !showAll;
+  }
+  if (elements.settingsGroupHint) {
+    elements.settingsGroupHint.hidden = !showAll;
+  }
+  if (showAll) applySettingsGroup(state.settingsGroup);
+}
+
+function routeTo(path, { replace = false } = {}) {
+  const target = path || "#/run";
+  if (window.location.hash === target) {
+    applyRoute();
+    return;
+  }
+  if (replace) {
+    window.history.replaceState(null, "", target);
+    applyRoute();
+  } else {
+    window.location.hash = target;
+  }
+}
+
+function focusPageHeading(root) {
+  const heading = root?.querySelector(".view-heading h2");
+  if (!heading || typeof heading.focus !== "function") return;
+  heading.setAttribute("tabindex", "-1");
+  heading.focus({ preventScroll: true });
+}
+
+function restorePagePosition(route) {
+  const restore = taskState.pendingRestore;
+  if (!restore || restore.page !== route.page) return;
+  taskState.pendingRestore = null;
+  const root = taskElements.roots[route.root];
+  const run = () => {
+    if (root) root.scrollTop = restore.scrollTop ?? 0;
+    if (restore.focusId) {
+      const target = [...document.querySelectorAll("[data-record-id],[data-object-id]")].find(
+        (node) =>
+          node.dataset.recordId === restore.focusId ||
+          node.dataset.objectId === restore.focusId,
+      );
+      if (target && typeof target.focus === "function") {
+        target.focus({ preventScroll: true });
+      }
+    }
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+  else run();
+}
+
+const SUBNAV_BY_PAGE = {
+  run: "/run",
+  "run-connections": "/run/connections",
+  "run-connection-config": "/run/connections",
+  "run-connection-detail": "/run/connections",
+  "run-activity": "/run/activity",
+  "run-activity-detail": "/run/activity",
+  "objects-directory": "/objects",
+  "objects-detail": "/objects",
+  "objects-memory": "/objects/memory",
+  "robot-directory": "/robot",
+  "robot-editor": "",
+  "robot-review": "/robot/review",
+  "maintenance-directory": "/maintenance",
+  "maintenance-diagnostics": "/maintenance",
+  "maintenance-debug": "/maintenance",
+  "maintenance-backup": "/maintenance/backup",
+};
+
+function syncTaskSubnav(route) {
+  const activePath = SUBNAV_BY_PAGE[route.page] ?? "";
+  for (const link of document.querySelectorAll(".task-subnav-link[data-route]")) {
+    const active = Boolean(activePath) && link.dataset.route === activePath;
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+}
+
+function applyRoute() {
+  const raw = window.location.hash || "#/run";
+  const route = parseRoute(raw);
+  const canonical = buildPath(route);
+  if (raw !== canonical) {
+    window.history.replaceState(null, "", canonical);
+  }
   if (drawerIsOpen()) closeDrawer({ restoreFocus: false });
-  for (const button of document.querySelectorAll("[data-view]")) {
-    const active = button.dataset.view === name;
+  taskState.route = route;
+  taskState.routeSerial += 1;
+  const root = taskElements.roots[route.root];
+  if (!root) return;
+  for (const page of taskElements.pages) {
+    const active = page.dataset.taskPage === route.page;
+    page.hidden = !active;
+    page.classList.toggle("is-active", active);
+  }
+  for (const key of ROOT_KEYS) {
+    const node = taskElements.roots[key];
+    if (!node) continue;
+    const active = key === route.root;
+    node.hidden = !active;
+    node.classList.toggle("is-active", active);
+    const button = document.querySelector(`#nav-${key}`);
+    if (!button) continue;
     button.classList.toggle("is-active", active);
-    if (active) {
-      button.setAttribute("aria-current", "page");
-    } else {
-      button.removeAttribute("aria-current");
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  const title = PAGE_TITLES[route.page] ?? ROOT_TITLES[route.root];
+  setNodeText(elements.viewTitle, title);
+  document.title = `${title} · bot-clotho 本地控制台`;
+  syncTaskSubnav(route);
+  placeConfigForm(route);
+  loadPageData(route);
+  restorePagePosition(route);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => focusPageHeading(root));
+  } else {
+    focusPageHeading(root);
+  }
+}
+
+function loadPageData(route) {
+  if (taskState.bootPending) return;
+  if (!state.token || state.authInvalid) return;
+  switch (route.page) {
+    case "run":
+      if (!state.statusUpdatedAt) loadStatus();
+      if (!taskState.runLoaded) {
+        taskState.runLoaded = true;
+        loadRuntime();
+      }
+      break;
+    case "run-connections":
+      loadBridgeStatus();
+      break;
+    case "run-connection-config":
+      if (!state.configLoaded) loadSettings();
+      loadBridgeStatus();
+      break;
+    case "run-connection-detail":
+      if (!state.bridgeStatus) loadBridgeStatus();
+      renderConnectionDetail(String(route.params?.connectionId ?? ""));
+      break;
+    case "run-activity":
+      updateActivityContextNote();
+      if (!state.ledger.lastLoadedAt && !state.ledger.pending) loadLedger("new");
+      break;
+    case "run-activity-detail":
+      loadActivityDetail(String(route.params?.recordId ?? ""));
+      break;
+    case "objects-directory":
+      if (!state.token || taskState.objects.loadedAt) break;
+      loadConsole();
+      loadObjects("new");
+      break;
+    case "objects-detail":
+      loadConsole();
+      ensureObjectDetail(
+        String(route.params?.kind ?? ""),
+        String(route.params?.objectId ?? ""),
+      );
+      break;
+    case "objects-memory":
+      prepareMemoryTarget();
+      break;
+    case "robot-directory":
+      break;
+    case "robot-editor":
+      renderPurposePage(String(route.params?.purpose ?? ""));
+      break;
+    case "robot-review":
+      if (!state.configLoaded) loadSettings();
+      renderReviewPanel();
+      break;
+    case "maintenance-diagnostics":
+      loadDiagnosticsPage();
+      break;
+    case "maintenance-debug":
+      if (!state.debugLoadedAt) loadDebugStatus();
+      break;
+    case "maintenance-backup":
+      loadBackups();
+      break;
+    default:
+      break;
+  }
+}
+
+function renderConnectionsContext() {
+  const host = taskElements.connectionsContext;
+  if (!host) return;
+  const view = bridgeStatusView(state.bridgeStatus);
+  if (!view.available) {
+    setNodeText(host, `连接接口不可用：${view.globalError || "服务端未返回运行状态"}`);
+    return;
+  }
+  const rows = Array.isArray(view.rows) ? view.rows : [];
+  const running = rows.filter((row) => row.running).length;
+  const ready = rows.filter((row) => row.ready).length;
+  setNodeText(
+    host,
+    `已返回 ${rows.length} 个实例：运行 ${running} 个，就绪 ${ready} 个。配置、运行与核验分开；保存配置不等于启用或启动。` +
+      (view.requiresRestart ? " 配置变更需要重启后生效。" : ""),
+  );
+}
+
+function savedExpectedAccountId(instanceId) {
+  const bridges = state.settingsBaseline?.bridges ?? state.config?.bridges ?? {};
+  const instances = Array.isArray(bridges.instances) ? bridges.instances : [];
+  const found = instances.find((instance) => instance.instanceId === instanceId);
+  return (
+    found?.verification?.expectedAccountId ??
+    found?.accountBinding?.botAccountId ??
+    ""
+  );
+}
+
+function factLine(term, value) {
+  const line = document.createElement("p");
+  line.className = "bridge-fact";
+  const strong = document.createElement("strong");
+  strong.textContent = `${term}：`;
+  const span = document.createElement("span");
+  span.textContent = value;
+  line.append(strong, span);
+  return line;
+}
+
+function renderConnectionDetail(instanceId) {
+  const body = taskElements.connectionDetailBody;
+  if (!body) return;
+  body.replaceChildren();
+  setInlineError(taskElements.connectionDetailError, "");
+  const view = bridgeStatusView(state.bridgeStatus);
+  const row = (view.rows ?? []).find((item) => item.instanceId === instanceId);
+  setNodeText(
+    taskElements.connectionDetailTitle,
+    instanceId ? `实例 ${instanceId}` : "未指定实例",
+  );
+  if (!instanceId) {
+    setInlineError(taskElements.connectionDetailError, "缺少实例 ID，无法查看详情。");
+    return;
+  }
+  if (!view.available) {
+    setInlineError(
+      taskElements.connectionDetailError,
+      `连接运行状态不可用：${view.globalError || "未返回可用状态"}`,
+    );
+  }
+  if (!row) {
+    body.append(
+      factLine("实例", instanceId),
+      factLine("运行状态", view.available ? "服务端未返回该实例" : "未知（状态不可用）"),
+      factLine("说明", "配置中的声明不等于已启用；保存后需按启动动作单独确认。"),
+    );
+    return;
+  }
+  const connected =
+    row.transportConnected === true
+      ? "已连接"
+      : row.transportConnected === false
+        ? "未连接"
+        : "未知（服务端未返回）";
+  const ready = row.ready === true ? "已就绪" : row.running ? "运行中，未就绪" : "未运行";
+  const verified = row.accountMismatch
+    ? `不一致（期望 ${row.expectedId || "未设置"}，实际 ${row.observedId || "未知"}）`
+    : row.accountVerified === true
+      ? "已核验"
+      : row.accountVerification
+        ? safeServerText(String(row.accountVerification))
+        : "未知";
+  body.append(
+    factLine("平台模块", `${row.moduleId || "未声明"}（${row.label || "未返回显示名"}）`),
+    factLine("配置声明", row.declaredEnabled ? "声明启用" : "声明关闭（默认）"),
+    factLine("连接", connected),
+    factLine("账号核验", verified),
+    factLine("运行状态", ready),
+    factLine("当前 owner", row.owner || "未知"),
+    factLine("服务端状态", row.state || "未返回"),
+    factLine("防重复 fencing", row.fenced ? "已 fencing" : "未返回"),
+  );
+  if (row.errorText) {
+    const errorLine = document.createElement("p");
+    errorLine.className = "field-note is-danger";
+    errorLine.textContent = `最后错误：${safeServerText(row.errorText)}`;
+    body.append(errorLine);
+  }
+  for (const line of row.capabilityLines ?? []) {
+    body.append(
+      factLine("能力", `${line} · 证据 ${safeServerText(line.evidenceText ?? "")}`),
+    );
+  }
+  const outcome = bridgeActionResults.get(instanceId);
+  if (outcome?.message) {
+    const feedback = document.createElement("p");
+    feedback.className = `field-note${outcome.tone === "danger" ? " is-danger" : ""}`;
+    feedback.setAttribute("role", "status");
+    feedback.textContent = outcome.message;
+    body.append(feedback);
+  }
+  const actions = taskElements.connectionDetailActions;
+  if (actions) {
+    actions.replaceChildren();
+    const start = document.createElement("button");
+    start.type = "button";
+    start.className = "secondary-button";
+    start.textContent = "启动";
+    start.disabled = Boolean(outcome?.pending) || !row.managementAvailable || row.running;
+    start.addEventListener("click", () => actOnConnection(instanceId, "start"));
+    const stop = document.createElement("button");
+    stop.type = "button";
+    stop.className = "secondary-button";
+    stop.textContent = "停止";
+    stop.disabled = Boolean(outcome?.pending) || !row.managementAvailable || !row.running;
+    stop.addEventListener("click", () => actOnConnection(instanceId, "stop"));
+    const expected = savedExpectedAccountId(instanceId);
+    const switchButton = document.createElement("button");
+    switchButton.type = "button";
+    switchButton.className = "secondary-button";
+    switchButton.textContent = "切换到此实例";
+    switchButton.disabled = Boolean(outcome?.pending) || !row.managementAvailable || !expected;
+    switchButton.title = expected
+      ? `已保存期望账号 ${expected}`
+      : "已保存配置缺少期望账号，无法切换投递方";
+    switchButton.addEventListener("click", () => actOnConnection(instanceId, "switch"));
+    start.dataset.connectionAction = "start";
+    stop.dataset.connectionAction = "stop";
+    switchButton.dataset.connectionAction = "switch";
+    actions.append(start, stop, switchButton);
+    for (const old of actions.parentElement?.querySelectorAll(".connection-detail-note") ??
+      []) {
+      old.remove();
+    }
+    const note = document.createElement("p");
+    note.className = "field-note connection-detail-note";
+    note.textContent =
+      "启动/停止/切换沿用原确认与回执；动作成功只表示服务端受理，不等于账号已核验或 ready。";
+    insertAfter(note, actions);
+  }
+}
+
+async function actOnConnection(instanceId, action) {
+  const trigger = document.activeElement;
+  const request = runBridgeAction(instanceId, action);
+  renderConnectionDetail(instanceId);
+  await request;
+  renderConnectionDetail(instanceId);
+  const route = taskState.route;
+  if (route?.page === "run-connection-detail" &&
+      String(route.params?.connectionId ?? "") === instanceId &&
+      (document.activeElement === trigger || document.activeElement === document.body)) {
+    const replacement = taskElements.connectionDetailActions?.querySelector(
+      `[data-connection-action="${action}"]`,
+    );
+    if (replacement && !replacement.disabled) replacement.focus();
+    else focusPageHeading(taskElements.roots.run);
+  }
+}
+
+function updateActivityContextNote() {
+  const note = taskElements.activityContextNote;
+  if (!note) return;
+  const applied = state.ledger.applied;
+  if (!applied) {
+    setNodeText(note, "尚未应用查询条件。");
+    return;
+  }
+  setNodeText(
+    note,
+    `已应用条件：${ledgerConditionsLabel(applied)}。导出和翻页都基于这组条件；详情每次重新授权读取。`,
+  );
+}
+
+function openActivityDetail(recordId) {
+  if (!recordId) return;
+  const root = taskElements.roots.run;
+  taskState.activityReturn = {
+    scrollTop: root ? root.scrollTop : 0,
+    recordId,
+  };
+  routeTo(
+    buildPath({ root: "run", page: "run-activity-detail", params: { recordId } }),
+  );
+}
+
+function returnToActivityList() {
+  const back = taskState.activityReturn;
+  taskState.pendingRestore = back
+    ? { page: "run-activity", root: "run", scrollTop: back.scrollTop, focusId: back.recordId }
+    : null;
+  routeTo("#/run/activity");
+}
+
+async function loadActivityDetail(recordId) {
+  const detail = taskState.activityDetail;
+  if (!recordId) return;
+  if (detail.pending && detail.recordId === recordId) return;
+  if (detail.recordId !== recordId) {
+    detail.payload = null;
+    detail.error = "";
+  }
+  detail.recordId = recordId;
+  detail.pending = true;
+  detail.seq += 1;
+  const seq = detail.seq;
+  detail.error = "";
+  renderActivityDetail();
+  try {
+    const payload = await requestJson(
+      `/api/console/activity/${encodeURIComponent(recordId)}`,
+    );
+    if (seq !== detail.seq) return;
+    detail.payload = payload?.item ?? payload?.data?.item ?? null;
+    detail.error = detail.payload ? "" : "服务端未返回可展示的活动记录。";
+  } catch (error) {
+    if (seq !== detail.seq) return;
+    detail.payload = null;
+    detail.error = getErrorMessage(error);
+  } finally {
+    if (seq === detail.seq) {
+      detail.pending = false;
+      renderActivityDetail();
     }
   }
-  for (const section of document.querySelectorAll("[data-tabpanel]")) {
-    const active = section.dataset.tabpanel === name;
-    section.classList.toggle("is-active", active);
-    section.hidden = !active;
+}
+
+function renderDeliveryTable(deliveries) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "table-wrap timeline-deliveries";
+  const table = document.createElement("table");
+  table.className = "data-table";
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["投递", "类型", "状态", "尝试", "错误码"]) {
+    const cell = document.createElement("th");
+    cell.textContent = label;
+    headRow.append(cell);
   }
-  setNodeText(elements.viewTitle, viewTitles[name]);
-  focusTarget(document.querySelector(`#view-${name}`));
-  if (!state.token) return;
-  if (name === "overview") {
-    loadRuntime();
-    if (!state.statusUpdatedAt) loadStatus();
-  } else if (name === "memories") {
-    if (!state.memoriesLoaded) loadMemories();
-  } else if (name === "extensions") {
-    if (!state.stickersLoaded) loadStickers();
-    loadConsole();
-  } else if (["identities", "groups", "persona"].includes(name)) {
-    loadConsole();
-  } else if (name === "ledger") {
-    loadLedger(state.ledger.applied ? "refresh" : "new");
-  } else if (name === "settings") {
-    if (!state.configLoaded) loadSettings();
-    loadDebugStatus();
-  } else if (name === "diagnostics") {
-    loadDiagnosticsPage();
+  head.append(headRow);
+  const body = document.createElement("tbody");
+  for (const delivery of deliveries) {
+    const row = document.createElement("tr");
+    const attempts = Array.isArray(delivery.attempts) ? delivery.attempts : [];
+    const attemptText = attempts
+      .map(
+        (attempt) =>
+          `第${attempt.attemptNo ?? "?"}次 ${attempt.status ?? "未知"}${attempt.errorCode ? `（${attempt.errorCode}）` : ""}`,
+      )
+      .join("；");
+    for (const value of [
+      delivery.id ?? "未返回",
+      delivery.kind ?? "未返回",
+      delivery.status ?? "未返回",
+      attemptText || "未返回尝试",
+      attempts.map((attempt) => attempt.errorCode).filter(Boolean).join("；") || "—",
+    ]) {
+      const cell = document.createElement("td");
+      cell.textContent = safeServerText(String(value));
+      row.append(cell);
+    }
+    body.append(row);
+  }
+  table.append(head, body);
+  wrapper.append(table);
+  return wrapper;
+}
+
+function renderActivityDetail() {
+  const body = taskElements.activityDetailBody;
+  if (!body) return;
+  const detail = taskState.activityDetail;
+  setInlineError(taskElements.activityDetailError, detail.error ?? "");
+  if (detail.pending && !detail.payload) {
+    body.replaceChildren(
+      createEmptyState(
+        "正在读取活动详情",
+        "详情需要重新向后端授权并读取，不能只依赖列表缓存。",
+      ),
+    );
+    return;
+  }
+  if (!detail.payload) {
+    body.replaceChildren(
+      createEmptyState("无法显示活动详情", detail.error || "服务端未返回该记录。"),
+    );
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "secondary-button";
+    retry.textContent = "重试同一详情请求";
+    retry.addEventListener("click", () => loadActivityDetail(detail.recordId));
+    body.append(retry);
+    return;
+  }
+  const item = detail.payload;
+  const meta = document.createElement("div");
+  meta.className = "timeline-detail-meta";
+  const facts = [
+    ["记录 ID", item.recordId ?? detail.recordId],
+    ["路线 routeId", item.routeId ?? "未返回"],
+    ["用户 userId", item.userId ?? "未返回"],
+    ["时间", item.occurredAt ? String(item.occurredAt) : "未返回"],
+    ["角色", item.role ?? "未返回"],
+    ["来源", item.source ?? "未返回"],
+    ["来源状态", item.sourceStatus ?? "未返回"],
+    ["撤回", item.retracted ? "已撤回（正文不可用）" : "未撤回"],
+  ];
+  for (const [term, value] of facts) {
+    meta.append(factLine(term, safeServerText(String(value))));
+  }
+  const bodyBlock = document.createElement("div");
+  bodyBlock.className = "timeline-detail-body";
+  if (item.retracted) {
+    bodyBlock.textContent = "已撤回：服务端不返回正文，原始 audit 也不用于复活正文。";
+  } else if (item.body === null || item.body === undefined || item.body === "") {
+    bodyBlock.textContent = "正文不可用（可能为墓碑或未保留正文）。";
+  } else {
+    const pre = document.createElement("pre");
+    pre.textContent = safeServerText(String(item.body));
+    bodyBlock.append(pre);
+  }
+  const deliveryTitle = document.createElement("h4");
+  deliveryTitle.textContent = "投递与尝试（白名单字段）";
+  const deliveryHost = document.createElement("div");
+  if (Array.isArray(item.deliveries)) {
+    if (item.deliveries.length) deliveryHost.append(renderDeliveryTable(item.deliveries));
+    else deliveryHost.append(createEmptyState("没有投递记录", "该活动没有返回投递明细。"));
+  } else {
+    deliveryHost.append(
+      createEmptyState("未返回投递明细", "服务端未提供 deliveries 字段。"),
+    );
+  }
+  const note = document.createElement("p");
+  note.className = "field-note";
+  note.textContent =
+    "详情请求每次都会重新做授权与读取；列表缓存不能替代这次请求。投递 unknown 不会被重放。";
+  body.replaceChildren(meta, bodyBlock, deliveryTitle, deliveryHost, note);
+}
+
+async function loadPersonaEffective() {
+  const snapshot = taskState.personaEffective;
+  snapshot.seq += 1;
+  snapshot.loading = true;
+  snapshot.error = "";
+  const seq = snapshot.seq;
+  renderPersonaEffective();
+  try {
+    const payload = await requestJson("/api/console/persona/effective");
+    if (seq !== snapshot.seq) return;
+    snapshot.payload = payload;
+  } catch (error) {
+    if (seq !== snapshot.seq) return;
+    snapshot.payload = null;
+    snapshot.error = getErrorMessage(error);
+  } finally {
+    if (seq === snapshot.seq) {
+      snapshot.loading = false;
+      renderPersonaEffective();
+    }
+  }
+}
+
+function renderPersonaEffective() {
+  const host = taskElements.personaEffectiveHost;
+  if (!host) return;
+  const snapshot = taskState.personaEffective;
+  host.replaceChildren();
+  const title = document.createElement("h3");
+  title.textContent = "当前生效人格（只读快照）";
+  host.append(title);
+  if (snapshot.loading && !snapshot.payload) {
+    host.append(createEmptyState("正在读取", "来源以服务端实际加载结果为准。"));
+    return;
+  }
+  if (snapshot.error) {
+    host.append(
+      createEmptyState(
+        "无法读取生效人格",
+        `${snapshot.error}；旧只读视图仍可查看来源列表，但不得据此推断当前 Prompt。`,
+      ),
+    );
+    return;
+  }
+  const payload = snapshot.payload;
+  if (!payload) return;
+  if (payload.available === false) {
+    host.append(createEmptyState("人格快照不可用", payload.reason || "服务端未返回原因。"));
+    return;
+  }
+  host.append(
+    factLine("名称", payload.name ?? "未返回"),
+    factLine("来源", payload.source ?? "未返回"),
+    factLine("包", payload.package ?? "未返回"),
+    factLine("包是否加载", payload.packageLoaded ? "已加载" : "未返回或未加载"),
+    factLine("配置版本", payload.configVersion ?? "未返回"),
+  );
+  const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+  if (warnings.length) {
+    const list = document.createElement("ul");
+    for (const warning of warnings) {
+      const item = document.createElement("li");
+      item.textContent = safeServerText(String(warning));
+      list.append(item);
+    }
+    host.append(list);
+  }
+  if (payload.promptSummary) {
+    const summary = document.createElement("pre");
+    summary.className = "prompt-summary";
+    summary.textContent = safeServerText(String(payload.promptSummary));
+    host.append(summary);
+  }
+  const note = document.createElement("p");
+  note.className = "field-note";
+  note.textContent =
+    "此快照只读；人格名称等持久字段在左侧配置中编辑，保存不等于下一次对话立即生效。";
+  host.append(note);
+}
+
+function renderMemoryTargetNote() {
+  const note = taskElements.memoryTargetNote;
+  if (!note) return;
+  const target = taskState.memoryTarget;
+  if (target) {
+    setNodeText(
+      note,
+      `当前会话：${target.label} · route ${target.routeId || "未返回"} · scope ${target.scopeKey}。记忆读写只针对这个明确 scope。`,
+    );
+  } else {
+    setNodeText(
+      note,
+      "尚未从对象详情选择会话。没有明确 scopeKey 时不能记忆，页面不会默认选第一个会话。",
+    );
+  }
+}
+
+function prepareMemoryTarget() {
+  renderMemoryTargetNote();
+  const context = taskState.selectedContext;
+  if (!context || !context.scopeKey) {
+    taskState.memoryTarget = null;
+    if (state.memoryScopeKey !== null || state.memoriesLoaded) {
+      state.memoryScopeKey = null;
+      state.memoryScope = null;
+      state.memories = [];
+      state.memoriesLoaded = false;
+      state.memoryScopes = [];
+      state.memoryMeta = null;
+      renderMemoryScopes();
+      renderMemorySummary();
+      renderMemories();
+    }
+    renderMemoryTargetNote();
+    return;
+  }
+  taskState.memoryTarget = {
+    routeId: context.routeId ?? "",
+    userId: context.userId ?? "",
+    scopeKey: context.scopeKey,
+    label: context.displayLabel || context.contextId,
+  };
+  renderMemoryTargetNote();
+  if (state.memoryScopeKey !== context.scopeKey || !state.memoriesLoaded) {
+    loadMemories({ key: context.scopeKey });
+  }
+}
+
+
+// ---------- 会话与对象：目录、显式上下文与活动跳转 ----------
+
+const OBJECT_PAGE_LIMIT = 20;
+
+function objectKindLabel(kind) {
+  return kind === "group" ? "群" : "人物";
+}
+
+function contextKindLabel(kind) {
+  if (kind === "group") return "群聊";
+  if (kind === "qzone_thread") return "空间会话";
+  if (kind === "private") return "私聊";
+  return kind || "未知类型";
+}
+
+function selectedObjectKind() {
+  return taskElements.objectKind?.value === "group" ? "group" : "person";
+}
+
+function selectedObjectQuery() {
+  return taskElements.objectQuery ? taskElements.objectQuery.value.trim() : "";
+}
+
+function objectsEndpoint(query, cursor) {
+  const params = new URLSearchParams();
+  params.set("kind", query.kind);
+  if (query.q) params.set("q", query.q);
+  params.set("limit", String(OBJECT_PAGE_LIMIT));
+  if (cursor) params.set("cursor", cursor);
+  return `/api/console/objects?${params.toString()}`;
+}
+
+function objectsIntent(kind) {
+  const list = taskState.objects;
+  if (kind === "new") {
+    return {
+      applied: { kind: selectedObjectKind(), q: selectedObjectQuery() },
+      cursor: "",
+      pageIndex: 0,
+      cursors: [""],
+    };
+  }
+  if (kind === "next") {
+    if (!list.nextCursor) return null;
+    return {
+      applied: list.applied,
+      cursor: list.nextCursor,
+      pageIndex: list.pageIndex + 1,
+      cursors: [...list.cursors, list.nextCursor],
+    };
+  }
+  if (kind === "prev") {
+    if (list.pageIndex <= 0) return null;
+    const pageIndex = list.pageIndex - 1;
+    return {
+      applied: list.applied,
+      cursor: list.cursors[pageIndex] ?? "",
+      pageIndex,
+      cursors: list.cursors.slice(0, pageIndex + 1),
+    };
+  }
+  const applied = list.applied ?? { kind: selectedObjectKind(), q: selectedObjectQuery() };
+  return {
+    applied,
+    cursor: list.cursor ?? "",
+    pageIndex: list.pageIndex,
+    cursors: [...list.cursors],
+  };
+}
+
+function describeObjectAppearance(label) {
+  const list = taskState.objects;
+  return `${label} · 第 ${list.pageIndex + 1} 页`;
+}
+
+async function loadObjects(kind, { notify = false } = {}) {
+  const list = taskState.objects;
+  // 新查询可以打断在途的旧请求：seq 校验保证旧响应不覆盖新结果。
+  const intent = objectsIntent(kind);
+  if (!intent) return;
+  if (!state.token) {
+    setInlineError(taskElements.objectError, "需要控制台令牌才能查询对象目录。");
+    return;
+  }
+  list.pending = true;
+  list.seq += 1;
+  const seq = list.seq;
+  setInlineError(taskElements.objectError, "");
+  if (taskElements.objectRetryButton) taskElements.objectRetryButton.hidden = true;
+  if (taskElements.objectPrevButton) taskElements.objectPrevButton.disabled = true;
+  if (taskElements.objectNextButton) taskElements.objectNextButton.disabled = true;
+  if (taskElements.objectResetButton) taskElements.objectResetButton.disabled = true;
+  try {
+    const payload = await requestJson(objectsEndpoint(intent.applied, intent.cursor));
+    if (seq !== list.seq) return;
+    list.items = Array.isArray(payload?.items) ? payload.items : [];
+    list.nextCursor =
+      typeof payload?.nextCursor === "string" && payload.nextCursor ? payload.nextCursor : "";
+    list.applied = intent.applied;
+    list.cursor = intent.cursor;
+    list.pageIndex = intent.pageIndex;
+    list.cursors = intent.cursors;
+    list.loadedAt = Date.now();
+    list.lastFailure = null;
+    renderObjects();
+    if (notify) showToast(kind === "new" ? "已按条件重新查询对象。" : "已更新对象目录。");
+  } catch (error) {
+    if (seq !== list.seq) return;
+    list.lastFailure = { kind, intent };
+    const message = getErrorMessage(error);
+    setInlineError(taskElements.objectError, `对象目录查询失败：${message}`);
+    if (taskElements.objectRetryButton) taskElements.objectRetryButton.hidden = false;
+    setNodeText(
+      taskElements.objectRetryHint,
+      list.loadedAt
+        ? `已保留上次成功的目录与页位；可重试同一请求（${objectKindLabel(intent.applied.kind)} · ${intent.applied.q || "全部"} · 第 ${intent.pageIndex + 1} 页）。`
+        : "首次查询失败；可重试同一请求。",
+    );
+    if (!list.loadedAt) {
+      if (taskElements.objectEmpty) taskElements.objectEmpty.hidden = false;
+      setNodeText(taskElements.objectPageInfo, "尚未成功查询");
+    }
+  } finally {
+    if (seq === list.seq) {
+      list.pending = false;
+      renderObjectPager();
+    }
+  }
+}
+
+function renderObjectPager() {
+  const list = taskState.objects;
+  for (const button of [taskElements.objectPrevButton, taskElements.objectNextButton, taskElements.objectResetButton]) {
+    if (button) button.disabled = list.pending;
+  }
+  if (taskElements.objectPrevButton) taskElements.objectPrevButton.disabled = list.pending || list.pageIndex <= 0;
+  if (taskElements.objectNextButton) taskElements.objectNextButton.disabled = list.pending || !list.nextCursor;
+  if (taskElements.objectResetButton) taskElements.objectResetButton.disabled = list.pending;
+}
+
+function renderObjects() {
+  const host = taskElements.objectList;
+  if (!host) return;
+  const list = taskState.objects;
+  host.replaceChildren();
+  for (const item of list.items) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "console-item object-item";
+    button.dataset.objectId = item.objectId;
+    const title = document.createElement("strong");
+    title.textContent = safeServerText(String(item.displayLabel ?? item.objectId));
+    const meta = document.createElement("p");
+    meta.className = "field-note";
+    meta.textContent = `${objectKindLabel(item.kind)} · ${item.objectId} · 状态 ${safeServerText(String(item.status ?? "未返回"))}`;
+    button.append(title, meta);
+    button.addEventListener("click", () => {
+      taskState.pendingRestore = null;
+      routeTo(
+        buildPath({
+          root: "objects",
+          page: "objects-detail",
+          params: { kind: item.kind, objectId: item.objectId },
+        }),
+      );
+    });
+    host.append(button);
+  }
+  if (taskElements.objectEmpty) taskElements.objectEmpty.hidden = list.items.length > 0;
+  setNodeText(
+    taskElements.objectPageInfo,
+    list.loadedAt
+      ? `已访问第 ${list.pageIndex + 1} 页 · 本页 ${list.items.length} 条${list.nextCursor ? " · 还有下一页" : " · 没有更多页"}（不显示总页数）`
+      : "尚未查询",
+  );
+  renderObjectPager();
+}
+
+function renderObjectDetailHeader() {
+  const detail = taskState.objectDetail;
+  const listed = taskState.objects.items.find((item) => item.objectId === detail.objectId);
+  setNodeText(
+    taskElements.objectDetailTitle,
+    detail.objectId
+      ? `${listed?.displayLabel ?? detail.objectId}`
+      : "未选择对象",
+  );
+  setNodeText(
+    taskElements.objectDetailMeta,
+    detail.objectId
+      ? `${objectKindLabel(detail.kind)} · ${detail.objectId}${listed ? ` · 目录状态 ${listed.status ?? "未返回"}` : " · 目录未列出该对象"}`
+      : "请从对象目录选择，或直接使用带对象 ID 的路由。",
+  );
+  setInlineError(taskElements.objectDetailError, "");
+  if (taskElements.objectDetailKindRow) {
+    const routeKind = taskState.route?.params?.kind;
+    taskElements.objectDetailKindRow.hidden = Boolean(routeKind);
+    for (const button of taskElements.objectDetailKindRow.querySelectorAll("[data-object-kind]")) {
+      const active = button.dataset.objectKind === detail.kind;
+      button.classList.toggle("is-active", active);
+      if (active) button.setAttribute("aria-current", "true");
+      else button.removeAttribute("aria-current");
+    }
+  }
+}
+
+function ensureObjectDetail(kind, objectId) {
+  const detail = taskState.objectDetail;
+  const wanted = kind === "group" ? "group" : "person";
+  if (!objectId) {
+    detail.objectId = "";
+    detail.contexts = [];
+    detail.loadedAt = 0;
+    renderObjectDetailHeader();
+    renderObjectContexts();
+    renderSelectedContext();
+    setInlineError(taskElements.objectDetailError, "缺少对象 ID，无法查询会话上下文。");
+    return;
+  }
+  if (detail.kind !== wanted || detail.objectId !== objectId) {
+    detail.kind = wanted;
+    detail.objectId = objectId;
+    detail.contexts = [];
+    detail.nextCursor = "";
+    detail.cursor = "";
+    detail.cursors = [""];
+    detail.pageIndex = 0;
+    detail.pending = false;
+    detail.lastFailure = null;
+    detail.loadedAt = 0;
+    detail.seq += 1;
+    taskState.selectedContext = null;
+    renderObjectDetailHeader();
+    renderObjectContexts();
+    renderSelectedContext();
+    renderMemoryTargetNote();
+    loadObjectContexts("new");
+    return;
+  }
+  renderObjectDetailHeader();
+  renderObjectContexts();
+  renderSelectedContext();
+  if (!detail.loadedAt) loadObjectContexts("new");
+}
+
+function contextsIntent(kind) {
+  const detail = taskState.objectDetail;
+  if (kind === "new") return { cursor: "", pageIndex: 0, cursors: [""] };
+  if (kind === "next") {
+    if (!detail.nextCursor) return null;
+    return {
+      cursor: detail.nextCursor,
+      pageIndex: detail.pageIndex + 1,
+      cursors: [...detail.cursors, detail.nextCursor],
+    };
+  }
+  if (kind === "prev") {
+    if (detail.pageIndex <= 0) return null;
+    const pageIndex = detail.pageIndex - 1;
+    return {
+      cursor: detail.cursors[pageIndex] ?? "",
+      pageIndex,
+      cursors: detail.cursors.slice(0, pageIndex + 1),
+    };
+  }
+  return {
+    cursor: detail.cursor ?? "",
+    pageIndex: detail.pageIndex,
+    cursors: [...detail.cursors],
+  };
+}
+
+async function loadObjectContexts(kind) {
+  const detail = taskState.objectDetail;
+  if (!detail.objectId || detail.pending) return;
+  const intent = contextsIntent(kind);
+  if (!intent) return;
+  if (!state.token) {
+    setInlineError(taskElements.contextError, "需要控制台令牌才能读取会话上下文。");
+    return;
+  }
+  detail.pending = true;
+  detail.seq += 1;
+  const seq = detail.seq;
+  setInlineError(taskElements.contextError, "");
+  if (taskElements.contextRetryButton) taskElements.contextRetryButton.hidden = true;
+  const params = new URLSearchParams();
+  params.set("kind", detail.kind);
+  params.set("limit", String(OBJECT_PAGE_LIMIT));
+  if (intent.cursor) params.set("cursor", intent.cursor);
+  try {
+    const payload = await requestJson(
+      `/api/console/objects/${encodeURIComponent(detail.objectId)}/contexts?${params.toString()}`,
+    );
+    if (seq !== detail.seq) return;
+    detail.contexts = Array.isArray(payload?.items) ? payload.items : [];
+    detail.nextCursor =
+      typeof payload?.nextCursor === "string" && payload.nextCursor ? payload.nextCursor : "";
+    detail.cursor = intent.cursor;
+    detail.pageIndex = intent.pageIndex;
+    detail.cursors = intent.cursors;
+    detail.loadedAt = Date.now();
+    detail.lastFailure = null;
+    renderObjectContexts();
+  } catch (error) {
+    if (seq !== detail.seq) return;
+    detail.lastFailure = { kind, intent };
+    setInlineError(taskElements.contextError, `会话上下文读取失败：${getErrorMessage(error)}`);
+    if (taskElements.contextRetryButton) taskElements.contextRetryButton.hidden = false;
+    setNodeText(
+      taskElements.contextRetryHint,
+      detail.loadedAt
+        ? `已保留上次成功结果；可重试同一请求（第 ${intent.pageIndex + 1} 页）。`
+        : "首次读取失败；可重试同一请求。",
+    );
+    renderContextPager();
+  } finally {
+    if (seq === detail.seq) {
+      detail.pending = false;
+      renderObjectContexts();
+    }
+  }
+}
+
+function renderContextPager() {
+  const detail = taskState.objectDetail;
+  if (taskElements.contextPrevButton) {
+    taskElements.contextPrevButton.disabled = detail.pending || detail.pageIndex <= 0;
+  }
+  if (taskElements.contextNextButton) {
+    taskElements.contextNextButton.disabled = detail.pending || !detail.nextCursor;
+  }
+  if (taskElements.contextResetButton) {
+    taskElements.contextResetButton.disabled = detail.pending;
+  }
+}
+
+function renderObjectContexts() {
+  const host = taskElements.contextList;
+  if (!host) return;
+  const detail = taskState.objectDetail;
+  host.replaceChildren();
+  for (const context of detail.contexts) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "console-item context-item";
+    button.dataset.contextId = context.contextId;
+    const selected = taskState.selectedContext?.contextId === context.contextId;
+    if (selected) button.classList.add("is-active");
+    const title = document.createElement("strong");
+    title.textContent = safeServerText(
+      String(context.displayLabel || `${contextKindLabel(context.kind)} ${context.contextId}`),
+    );
+    const meta = document.createElement("p");
+    meta.className = "field-note";
+    const parts = [
+      contextKindLabel(context.kind),
+      `route ${context.routeId || "未返回"}`,
+      context.platform ? `平台 ${context.platform}` : "",
+      context.namespace ? `namespace ${context.namespace}` : "",
+      context.botAccountId ? `bot ${context.botAccountId}` : "",
+      context.userId ? `user ${context.userId}` : "",
+      context.scopeKey ? `scope ${context.scopeKey}` : "无可靠 scopeKey（不可写记忆）",
+    ].filter(Boolean);
+    meta.textContent = parts.join(" · ");
+    button.append(title, meta);
+    button.addEventListener("click", () => selectContext(context));
+    host.append(button);
+  }
+  if (taskElements.contextEmpty) {
+    taskElements.contextEmpty.hidden = detail.contexts.length > 0 || !detail.loadedAt;
+  }
+  setNodeText(
+    taskElements.contextPageInfo,
+    detail.loadedAt
+      ? `已访问第 ${detail.pageIndex + 1} 页 · 本页 ${detail.contexts.length} 个会话${detail.nextCursor ? " · 还有下一页" : " · 没有更多页"}`
+      : "尚未读取",
+  );
+  renderContextPager();
+}
+
+function selectContext(context) {
+  taskState.selectedContext = context;
+  if (context.scopeKey) {
+    taskState.memoryTarget = {
+      routeId: context.routeId ?? "",
+      userId: context.userId ?? "",
+      scopeKey: context.scopeKey,
+      label: context.displayLabel || context.contextId,
+    };
+    renderMemoryTargetNote();
+  }
+  renderObjectContexts();
+  renderSelectedContext();
+}
+
+function renderSelectedContext() {
+  const panel = taskElements.selectedContextPanel;
+  const context = taskState.selectedContext;
+  if (!panel) return;
+  panel.hidden = !context;
+  if (!context) {
+    taskElements.viewContextActivityButton?.setAttribute("disabled", "");
+    taskElements.openContextMemoryButton?.setAttribute("disabled", "");
+    return;
+  }
+  setNodeText(
+    taskElements.selectedContextSummary,
+    `${safeServerText(String(context.displayLabel || context.contextId))} · ${contextKindLabel(context.kind)} · route ${context.routeId || "未返回"}`,
+  );
+  setNodeText(
+    taskElements.selectedContextScope,
+    context.scopeKey
+      ? `scope ${context.scopeKey}；活动和记忆都会显式使用这个 scope。`
+      : "服务端未返回可靠 scopeKey；可以查看该会话活动，但不能写记忆。",
+  );
+  if (taskElements.viewContextActivityButton) {
+    taskElements.viewContextActivityButton.disabled = !context.routeId;
+  }
+  if (taskElements.openContextMemoryButton) {
+    taskElements.openContextMemoryButton.disabled = !context.scopeKey;
+  }
+}
+
+function viewSelectedContextActivity() {
+  const context = taskState.selectedContext;
+  if (!context?.routeId) return;
+  if (elements.ledgerRouteId) elements.ledgerRouteId.value = context.routeId;
+  if (elements.ledgerUserId) elements.ledgerUserId.value = context.userId ?? "";
+  if (elements.ledgerFrom) elements.ledgerFrom.value = "";
+  if (elements.ledgerTo) elements.ledgerTo.value = "";
+  routeTo("#/run/activity");
+  loadLedger("new");
+}
+
+function openSelectedContextMemory() {
+  const context = taskState.selectedContext;
+  if (!context?.scopeKey) return;
+  taskState.memoryTarget = {
+    routeId: context.routeId ?? "",
+    userId: context.userId ?? "",
+    scopeKey: context.scopeKey,
+    label: context.displayLabel || context.contextId,
+  };
+  routeTo("#/objects/memory");
+  renderMemoryTargetNote();
+  loadMemories({ key: context.scopeKey });
+}
+
+function clearSelectedContext() {
+  taskState.selectedContext = null;
+  taskState.memoryTarget = null;
+  renderSelectedContext();
+  renderObjectContexts();
+  renderMemoryTargetNote();
+}
+
+function resetObjectDirectory() {
+  if (taskElements.objectQuery) taskElements.objectQuery.value = "";
+  setInlineError(taskElements.objectError, "");
+  loadObjects("new");
+}
+
+function resetObjectContexts() {
+  taskState.selectedContext = null;
+  renderSelectedContext();
+  loadObjectContexts("new");
+}
+
+// ---------- 机器人：用途页、生效人格与统一核对 ----------
+
+function renderPurposePage(purpose) {
+  const safePurpose = ROBOT_PURPOSES.includes(purpose) ? purpose : "persona";
+  const meta = PURPOSE_META[safePurpose];
+  setNodeText(taskElements.purposeTitle, meta.title);
+  setNodeText(taskElements.purposeDescription, meta.description);
+  setNodeText(taskElements.purposeContext, meta.context);
+  if (taskElements.purposeNav) {
+    for (const button of taskElements.purposeNav.querySelectorAll("[data-purpose]")) {
+      const active = button.dataset.purpose === safePurpose;
+      button.classList.toggle("is-active", active);
+      if (active) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
+  }
+  if (taskElements.purposeSpaceHost) {
+    taskElements.purposeSpaceHost.hidden = safePurpose !== "space";
+  }
+  if (taskElements.personaEffectiveHost) {
+    taskElements.personaEffectiveHost.hidden = safePurpose !== "persona";
+    if (safePurpose === "persona" && state.token) loadPersonaEffective();
+  }
+  renderPurposeDraftBanner();
+}
+
+function renderPurposeDraftBanner() {
+  const route = taskState.route;
+  if (!route) return;
+  const dirty = state.settingsDirty
+    ? "草稿有未保存的修改"
+    : state.configLoaded
+      ? "草稿与已保存值一致"
+      : "配置尚未读取";
+  const locked = state.settingsLocked ? "；调试会话中持久设置只读" : "";
+  if (route.page === "robot-editor") {
+    const purpose = ROBOT_PURPOSES.includes(route.params?.purpose)
+      ? route.params.purpose
+      : "persona";
+    setNodeText(
+      taskElements.purposeContext,
+      `${PURPOSE_META[purpose].context} · ${dirty}${locked}`,
+    );
+  } else if (route.page === "run-connection-config") {
+    setNodeText(
+      taskElements.connectionConfigContext,
+      `连接字段与实例列表共用一份草稿；保存只写配置，不会自动启动或重连。${dirty}${locked}`,
+    );
+  }
+}
+
+function settingsFieldMap() {
+  const map = new Map();
+  for (const [path, elementId, label] of SETTINGS_FIELD_INDEX) {
+    map.set(path, { elementId, label });
+  }
+  return map;
+}
+
+function isSecretConfigPath(path) {
+  if (REVIEW_SECRET_PATHS.has(path)) return true;
+  return SECRET_PATH_PATTERN.test(path);
+}
+
+function formatConfigValue(value, { secret = false } = {}) {
+  if (secret) return MASKED_VALUE;
+  if (value === undefined) return "（服务端未返回）";
+  if (value === null) return "（空）";
+  if (typeof value === "boolean") return value ? "开启" : "关闭";
+  if (Array.isArray(value)) return value.length ? value.map(String).join("、") : "（空列表）";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function draftDiffSnapshot() {
+  const draft = collectConfigPatch();
+  const draftBase = state.settingsDraftBaseline ?? state.settingsBaseline ?? {};
+  const edits = diffConfig(draftBase, draft);
+  const patch = diffConfig(state.settingsBaseline ?? {}, edits);
+  return {
+    draft,
+    edits,
+    patch,
+    editsFlat: flattenConfig(edits),
+    draftFlat: flattenConfig(draft),
+    serverFlat: flattenConfig(state.settingsBaseline ?? {}),
+  };
+}
+
+function reviewEntries() {
+  const { editsFlat, draftFlat, serverFlat } = draftDiffSnapshot();
+  const fields = settingsFieldMap();
+  const entries = [];
+  for (const [path, value] of editsFlat) {
+    entries.push({
+      path,
+      label: fields.get(path)?.label ?? formatPathLabel(path),
+      draftValue: value,
+      serverValue: serverFlat.get(path),
+      secret: isSecretConfigPath(path),
+    });
+  }
+  return entries;
+}
+
+function renderReviewPanel() {
+  const host = taskElements.reviewDiff;
+  if (!host) return;
+  setNodeText(
+    taskElements.reviewVersion,
+    state.settingsVersion ? `配置版本 ${state.settingsVersion}` : "配置版本未知",
+  );
+  setNodeText(
+    taskElements.reviewDraftState,
+    state.configLoaded
+      ? state.settingsDirty
+        ? "有未保存的修改"
+        : "已保存，草稿与当前版本一致"
+      : "尚未读取配置",
+  );
+  setInlineError(taskElements.reviewError, "");
+  setNodeText(
+    taskElements.reviewSecretNote,
+    "秘密字段（密钥/令牌/密码）不回显也不放进 URL 或本地存储；只有你输入新值时才会按新值提交，留空表示不更改。",
+  );
+  host.replaceChildren();
+  if (!state.configLoaded) {
+    host.append(
+      createEmptyState(
+        "尚未读取配置",
+        state.token ? "正在读取，或服务端尚未返回；请稍后重试。" : "需要控制台令牌才能读取配置。",
+      ),
+    );
+    renderConflictPanel();
+    return;
+  }
+  const entries = reviewEntries();
+  if (!entries.length) {
+    host.append(
+      createEmptyState(
+        "没有待保存的差异",
+        "在用途页修改字段后，这里会显示完整差异；保存是唯一写入入口，且不会自动启用或启动。",
+      ),
+    );
+    renderConflictPanel();
+    return;
+  }
+  const table = createTable(["字段", "已保存（当前版本）", "当前草稿"]);
+  for (const entry of entries) {
+    appendTableRow(table.body, [
+      entry.label,
+      formatConfigValue(entry.serverValue, { secret: entry.secret }),
+      entry.secret && entry.draftValue
+        ? "将写入新的秘密值（不回显）"
+        : formatConfigValue(entry.draftValue, { secret: entry.secret }),
+    ]);
+  }
+  const wrap = document.createElement("div");
+  wrap.className = "table-wrap";
+  wrap.append(table.table);
+  host.append(wrap);
+  renderConflictPanel();
+}
+
+function conflictEntries(freshConfig, draft) {
+  const fields = settingsFieldMap();
+  const baseFlat = flattenConfig(state.settingsDraftBaseline ?? {});
+  const serverFlat = flattenConfig(freshConfig ?? {});
+  const draftFlat = flattenConfig(draft ?? {});
+  const entries = [];
+  for (const [path, draftValue] of draftFlat) {
+    const baseValue = baseFlat.get(path);
+    const draftChanged = JSON.stringify(draftValue) !== JSON.stringify(baseValue);
+    if (!draftChanged) continue;
+    const serverValue = serverFlat.get(path);
+    // 脱敏响应无法证明秘密未变；409后必须明确确认，不能自动重提。
+    const secret = isSecretConfigPath(path);
+    if (!secret && JSON.stringify(serverValue) === JSON.stringify(baseValue)) continue;
+    if (!secret && JSON.stringify(serverValue) === JSON.stringify(draftValue)) continue;
+    entries.push({
+      path,
+      label: fields.get(path)?.label ?? formatPathLabel(path),
+      draftValue,
+      serverValue,
+      secret: isSecretConfigPath(path),
+      structural: path === "bridges.instances",
+    });
+  }
+  return entries;
+}
+
+function renderConflictPanel() {
+  const conflict = taskState.reviewConflict;
+  const panel = taskElements.reviewConflictPanel;
+  const list = taskElements.reviewConflictList;
+  if (!panel || !list) return;
+  const entries = conflict?.entries ?? [];
+  panel.hidden = entries.length === 0;
+  list.replaceChildren();
+  if (!entries.length) {
+    if (taskElements.reviewConflictApplyButton) taskElements.reviewConflictApplyButton.disabled = true;
+    setNodeText(taskElements.reviewConflictHint, "");
+    return;
+  }
+  setNodeText(
+    taskElements.reviewConflictHint,
+    "原基线与你未提交的草稿都已保留，服务端最新值只用于比较，没有覆盖你的草稿。请逐字段选择；未改字段会保留服务端最新值。",
+  );
+  const table = createTable(["字段", "我的草稿", "最新服务端", "选择"]);
+  entries.forEach((entry, index) => {
+    const row = document.createElement("tr");
+    const label = document.createElement("td");
+    label.textContent = entry.label;
+    const mine = document.createElement("td");
+    mine.textContent = formatConfigValue(entry.draftValue, { secret: entry.secret });
+    const theirs = document.createElement("td");
+    theirs.textContent = entry.structural
+      ? "（实例列表整体已变化）"
+      : formatConfigValue(entry.serverValue, { secret: entry.secret });
+    const choice = document.createElement("td");
+    {
+      for (const [value, text] of [
+        ["mine", entry.secret ? "确认写入新秘密" : "保留我的"],
+        ["theirs", entry.secret ? "不修改秘密" : "采用新的"],
+      ]) {
+        const labelNode = document.createElement("label");
+        labelNode.className = "radio-inline";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = `conflict-${index}`;
+        radio.value = value;
+        radio.dataset.conflictPath = entry.path;
+        radio.checked = taskState.reviewChoices[entry.path] === value;
+        radio.addEventListener("change", () => {
+          if (radio.checked) {
+            taskState.reviewChoices[entry.path] = value;
+            renderConflictPanel();
+          }
+        });
+        const span = document.createElement("span");
+        span.textContent = text;
+        labelNode.append(radio, span);
+        choice.append(labelNode);
+      }
+    }
+    row.append(label, mine, theirs, choice);
+    table.body.append(row);
+  });
+  const wrap = document.createElement("div");
+  wrap.className = "table-wrap";
+  wrap.append(table.table);
+  list.append(wrap);
+  const unresolved = entries.filter(
+    (entry) => !taskState.reviewChoices[entry.path],
+  );
+  if (taskElements.reviewConflictApplyButton) {
+    taskElements.reviewConflictApplyButton.disabled =
+      state.settingsLocked || unresolved.length > 0;
+  }
+}
+
+function applyFormValue(node, value) {
+  if (!node) return;
+  if (node.type === "checkbox") {
+    node.checked = Boolean(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    node.value = formatList(value);
+    return;
+  }
+  if (value === undefined || value === null) {
+    node.value = "";
+    return;
+  }
+  if (node.tagName === "SELECT") {
+    const wanted = String(value);
+    const options = [...(node.options ?? [])];
+    if (!options.some((option) => option.value === wanted)) {
+      const option = document.createElement("option");
+      option.value = wanted;
+      option.textContent = wanted;
+      node.append(option);
+    }
+    node.value = wanted;
+    return;
+  }
+  node.value = String(value);
+}
+
+function applyConfigValueToForm(path, value) {
+  const field = settingsFieldMap().get(path);
+  if (!field) return false;
+  const node = document.getElementById(field.elementId);
+  if (!node) return false;
+  applyFormValue(node, value);
+  return true;
+}
+
+function rebuildBridgeInstancesFromConfig(config) {
+  const bridges = config?.bridges;
+  if (!bridges) return false;
+  fillBridgeEditor(bridges);
+  state.bridgeBaselineInstances = normalizeBridgeBaseline(bridges).instances ?? [];
+  return true;
+}
+
+function applyReviewChoices() {
+  const conflict = taskState.reviewConflict;
+  if (!conflict) return;
+  if (state.settingsLocked) {
+    setInlineError(taskElements.reviewError, "调试会话中持久设置只读，不能合并或保存配置。");
+    return;
+  }
+  const unresolved = [];
+  let useServerBridges = false;
+  for (const entry of conflict.entries) {
+    const choice = taskState.reviewChoices[entry.path];
+    if (!choice) {
+      unresolved.push(entry.label);
+      continue;
+    }
+    if (entry.structural) {
+      if (choice === "theirs") useServerBridges = true;
+      continue;
+    }
+    if (choice === "theirs" && !applyConfigValueToForm(entry.path, entry.secret ? "" : entry.serverValue)) {
+      unresolved.push(`${entry.label}（表单没有对应控件）`);
+    }
+  }
+  if (unresolved.length) {
+    setInlineError(
+      taskElements.reviewError,
+      `还有字段未选择或无法写回：${unresolved.join("、")}。请逐项选择后再应用。`,
+    );
+    return;
+  }
+  if (useServerBridges && !rebuildBridgeInstancesFromConfig(state.settingsBaseline)) {
+    setInlineError(taskElements.reviewError, "无法重建服务端实例列表；请刷新最新配置后重新核对。");
+    return;
+  }
+  taskState.reviewConflict = null;
+  taskState.reviewChoices = {};
+  state.settingsDirty = true;
+  setNodeText(elements.configSaveState, "已按选择合并冲突；请再次核对全部差异后保存。");
+  renderSettingsDraftState();
+  renderReviewPanel();
+  showToast("已按选择合并冲突；未改字段保留服务端最新值，请再次核对后保存。");
+}
+
+async function refreshConflictSource() {
+  if (!state.token) {
+    setInlineError(taskElements.reviewError, "需要控制台令牌才能重新读取最新配置。");
+    return;
+  }
+  try {
+    const fresh = await requestJson("/api/settings");
+    const freshConfig = unwrapConfig(fresh);
+    if (!isPlainObject(freshConfig)) throw new Error("服务端未返回配置");
+    const baseline = normalizeBridgeBaseline(freshConfig);
+    if (typeof fresh?.version !== "undefined") state.settingsVersion = fresh.version;
+    state.settingsBaseline = baseline;
+    state.bridgeBaselineInstances = baseline.instances ?? [];
+    state.settingsMetadata = normalizeMetadata(fresh.metadata ?? state.settingsMetadata);
+    if (isPlainObject(fresh.presets)) state.settingsPresets = fresh.presets;
+    const entries = conflictEntries(state.settingsBaseline, collectConfigPatch());
+    taskState.reviewConflict = { entries };
+    taskState.reviewChoices = {};
+    renderSettingsMeta();
+    renderPresetPreview();
+    renderSettingsDraftState();
+    renderReviewPanel();
+    showToast(
+      entries.length
+        ? `已刷新最新服务端值：${entries.length} 个字段仍需逐项选择。`
+        : "已刷新最新服务端值；没有同字段冲突，可直接再次保存。",
+    );
+  } catch (error) {
+    setInlineError(taskElements.reviewError, `刷新最新配置失败：${getErrorMessage(error)}`);
+  }
+}
+
+// ---------- 连接页补充：桥接状态渲染后的同步 ----------
+
+function syncTaskViewsFromBridgeStatus() {
+  if (!taskState.composed) return;
+  renderConnectionsContext();
+  if (taskState.route?.page === "run-connection-detail") {
+    renderConnectionDetail(String(taskState.route.params?.connectionId ?? ""));
   }
 }
 
@@ -5168,8 +7208,10 @@ function bindEvents() {
       if (!event.matches) closeDrawer({ restoreFocus: false });
     });
   }
-  for (const button of document.querySelectorAll("[data-view]")) {
-    button.addEventListener("click", () => activateView(button.dataset.view));
+  for (const button of document.querySelectorAll(".primary-nav [data-view]")) {
+    button.addEventListener("click", () => {
+      routeTo(`#/${button.dataset.view || "run"}`);
+    });
   }
   for (const button of document.querySelectorAll("[data-goto-view]")) {
     button.addEventListener("click", () => {
@@ -5180,6 +7222,111 @@ function bindEvents() {
     if (button.dataset.gotoView) continue;
     button.addEventListener("click", () => {
       goToSection(button.dataset.gotoSection || "", true);
+    });
+  }
+  window.addEventListener("hashchange", applyRoute);
+
+  if (taskElements.connectionsRefreshButton) {
+    taskElements.connectionsRefreshButton.addEventListener("click", () => {
+      loadBridgeStatus({ notify: true });
+    });
+  }
+  if (taskElements.activityDetailBackButton) {
+    taskElements.activityDetailBackButton.addEventListener("click", returnToActivityList);
+  }
+  if (taskElements.objectSearchButton) {
+    taskElements.objectSearchButton.addEventListener("click", () => loadObjects("new"));
+  }
+  if (taskElements.objectQuery) {
+    taskElements.objectQuery.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        loadObjects("new");
+      }
+    });
+  }
+  if (taskElements.objectRetryButton) {
+    taskElements.objectRetryButton.addEventListener("click", () => {
+      const failure = taskState.objects.lastFailure;
+      loadObjects(failure?.kind ?? "refresh");
+    });
+  }
+  if (taskElements.objectPrevButton) {
+    taskElements.objectPrevButton.addEventListener("click", () => loadObjects("prev"));
+  }
+  if (taskElements.objectNextButton) {
+    taskElements.objectNextButton.addEventListener("click", () => loadObjects("next"));
+  }
+  if (taskElements.objectResetButton) {
+    taskElements.objectResetButton.addEventListener("click", resetObjectDirectory);
+  }
+  if (taskElements.objectDetailKindRow) {
+    for (const button of taskElements.objectDetailKindRow.querySelectorAll(
+      "[data-object-kind]",
+    )) {
+      button.addEventListener("click", () => {
+        const objectId = taskState.objectDetail.objectId;
+        const kind = button.dataset.objectKind === "group" ? "group" : "person";
+        if (!objectId) return;
+        routeTo(
+          buildPath({
+            root: "objects",
+            page: "objects-detail",
+            params: { kind, objectId },
+          }),
+        );
+      });
+    }
+  }
+  for (const [button, kind] of [
+    [taskElements.contextPrevButton, "prev"],
+    [taskElements.contextNextButton, "next"],
+  ]) {
+    if (button) button.addEventListener("click", () => loadObjectContexts(kind));
+  }
+  if (taskElements.contextResetButton) {
+    taskElements.contextResetButton.addEventListener("click", resetObjectContexts);
+  }
+  if (taskElements.contextRetryButton) {
+    taskElements.contextRetryButton.addEventListener("click", () => {
+      const failure = taskState.objectDetail.lastFailure;
+      loadObjectContexts(failure?.kind ?? "refresh");
+    });
+  }
+  if (taskElements.viewContextActivityButton) {
+    taskElements.viewContextActivityButton.addEventListener(
+      "click",
+      viewSelectedContextActivity,
+    );
+  }
+  if (taskElements.openContextMemoryButton) {
+    taskElements.openContextMemoryButton.addEventListener(
+      "click",
+      openSelectedContextMemory,
+    );
+  }
+  if (taskElements.clearContextButton) {
+    taskElements.clearContextButton.addEventListener("click", clearSelectedContext);
+  }
+  if (taskElements.purposeNav) {
+    for (const button of taskElements.purposeNav.querySelectorAll("[data-purpose]")) {
+      button.addEventListener("click", () => {
+        routeTo(`#/robot/${button.dataset.purpose}`);
+      });
+    }
+  }
+  if (taskElements.reviewConflictApplyButton) {
+    taskElements.reviewConflictApplyButton.addEventListener("click", applyReviewChoices);
+  }
+  if (taskElements.reviewConflictRefreshButton) {
+    taskElements.reviewConflictRefreshButton.addEventListener(
+      "click",
+      refreshConflictSource,
+    );
+  }
+  if (taskElements.diagnosticsRefreshButton) {
+    taskElements.diagnosticsRefreshButton.addEventListener("click", () => {
+      loadDiagnosticsPage();
     });
   }
 
@@ -5291,6 +7438,14 @@ function bindEvents() {
     elements.discardConfigButton.addEventListener("click", discardSettingsDraft);
   }
   elements.refreshSettingsButton.addEventListener("click", () => {
+    if (state.settingsDirty) {
+      const confirmed =
+        typeof window.confirm !== "function" ||
+        window.confirm(
+          "重新读取会丢弃当前未保存的草稿与冲突选择。确定继续吗？",
+        );
+      if (!confirmed) return;
+    }
     loadSettings({ notify: true });
   });
   elements.refreshBridgeButton.addEventListener("click", () => {
@@ -5353,6 +7508,7 @@ function bindEvents() {
 async function initialize() {
   state.token = resolveConsoleToken();
   state.authInvalid = !state.token;
+  composeTaskPages();
   bindEvents();
   applySettingsGroup(state.settingsGroup);
   renderSettingsDraftState();
@@ -5360,21 +7516,25 @@ async function initialize() {
   renderMemories();
   renderStickers();
   renderStatus();
+  taskState.bootPending = true;
+  applyRoute();
 
   if (!state.token) {
+    taskState.bootPending = false;
     showTokenProblem();
     return;
   }
 
   clearTokenProblem();
   const statusLoaded = await loadStatus();
-  if (statusLoaded || !state.authInvalid) {
-    await Promise.allSettled([
-      loadSettings(),
-      loadRuntime(),
-      loadBridgeStatus(),
-    ]);
+  if (!statusLoaded && state.authInvalid) {
+    taskState.bootPending = false;
+    return;
   }
+  taskState.bootPending = false;
+  await Promise.allSettled([loadRuntime(), loadSettings(), loadBridgeStatus()]);
+  taskState.runLoaded = true;
+  loadPageData(taskState.route);
 }
 
 initialize();

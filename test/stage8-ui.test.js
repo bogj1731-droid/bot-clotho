@@ -14,7 +14,14 @@ const appPath = path.join(projectRoot, "public", "app.js");
 const html = await readFile(indexPath, "utf8");
 const app = await readFile(appPath, "utf8");
 
-const EXPECTED_VIEWS = [
+const ROOT_VIEWS = ["run", "objects", "robot", "maintenance"];
+const ROOT_LABELS = {
+  run: "运行",
+  objects: "会话与对象",
+  robot: "机器人",
+  maintenance: "维护",
+};
+const LEGACY_VIEWS = [
   "overview",
   "settings",
   "diagnostics",
@@ -42,28 +49,51 @@ function queriedIds(source) {
   return ids;
 }
 
-test("navigation renders exactly the nine stage-8 views with overview active", () => {
-  const views = [...html.matchAll(/data-view="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(views, EXPECTED_VIEWS);
-
-  const panels = [...html.matchAll(/data-tabpanel="([^"]+)"/g)].map((m) => m[1]);
+test("navigation renders exactly the four task roots with run active", () => {
+  const nav = [
+    ...html.matchAll(
+      /<(?:button|a)\b[^>]*\bdata-view="([^"]+)"[^>]*>([\s\S]*?)<\/(?:button|a)>/g,
+    ),
+  ].map((match) => ({ view: match[1], tag: match[0], inner: match[2] }));
   assert.deepEqual(
-    [...panels].sort(),
-    [...EXPECTED_VIEWS].sort(),
-    "every view must have exactly one panel",
+    nav.map((item) => item.view),
+    ROOT_VIEWS,
+    "top-level navigation must be the four task roots in order",
   );
+  assert.equal(new Set(nav.map((item) => item.view)).size, ROOT_VIEWS.length);
+  for (const item of nav) {
+    const label = ROOT_LABELS[item.view];
+    assert.ok(
+      item.inner.includes(label) || item.tag.includes(`aria-label="${label}"`),
+      `${item.view} nav must show label ${label}`,
+    );
+    assert.ok(
+      !LEGACY_VIEWS.includes(item.view),
+      "the retired nine views must not stay top-level navigation",
+    );
+  }
 
-  assert.ok(!views.includes("chat"), "production chat view must be retired");
-  assert.match(html, /<h1 id="viewTitle">概览<\/h1>/);
-  assert.match(
-    html,
-    /class="view is-active" id="view-overview" data-tabpanel="overview"/,
-  );
-  assert.match(
-    html,
-    /data-view="overview"[^>]*aria-current="page"/,
-    "overview nav must be current on load",
-  );
+  // Each task root owns exactly one tab panel bearing the same frozen name.
+  const sectionTags = [...html.matchAll(/<section\b[^>]*>/g)].map((match) => match[0]);
+  for (const view of ROOT_VIEWS) {
+    const owned = sectionTags.filter(
+      (tag) =>
+        tag.includes(`data-tabpanel="${view}"`) && tag.includes(`data-view="${view}"`),
+    );
+    assert.equal(owned.length, 1, `${view} must own exactly one data-tabpanel`);
+  }
+
+  assert.ok(htmlIds().has("viewTitle"), "a single page title must exist");
+  const runPanel = html.match(/<section\b[^>]*\bdata-tabpanel="run"[^>]*>/)?.[0] ?? "";
+  assert.match(runPanel, /class="[^"]*\bis-active\b/, "run panel must be active on load");
+  const runNav = nav.find((item) => item.view === "run")?.tag ?? "";
+  assert.match(runNav, /aria-current="page"/, "run nav must be current on load");
+  for (const legacy of LEGACY_VIEWS) {
+    assert.ok(
+      !new RegExp(`\\bdata-view="${legacy}"`).test(html),
+      `retired ${legacy} must not remain a data-view root`,
+    );
+  }
 });
 
 test("production local-chat surface is gone from both files", () => {
@@ -156,33 +186,26 @@ test("console, ledger, settings, debug and backup wiring targets contract endpoi
   assert.ok(debugIds.has("debugUpdateNote"), "debug update note must exist");
 });
 
-test("view titles cover the nine stage-8 views and drop chat", () => {
-  const expected = {
-    overview: "概览",
-    identities: "身份与关系",
-    groups: "群与空间",
-    memories: "记忆与辅助资料",
-    ledger: "记录",
-    persona: "人格",
-    extensions: "扩展",
-    settings: "设置",
-    diagnostics: "诊断与备份",
-  };
-  for (const [view, title] of Object.entries(expected)) {
-    const pattern = new RegExp(`${view}:\\s*"${title}"`);
-    assert.match(app, pattern, `viewTitles.${view} must be ${title}`);
+test("task roots keep visible labels and a single page title", () => {
+  for (const [view, label] of Object.entries(ROOT_LABELS)) {
+    const nav =
+      html.match(
+        new RegExp(
+          `<(?:button|a)\\b[^>]*\\bdata-view="${view}"[^>]*>[\\s\\S]*?<\\/(?:button|a)>`,
+        ),
+      )?.[0] ?? "";
+    assert.ok(nav, `missing navigation entry for ${view}`);
+    assert.ok(
+      nav.includes(label) || nav.includes(`aria-label="${label}"`),
+      `navigation must show ${label}`,
+    );
   }
+  assert.match(html, /<h1 id="viewTitle"/, "page title must exist");
   assert.ok(!/chat:\s*"/.test(app), "viewTitles must not keep a chat view");
 });
 
 test("stage-8 panels expose their required containers", () => {
   const requiredIds = [
-    "overviewRhythm",
-    "overviewBudget",
-    "overviewActions",
-    "overviewDebug",
-    "overviewBackup",
-    "overviewCapabilityList",
     "identityList",
     "groupsConsoleList",
     "personaList",
@@ -208,6 +231,20 @@ test("stage-8 panels expose their required containers", () => {
   const ids = htmlIds();
   const missing = requiredIds.filter((id) => !ids.has(id));
   assert.deepEqual(missing, [], `missing stage-8 containers: ${missing.join(", ")}`);
+  // 运行根摘要允许沿用 overview* 旧 id，或随任务根改名为 run*；两者至少存在其一。
+  for (const suffix of [
+    "Rhythm",
+    "Budget",
+    "Actions",
+    "Debug",
+    "Backup",
+    "CapabilityList",
+  ]) {
+    assert.ok(
+      ids.has(`overview${suffix}`) || ids.has(`run${suffix}`),
+      `missing run summary container ${suffix}`,
+    );
+  }
   assert.match(html, /data-preset="quiet"/);
   assert.match(html, /data-preset="balanced"/);
   assert.match(html, /data-preset="active"/);

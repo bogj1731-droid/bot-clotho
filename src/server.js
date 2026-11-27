@@ -456,12 +456,16 @@ function requireMethod(req, method) {
 
 function asSafeError(error) {
   if (error instanceof RequestError) {
-    return { status: error.status, payload: { error: error.message, code: error.code } };
+    return {
+      status: error.status,
+      payload: { ok: false, error: error.message, code: error.code },
+    };
   }
   if (error instanceof TypeError) {
     return {
       status: 400,
       payload: {
+        ok: false,
         error: redactSecrets(String(error.message)).slice(0, 500),
         code: "VALIDATION_ERROR",
       },
@@ -469,7 +473,11 @@ function asSafeError(error) {
   }
   return {
     status: 500,
-    payload: { error: "请求处理失败，请查看本机日志", code: "INTERNAL_ERROR" },
+    payload: {
+      ok: false,
+      error: "请求处理失败，请查看本机日志",
+      code: "INTERNAL_ERROR",
+    },
   };
 }
 
@@ -529,6 +537,14 @@ function toRequestError(error) {
     return new RequestError(error.status, error.message, error.code);
   }
   return error;
+}
+
+function decodePathSegment(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new RequestError(400, "路径编码无效", "BAD_PATH");
+  }
 }
 
 export function createWebServer({
@@ -1407,6 +1423,68 @@ export function createWebServer({
 
       if (route === "/api/console" && req.method === "GET") {
         sendJson(res, 200, { ok: true, sections: await consoleView.sections() });
+        return;
+      }
+
+      if (
+        route === "/api/console/persona/effective" &&
+        req.method === "GET"
+      ) {
+        try {
+          sendJson(res, 200, await consoleView.effectivePersona());
+        } catch (error) {
+          throw toRequestError(error);
+        }
+        return;
+      }
+
+      if (route === "/api/console/objects" && req.method === "GET") {
+        const query = {
+          kind: requestUrl.searchParams.get("kind") ?? undefined,
+          q: requestUrl.searchParams.get("q") ?? undefined,
+          cursor: requestUrl.searchParams.get("cursor") ?? undefined,
+          limit: requestUrl.searchParams.get("limit") ?? undefined,
+        };
+        try {
+          sendJson(res, 200, { ok: true, ...(await consoleView.objects(query)) });
+        } catch (error) {
+          throw toRequestError(error);
+        }
+        return;
+      }
+
+      const contextsMatch = route.match(
+        /^\/api\/console\/objects\/([^/]+)\/contexts$/,
+      );
+      if (contextsMatch && req.method === "GET") {
+        const objectId = decodePathSegment(contextsMatch[1]);
+        const query = {
+          kind: requestUrl.searchParams.get("kind") ?? undefined,
+          cursor: requestUrl.searchParams.get("cursor") ?? undefined,
+          limit: requestUrl.searchParams.get("limit") ?? undefined,
+        };
+        try {
+          sendJson(res, 200, {
+            ok: true,
+            ...(await consoleView.contexts(objectId, query)),
+          });
+        } catch (error) {
+          throw toRequestError(error);
+        }
+        return;
+      }
+
+      const activityMatch = route.match(/^\/api\/console\/activity\/([^/]+)$/);
+      if (activityMatch && req.method === "GET") {
+        const recordId = decodePathSegment(activityMatch[1]);
+        try {
+          sendJson(res, 200, {
+            ok: true,
+            ...(await consoleView.activity(recordId)),
+          });
+        } catch (error) {
+          throw toRequestError(error);
+        }
         return;
       }
 

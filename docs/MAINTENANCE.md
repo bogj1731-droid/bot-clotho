@@ -23,7 +23,7 @@ npm run setup
 
 ## 当前指南：配置与调试
 
-九视图控制台是管理面，**不是本机聊天客户端**。普通配置经 `GET /api/settings` 读取当前版本，再 `PATCH /api/settings` 提交 `{expectedVersion, patch}`；比较在持久保存队列内完成。409意味着版本过期：刷新并由人合并，不静默覆盖。字段类型、默认值、范围、secret标记与生效时机以当前metadata和 `src/config.js` 为准，早期配置表不是完整schema。
+四任务根控制台（运行 / 会话与对象 / 机器人 / 维护；旧九视图仅作迁移期隐藏容器）是管理面，**不是本机聊天客户端**。普通配置经 `GET /api/settings` 读取当前版本，再 `PATCH /api/settings` 提交 `{expectedVersion, patch}`；比较在持久保存队列内完成。409意味着版本过期：刷新并由人按字段合并，不静默覆盖。字段类型、默认值、范围、secret标记与生效时机以当前metadata和 `src/config.js` 为准，早期配置表不是完整schema。
 
 - 空密钥输入保留旧值，公共配置不返回秘密；不要把脱敏配置误当完整凭据备份。
 - 正常配置在debug active/closing期间只读。debug开始必须明确确认，更新携带真实session.version；冲突后刷新、不自动重试覆盖。
@@ -35,8 +35,8 @@ npm run setup
 
 ## 当前指南：Bridge 与人格升级
 
-- **保留旧 OneBot 部署**：`bridges.mode=legacy` 继续读取 `onebot` 配置。要管理独立实例才选 `managed`；列表为空或实例全关时不会回落到旧连接。到「概览 → Bridge」或设置页查看声明启用、实际运行、账号核验、就绪和当前持有者，不能互相代替。
-- **添加实例**：在设置中选 NapCat、LuckyLilliaBot 或 Lagrange.OneBot，填后端的正向 WebSocket 地址、相应令牌和预期账号。新草稿默认关闭；保存配置后，按需启用并使用实例操作，确认实际就绪。后两种仅实现 OneBot 11 基础路径，后端版本、首装和 QQ 实机兼容未核验，不照搬 NapCat 扩展说明。
+- **保留旧 OneBot 部署**：`bridges.mode=legacy` 继续读取 `onebot` 配置。要管理独立实例才选 `managed`；列表为空或实例全关时不会回落到旧连接。到「运行 → 连接」查看声明启用、实际运行、账号核验、就绪和当前持有者，或在机器人用途编辑中核对相关字段，不能互相代替。
+- **添加实例**：在「运行 → 连接」或机器人用途编辑中选 NapCat、LuckyLilliaBot 或 Lagrange.OneBot，填后端的正向 WebSocket 地址、相应令牌和预期账号。新草稿默认关闭；保存配置后，按需启用并使用实例操作，确认实际就绪。后两种仅实现 OneBot 11 基础路径，后端版本、首装和 QQ 实机兼容未核验，不照搬 NapCat 扩展说明。
 - **切换与模式变更**：模式保存后若提示待重启，安排维护窗口手动重启；不将旧模式继续当可用目标。同账号不能由两个实例同时持有；手动切换只支持当前有唯一活动持有者的情形，不自动故障转移。旧目标的结果若为 `unknown`，保留记录，不借新实例补发。空间只在适用的 NapCat 实例上启用；多实例时明确选定空间目标。
 - **升级默认人格**：汐为默认，Alice 可显式选择 `fallback/alice.json`。只对严格命中的旧默认配置按新默认加载，不能确认的旧配置不靠猜测，显式包/覆盖保留。加载和持久化是两回事：升级后正常重启才加载，下次版本化保存才写入；聊天历史、记忆和关系仍按既有账号上下文沿用，两个人格并未隔离。详见[默认人格指南](XI-PERSONA.md)。
 
@@ -502,34 +502,57 @@ releases/                    历史发布包
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/status` | 服务、AI、适配器、自主发帖状态。 |
-| GET | `/api/config` | 公共配置（密钥已移除）。 |
-| POST | `/api/config` | 深合并保存配置。 |
-| POST | `/api/chat` | 本地 owner 聊天；请求体 `{text, attachments}`。 |
-| GET | `/api/memories` | 默认本机 owner 记忆；带 `?key=<记忆范围key>` 可查看私聊/群/身份记忆；响应含 `scopes`、类型、重要度、来源和限制。 |
-| POST | `/api/memories` | 新增记忆 `{text,key?,type?,importance?}`；默认 owner、`fact`、重要度 8。 |
-| DELETE | `/api/memories/:id?key=...` | 删除指定范围的一条记忆；默认 owner。 |
-| DELETE | `/api/memories?key=...` | 清空指定范围的全部记忆；默认 owner。清空私聊/身份范围时同步清对应用户画像。 |
-| GET | `/api/export` | 导出历史/记忆 JSON，不含用户理解。 |
-| POST | `/api/import` | 导入历史/记忆 JSON；成功后重置短期状态和用户理解。 |
-| POST | `/api/backup` | 备份历史/记忆到 `data/backups/`。 |
-| POST | `/api/qzone/login` | 探测 NapCat 登录态。 |
-| POST | `/api/qzone/publish` | 发布空间动态。 |
-| GET | `/api/qzone/comments/status` | 空间评论状态，不返回 Cookie。 |
-| POST | `/api/qzone/comments/poll` | 手动检查一次空间评论。 |
+| GET | `/api/runtime` | 运行时摘要与当前配置口径。 |
+| GET | `/api/console` | 兼容用的受限 section 摘要；新任务页优先使用下列只读查询。 |
+| GET | `/api/console/objects` | 人物/群目录，`kind/q/cursor/limit`；真实游标，无总数。 |
+| GET | `/api/console/objects/:objectId/contexts` | 显式对象 scope 下的账号/会话上下文，`kind/cursor/limit`。 |
+| GET | `/api/console/activity/:recordId` | 单条活动授权投影；墓碑/删除/拒绝不先读正文。 |
+| GET | `/api/console/persona/effective` | 当前配置解析的有效人格快照，仅相对包路径和截断摘要。 |
+| GET | `/api/settings` | 公共配置、schema 版本、metadata 与预设。 |
+| PATCH | `/api/settings` | 版本化保存，必须带 `expectedVersion`；冲突返回 409。 |
+| GET | `/api/config` | 旧公共配置读取，仍可用；密钥已移除。 |
+| POST | `/api/config` | 已退役，返回 410；改用 `PATCH /api/settings`。 |
+| POST | `/api/chat` | 已退役，返回 410；本机网页不是 QQ 聊天通道。 |
+| GET | `/api/ledger` | 授权账本，`routeId/userId/from/to/cursor/limit`；items + nextCursor。 |
+| GET | `/api/ledger/export` | 按同一已应用条件导出当前页。 |
+| GET | `/api/bridges` | Bridge 实例与状态。 |
+| POST | `/api/bridges/instances/:id/(start\|stop\|switch)` | 明确实例动作；HTTP 200 不等于业务 ready。 |
+| GET | `/api/backups` | 备份列表。 |
+| POST | `/api/backup` | 创建备份；内层 verdict 才是业务结论。 |
+| POST | `/api/backup/uploads` | 上传受控验证材料，返回进程内 ID。 |
+| POST | `/api/restore/validate` | 隔离验证上传材料；验证不等于恢复。 |
+| GET | `/api/debug/status` | 当前临时 debug 状态；重启不恢复。 |
+| POST | `/api/debug/start` | 启动临时 debug，需明确 scope。 |
+| PATCH | `/api/debug/:id` | 更新 debug，必须带正整数 `expectedVersion`；409 后刷新。 |
+| POST | `/api/debug/:id/stop` | 停止 debug；不撤销已发生发送/费用。 |
+| GET | `/api/memories` | 按 `?key=<记忆范围key>` 读取；缺省 owner。 |
+| POST | `/api/memories` | 新增记忆 `{text,key?,type?,importance?}`。 |
+| DELETE | `/api/memories/:id?key=...` | 删除指定范围的一条记忆。 |
+| DELETE | `/api/memories?key=...` | 清空指定范围；可能同步清用户画像。 |
 | GET | `/api/stickers` | 表情库元数据、数量、开关、拒绝数。 |
 | POST | `/api/stickers/upload` | 手动上传图片，JSON base64；请求体上限 8 MB。 |
 | GET | `/api/stickers/:id/image` | 需要 Bearer 的图片二进制流。 |
-| PATCH | `/api/stickers/:id` | 修改标签 `{tags:[...]}`，保存到索引。 |
+| PATCH | `/api/stickers/:id` | 修改标签 `{tags:[...]}`。 |
 | DELETE | `/api/stickers/:id` | 删除表情索引和文件。 |
+| GET | `/api/qzone/comments/status` | 空间评论状态，不返回 Cookie。 |
+| POST | `/api/qzone/comments/poll` | 手动检查一次空间评论。 |
+| POST | `/api/qzone/login` | 探测登录态。 |
+| POST | `/api/qzone/publish` | 发布空间动态。 |
 | POST | `/api/reconnect` | 重连 QQ/OneBot。 |
 | POST | `/api/pause` | 全局暂停 `{paused}`。 |
+| GET | `/api/export` | 已退役，返回 410；改用 `/api/ledger/export` 与备份。 |
+| POST | `/api/import` | 已退役，返回 410；改用隔离迁移 CLI。 |
 
-新增 API 时必须使用 `RequestError`、保持安全响应头，并补充 `test/server.test.js`。
+新增 API 时必须使用 `RequestError`、保持安全响应头；新增只读查询还要先过恢复治理与元数据授权，再读正文/分页。定向后端测试见 `test/stage8-services/console-api.test.js`；全量回归不能由该子集替代。
 
 ## 8. WebUI
 
 - 无构建步骤；`public/index.html`、`public/app.js`、`public/styles.css` 直接由服务端提供。
-- 页面：聊天、空间、表情库、长期记忆、设置、诊断。
+- 顶层四个任务根：运行、会话与对象、机器人、维护。旧九视图保留为迁移期隐藏容器，不再是一级导航；定位新 UI 时优先用 `data-view`、URL hash 和可见标签，不要只依赖旧 DOM id。
+- 运行页包含当前情况、连接实例列表/详情/配置与启动、跨对象活动查询和记录详情；保存配置不等于启动，启动响应也不等于 ready。
+- 会话与对象页按人物/群目录进入显式账号与会话，再查询该范围的活动/记忆；选择对象不会自动合并其他账号或群的授权。
+- 机器人页按人格、模型与工具、互动方式、空间与媒体分组；配置仍走统一草稿、统一核对和 `PATCH /api/settings` CAS，冲突 409 后按字段人工选择。
+- 维护页保留排查、临时 debug、备份与上传验证。记录列表只有 `nextCursor`，不显示假总数、总页数或随机跳页；失败保留原页并用相同条件重试。
 - 长期记忆页可切换 owner/私聊/群/身份范围，显示类型、重要度、来源，支持添加、删除单条和清空当前范围。
 - 表情库图片不能直接用 `<img src>` 带 Bearer，因此前端用 `fetch` + Authorization 获取二进制，再生成 `blob:` URL。
 - CSP 的 `img-src` 已包含 `blob:`；不要移除。

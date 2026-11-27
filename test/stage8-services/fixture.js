@@ -23,7 +23,9 @@ export async function api(base, token, method, pathname, body) {
 }
 
 export async function createFixture(t, options = {}) {
-  const root = await mkdtemp(path.join(tmpdir(), "alice-stage8-"));
+  // Tests that need to seed a real SQLite storage must create the root first,
+  // open storage on it, then pass that same root here.
+  const root = options.root ?? (await mkdtemp(path.join(tmpdir(), "alice-stage8-")));
   const publicDir = path.join(root, "public");
   await mkdir(path.join(root, "data"), { recursive: true });
   await mkdir(publicDir, { recursive: true });
@@ -71,6 +73,7 @@ export async function createFixture(t, options = {}) {
       server.closeAllConnections?.();
       server.close(resolve);
     });
+    await options.storage?.close?.();
     await rm(root, { recursive: true, force: true });
   });
   return {
