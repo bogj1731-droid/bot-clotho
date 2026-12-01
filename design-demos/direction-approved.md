@@ -1,5 +1,7 @@
 # 三方向选择门
 
+当前逐页检查点（2026-12-02）：`page-interaction/index.html` 是基于所选 A 的离线逐页原型，16 类路由、19 场景，四条连续任务；最终 135 项合成检查通过、17 张截图、两轮打磨，实际字体 SimSun。状态为 **awaiting_user_design_review**，未获生产改动授权。操作覆盖与未实现提案见 `page-interaction/operation-migration.md`，变化见 `polish-log.md`。下方连续原型检查点保留为历史，不代表本轮逐页方案已经过用户认可。
+
 状态：direction_selected。用户选定以 A 为主，后续在 A 的结构上深化；没有授权自行混入 B/C 的整套布局。
 
 展示候选：

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' 'unsafe-inline' file:; img-src 'self' data:; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>bot-clotho · 逐页交互原型</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<aside class="rail" aria-label="主导航">
+  <a class="brand" href="#/run">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M7.5 4.5h9M7.5 19.5h9M9.5 4.5v15M14.5 4.5v15M9.5 8l5 2.2M9.5 11.2l5 2.2M9.5 14.4l5 2.2M14.5 17.8c1.8 0 2.8 1 2.8 2.2"/></svg>
+    <span>bot-clotho</span>
+  </a>
+  <nav aria-label="四个任务根">
+    <a href="#/run" data-root="run">运行</a>
+    <a href="#/objects" data-root="objects">会话与对象</a>
+    <a href="#/robot" data-root="robot">机器人</a>
+    <a href="#/maintenance" data-root="maintenance">维护</a>
+  </nav>
+  <div class="rail-footer">
+    <p class="prototype">逐页交互原型<br>账号、配置、记录与版本均为合成。<br>不连接服务、不读取真实数据、不发请求。</p>
+    <a class="rail-link" href="#/robot/review">核对未提交变更</a>
+  </div>
+</aside>
+
+<main>
+  <header class="topbar">
+    <div class="top-left">
+      <button id="menu" class="mobile-menu" aria-haspopup="dialog">菜单</button>
+      <span class="top-context">任务工作台 / 逐页交互</span>
+    </div>
+    <div class="top-actions">
+      <span class="synthetic-badge" title="所有内容均为合成演示">合成数据</span>
+      <button id="drafts" class="quiet" data-testid="draft-button">未提交变更 0</button>
+      <button id="theme" class="quiet">深浅色</button>
+    </div>
+  </header>
+  <div id="flash" class="flash-host" aria-live="polite"></div>
+  <div id="app" data-page="run"></div>
+</main>
+
+<dialog id="drawer" aria-label="导航菜单">
+  <div class="drawer-head">
+    <strong>bot-clotho</strong>
+    <button id="close-menu" class="quiet">关闭菜单</button>
+  </div>
+  <nav>
+    <a href="#/run">运行</a>
+    <a href="#/objects">会话与对象</a>
+    <a href="#/robot">机器人</a>
+    <a href="#/maintenance">维护</a>
+    <a href="#/robot/review">核对未提交变更</a>
+  </nav>
+  <p class="prototype">离线原型 · 合成数据</p>
+</dialog>
+
+<script src="app.js" defer></script>
+</body>
+</html>
