@@ -452,6 +452,9 @@ const taskElements = {
   connectionDetailBody: document.querySelector("#connectionDetailBody"),
   connectionDetailActions: document.querySelector("#connectionDetailActions"),
   activityContextNote: document.querySelector("#activityContextNote"),
+  activityContextActions: document.querySelector("#activityContextActions"),
+  activityReturnToObjectButton: document.querySelector("#activityReturnToObjectButton"),
+  activityOpenMemoryButton: document.querySelector("#activityOpenMemoryButton"),
   activityDetailContext: document.querySelector("#activityDetailContext"),
   activityDetailError: document.querySelector("#activityDetailError"),
   activityDetailBody: document.querySelector("#activityDetailBody"),
@@ -472,6 +475,7 @@ const taskElements = {
   objectDetailMeta: document.querySelector("#objectDetailMeta"),
   objectDetailError: document.querySelector("#objectDetailError"),
   objectDetailKindRow: document.querySelector("#objectDetailKindRow"),
+  objectDetailBackButton: document.querySelector("#objectDetailBackButton"),
   contextError: document.querySelector("#contextError"),
   contextRetryButton: document.querySelector("#contextRetryButton"),
   contextRetryHint: document.querySelector("#contextRetryHint"),
@@ -488,6 +492,8 @@ const taskElements = {
   openContextMemoryButton: document.querySelector("#openContextMemoryButton"),
   clearContextButton: document.querySelector("#clearContextButton"),
   memoryTargetNote: document.querySelector("#memoryTargetNote"),
+  memoryReturnActions: document.querySelector("#memoryReturnActions"),
+  memoryReturnToObjectButton: document.querySelector("#memoryReturnToObjectButton"),
   purposeTitle: document.querySelector("#purposeTitle"),
   purposeDescription: document.querySelector("#purposeDescription"),
   purposeContext: document.querySelector("#purposeContext"),
@@ -596,6 +602,9 @@ const taskState = {
     lastFailure: null,
   },
   selectedContext: null,
+  objectReturn: null,
+  objectDetailReturn: null,
+  contextObject: null,
   activityDetail: {
     recordId: "",
     seq: 0,
@@ -2894,6 +2903,7 @@ async function saveSettings(options = {}) {
         state.settingsDraftBaseline ??= state.settingsBaseline ?? {};
         state.settingsVersion = fresh.version;
         state.settingsBaseline = normalizeBridgeBaseline(fresh.config);
+        state.bridgeBaselineInstances = state.settingsBaseline.bridges?.instances ?? [];
         state.settingsMetadata = normalizeMetadata(
           fresh?.metadata ?? state.settingsMetadata,
         );
@@ -4300,6 +4310,13 @@ async function stopDebug() {
     setInlineError(elements.debugError, "服务未返回调试会话 id，无法调用停止接口。");
     return;
   }
+  if (
+    !window.confirm(
+      "停止临时调试？只会撤销临时覆盖；已经发生的发送与费用不会回滚，在途请求也不会被取消。",
+    )
+  ) {
+    return;
+  }
   setInlineError(elements.debugError, "");
   setBusy(elements.stopDebugButton, true);
   try {
@@ -5691,11 +5708,26 @@ function routeTo(path, { replace = false } = {}) {
   }
 }
 
-function focusPageHeading(root) {
-  const heading = root?.querySelector(".view-heading h2");
+function focusPageHeading(root, pageName = "") {
+  const activePage = pageName
+    ? root?.querySelector(`[data-task-page="${String(pageName)}"]`)
+    : null;
+  const heading =
+    activePage?.querySelector(".page-head h3") ??
+    root?.querySelector(".view-heading h2");
   if (!heading || typeof heading.focus !== "function") return;
   heading.setAttribute("tabindex", "-1");
   heading.focus({ preventScroll: true });
+}
+
+function syncPageContext(route) {
+  const root = taskElements.roots[route.root];
+  const node = root?.querySelector("[data-page-context]");
+  if (!node) return;
+  const crumb = root
+    ?.querySelector(`[data-task-page="${String(route.page)}"] .page-head .crumb`)
+    ?.textContent?.trim();
+  setNodeText(node, `当前位置：${crumb || ROOT_TITLES[route.root]}`);
 }
 
 function restorePagePosition(route) {
@@ -5706,10 +5738,16 @@ function restorePagePosition(route) {
   const run = () => {
     if (root) root.scrollTop = restore.scrollTop ?? 0;
     if (restore.focusId) {
-      const target = [...document.querySelectorAll("[data-record-id],[data-object-id]")].find(
+      const scope = root || document;
+      const nodes =
+        typeof scope.querySelectorAll === "function"
+          ? scope.querySelectorAll("[data-record-id],[data-object-id],[data-context-id]")
+          : [];
+      const target = [...nodes].find(
         (node) =>
           node.dataset.recordId === restore.focusId ||
-          node.dataset.objectId === restore.focusId,
+          node.dataset.objectId === restore.focusId ||
+          node.dataset.contextId === restore.focusId,
       );
       if (target && typeof target.focus === "function") {
         target.focus({ preventScroll: true });
@@ -5780,14 +5818,22 @@ function applyRoute() {
   const title = PAGE_TITLES[route.page] ?? ROOT_TITLES[route.root];
   setNodeText(elements.viewTitle, title);
   document.title = `${title} · bot-clotho 本地控制台`;
+  if (document.body?.dataset) {
+    document.body.dataset.taskRoot = route.root;
+    document.body.dataset.taskPage = route.page;
+  }
   syncTaskSubnav(route);
+  syncPageContext(route);
   placeConfigForm(route);
   loadPageData(route);
+  const restoring = taskState.pendingRestore?.page === route.page;
   restorePagePosition(route);
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(() => focusPageHeading(root));
-  } else {
-    focusPageHeading(root);
+  if (!restoring) {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => focusPageHeading(root, route.page));
+    } else {
+      focusPageHeading(root, route.page);
+    }
   }
 }
 
@@ -6025,21 +6071,36 @@ async function actOnConnection(instanceId, action) {
       `[data-connection-action="${action}"]`,
     );
     if (replacement && !replacement.disabled) replacement.focus();
-    else focusPageHeading(taskElements.roots.run);
+    else focusPageHeading(taskElements.roots.run, "run-connection-detail");
   }
 }
 
 function updateActivityContextNote() {
   const note = taskElements.activityContextNote;
+  const context = taskState.selectedContext;
+  const canReturn = Boolean(taskState.objectDetail.objectId);
+  if (taskElements.activityContextActions) {
+    taskElements.activityContextActions.hidden = !context && !canReturn;
+  }
+  if (taskElements.activityReturnToObjectButton) {
+    taskElements.activityReturnToObjectButton.hidden = !canReturn;
+  }
+  if (taskElements.activityOpenMemoryButton) {
+    taskElements.activityOpenMemoryButton.hidden = !context;
+    taskElements.activityOpenMemoryButton.disabled = !context?.scopeKey;
+  }
   if (!note) return;
+  const prefix = context
+    ? `来自对象详情：${safeServerText(String(context.displayLabel || context.contextId))}。`
+    : "";
   const applied = state.ledger.applied;
   if (!applied) {
-    setNodeText(note, "尚未应用查询条件。");
+    setNodeText(note, `${prefix}尚未应用查询条件。`);
     return;
   }
   setNodeText(
     note,
-    `已应用条件：${ledgerConditionsLabel(applied)}。导出和翻页都基于这组条件；详情每次重新授权读取。`,
+    `${prefix}已应用条件：${ledgerConditionsLabel(applied)}。导出和翻页都基于这组条件；详情每次重新授权读取。`,
   );
 }
 
@@ -6289,6 +6350,9 @@ function renderPersonaEffective() {
 }
 
 function renderMemoryTargetNote() {
+  if (taskElements.memoryReturnActions) {
+    taskElements.memoryReturnActions.hidden = !taskState.objectDetail.objectId;
+  }
   const note = taskElements.memoryTargetNote;
   if (!note) return;
   const target = taskState.memoryTarget;
@@ -6412,10 +6476,10 @@ function describeObjectAppearance(label) {
   return `${label} · 第 ${list.pageIndex + 1} 页`;
 }
 
-async function loadObjects(kind, { notify = false } = {}) {
+async function loadObjects(kind, { notify = false, intent: retryIntent = null } = {}) {
   const list = taskState.objects;
   // 新查询可以打断在途的旧请求：seq 校验保证旧响应不覆盖新结果。
-  const intent = objectsIntent(kind);
+  const intent = retryIntent ?? objectsIntent(kind);
   if (!intent) return;
   if (!state.token) {
     setInlineError(taskElements.objectError, "需要控制台令牌才能查询对象目录。");
@@ -6495,6 +6559,12 @@ function renderObjects() {
     button.append(title, meta);
     button.addEventListener("click", () => {
       taskState.pendingRestore = null;
+      taskState.objectReturn = {
+        applied: taskState.objects.applied,
+        scrollTop: taskElements.roots.objects?.scrollTop ?? 0,
+            focusId: item.objectId,
+      };
+      taskState.objectDetailReturn = null;
       routeTo(
         buildPath({
           root: "objects",
@@ -6569,6 +6639,9 @@ function ensureObjectDetail(kind, objectId) {
     detail.loadedAt = 0;
     detail.seq += 1;
     taskState.selectedContext = null;
+    taskState.contextObject = null;
+    taskState.memoryTarget = null;
+    taskState.objectDetailReturn = null;
     renderObjectDetailHeader();
     renderObjectContexts();
     renderSelectedContext();
@@ -6718,17 +6791,72 @@ function renderObjectContexts() {
   renderContextPager();
 }
 
+function rememberObjectDetailReturn(context = taskState.selectedContext) {
+  const detail = taskState.objectDetail;
+  if (!detail.objectId) return;
+  taskState.objectDetailReturn = {
+    kind: detail.kind,
+    objectId: detail.objectId,
+    scrollTop: taskElements.roots.objects?.scrollTop ?? 0,
+        focusId: taskState.contextObject?.contextId || context?.contextId || "",
+  };
+}
+
+function returnToObjectDirectory() {
+  const saved = taskState.objectReturn;
+  if (saved) {
+    const applied = saved.applied ?? {
+      kind: selectedObjectKind(),
+      q: selectedObjectQuery(),
+    };
+    if (taskElements.objectKind) taskElements.objectKind.value = applied.kind ?? "person";
+    if (taskElements.objectQuery) taskElements.objectQuery.value = applied.q ?? "";
+  }
+  routeTo("#/objects");
+  if (saved) {
+    taskState.pendingRestore = {
+      page: "objects-directory",
+      root: "objects",
+      scrollTop: saved.scrollTop,
+      focusId: saved.focusId,
+    };
+  }
+}
+
+function returnToObjectDetail() {
+  const saved = taskState.objectDetailReturn;
+  if (!saved) return;
+  routeTo(
+    buildPath({
+      root: "objects",
+      page: "objects-detail",
+      params: { kind: saved.kind, objectId: saved.objectId },
+    }),
+  );
+  taskState.pendingRestore = {
+    page: "objects-detail",
+    root: "objects",
+    scrollTop: saved.scrollTop,
+    focusId: saved.focusId,
+  };
+}
+
 function selectContext(context) {
   taskState.selectedContext = context;
-  if (context.scopeKey) {
-    taskState.memoryTarget = {
-      routeId: context.routeId ?? "",
-      userId: context.userId ?? "",
-      scopeKey: context.scopeKey,
-      label: context.displayLabel || context.contextId,
-    };
-    renderMemoryTargetNote();
-  }
+  taskState.contextObject = {
+    kind: taskState.objectDetail.kind,
+    objectId: taskState.objectDetail.objectId,
+    contextId: context.contextId,
+  };
+  taskState.memoryTarget = context.scopeKey
+    ? {
+        routeId: context.routeId ?? "",
+        userId: context.userId ?? "",
+        scopeKey: context.scopeKey,
+        label: context.displayLabel || context.contextId,
+      }
+    : null;
+  renderMemoryTargetNote();
   renderObjectContexts();
   renderSelectedContext();
 }
@@ -6764,6 +6892,7 @@ function renderSelectedContext() {
 function viewSelectedContextActivity() {
   const context = taskState.selectedContext;
   if (!context?.routeId) return;
+  rememberObjectDetailReturn(context);
   if (elements.ledgerRouteId) elements.ledgerRouteId.value = context.routeId;
   if (elements.ledgerUserId) elements.ledgerUserId.value = context.userId ?? "";
   if (elements.ledgerFrom) elements.ledgerFrom.value = "";
@@ -6775,6 +6904,9 @@ function viewSelectedContextActivity() {
 function openSelectedContextMemory() {
   const context = taskState.selectedContext;
   if (!context?.scopeKey) return;
+  if (taskState.route?.page === "objects-detail") {
+    rememberObjectDetailReturn(context);
+  }
   taskState.memoryTarget = {
     routeId: context.routeId ?? "",
     userId: context.userId ?? "",
@@ -6783,12 +6915,13 @@ function openSelectedContextMemory() {
   };
   routeTo("#/objects/memory");
   renderMemoryTargetNote();
-  loadMemories({ key: context.scopeKey });
 }
 
 function clearSelectedContext() {
   taskState.selectedContext = null;
+  taskState.contextObject = null;
   taskState.memoryTarget = null;
+  taskState.objectDetailReturn = null;
   renderSelectedContext();
   renderObjectContexts();
   renderMemoryTargetNote();
@@ -6802,7 +6935,11 @@ function resetObjectDirectory() {
 
 function resetObjectContexts() {
   taskState.selectedContext = null;
+  taskState.contextObject = null;
+  taskState.memoryTarget = null;
+  taskState.objectDetailReturn = null;
   renderSelectedContext();
+  renderMemoryTargetNote();
   loadObjectContexts("new");
 }
 
@@ -7109,7 +7246,6 @@ function rebuildBridgeInstancesFromConfig(config) {
   const bridges = config?.bridges;
   if (!bridges) return false;
   fillBridgeEditor(bridges);
-  state.bridgeBaselineInstances = normalizeBridgeBaseline(bridges).instances ?? [];
   return true;
 }
 
@@ -7168,7 +7304,7 @@ async function refreshConflictSource() {
     const baseline = normalizeBridgeBaseline(freshConfig);
     if (typeof fresh?.version !== "undefined") state.settingsVersion = fresh.version;
     state.settingsBaseline = baseline;
-    state.bridgeBaselineInstances = baseline.instances ?? [];
+    state.bridgeBaselineInstances = baseline.bridges?.instances ?? [];
     state.settingsMetadata = normalizeMetadata(fresh.metadata ?? state.settingsMetadata);
     if (isPlainObject(fresh.presets)) state.settingsPresets = fresh.presets;
     const entries = conflictEntries(state.settingsBaseline, collectConfigPatch());
@@ -7234,6 +7370,27 @@ function bindEvents() {
   if (taskElements.activityDetailBackButton) {
     taskElements.activityDetailBackButton.addEventListener("click", returnToActivityList);
   }
+  if (taskElements.objectDetailBackButton) {
+    taskElements.objectDetailBackButton.addEventListener("click", returnToObjectDirectory);
+  }
+  if (taskElements.activityReturnToObjectButton) {
+    taskElements.activityReturnToObjectButton.addEventListener(
+      "click",
+      returnToObjectDetail,
+    );
+  }
+  if (taskElements.activityOpenMemoryButton) {
+    taskElements.activityOpenMemoryButton.addEventListener(
+      "click",
+      openSelectedContextMemory,
+    );
+  }
+  if (taskElements.memoryReturnToObjectButton) {
+    taskElements.memoryReturnToObjectButton.addEventListener(
+      "click",
+      returnToObjectDetail,
+    );
+  }
   if (taskElements.objectSearchButton) {
     taskElements.objectSearchButton.addEventListener("click", () => loadObjects("new"));
   }
@@ -7248,7 +7405,9 @@ function bindEvents() {
   if (taskElements.objectRetryButton) {
     taskElements.objectRetryButton.addEventListener("click", () => {
       const failure = taskState.objects.lastFailure;
-      loadObjects(failure?.kind ?? "refresh");
+      loadObjects(failure?.kind ?? "refresh", {
+        intent: failure?.intent ?? null,
+      });
     });
   }
   if (taskElements.objectPrevButton) {

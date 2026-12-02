@@ -10,9 +10,11 @@ const testDir = path.dirname(new URL(import.meta.url).pathname);
 const projectRoot = path.resolve(testDir, "..");
 const indexPath = path.join(projectRoot, "public", "index.html");
 const appPath = path.join(projectRoot, "public", "app.js");
+const stylesPath = path.join(projectRoot, "public", "styles.css");
 
 const html = await readFile(indexPath, "utf8");
 const app = await readFile(appPath, "utf8");
+const styles = await readFile(stylesPath, "utf8");
 
 const ROOT_VIEWS = ["run", "objects", "robot", "maintenance"];
 const ROOT_LABELS = {
@@ -935,4 +937,333 @@ test("ledger keeps applied conditions separate from edited fields and retries th
   assert.equal(nodes.get("#ledgerRetryRow").hidden, true);
   assert.match(nodes.get("#ledgerBody").children[0].children.map((cell) => cell.textContent).join("|"), /retried-1/);
   assert.match(cursorInfo(), /第 3 页/);
+});
+
+test("object detail, activity and memory keep an explicit return path with the applied query", async () => {
+  const nodes = new Map();
+  const nodeFor = (selector) => {
+    if (!nodes.has(selector)) nodes.set(selector, makeStubNode());
+    return nodes.get(selector);
+  };
+  const jsonResponse = (payload, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    text: async () => JSON.stringify(payload),
+    json: async () => payload,
+  });
+  const hashHandlers = [];
+  const calls = { objects: [], contexts: 0, memories: 0, ledger: 0 };
+  const contexts = [
+    {
+      contextId: "context-1",
+      kind: "private",
+      displayLabel: "与测试对象的私聊",
+      routeId: "route-1",
+      userId: "user-1",
+      scopeKey: "scope-1",
+    },
+    {
+      contextId: "context-2",
+      kind: "group",
+      displayLabel: "没有可靠 scope 的群",
+      routeId: "route-2",
+      userId: "user-2",
+    },
+  ];
+  const storage = {
+    getItem(key) {
+      return key === "clotho.console.token" ? "test-token" : null;
+    },
+    setItem() {},
+    removeItem() {},
+  };
+  const documentStub = {
+    querySelector: nodeFor,
+    querySelectorAll() {
+      return [];
+    },
+    getElementById(id) {
+      return nodeFor(`#${id}`);
+    },
+    createElement() {
+      return makeStubNode();
+    },
+    createDocumentFragment() {
+      return makeStubNode();
+    },
+    addEventListener() {},
+    body: makeStubNode(),
+    documentElement: makeStubNode(),
+    title: "",
+    activeElement: null,
+  };
+  const windowStub = {
+    location: {
+      hash: "#/objects",
+      pathname: "/",
+      search: "",
+      href: "http://127.0.0.1:3210/",
+    },
+    addEventListener(type, handler) {
+      if (type === "hashchange") hashHandlers.push(handler);
+    },
+    removeEventListener() {},
+    matchMedia() {
+      return { matches: false, addEventListener() {} };
+    },
+    history: { replaceState() {} },
+    setInterval() {
+      return 1;
+    },
+    clearInterval() {},
+    setTimeout(callback) {
+      return globalThis.setTimeout(callback, 0);
+    },
+    clearTimeout() {},
+  };
+  globalThis.document = documentStub;
+  globalThis.window = windowStub;
+  globalThis.history = windowStub.history;
+  globalThis.sessionStorage = storage;
+  globalThis.localStorage = storage;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.startsWith("/api/console/objects?") && !target.includes("/contexts")) {
+      calls.objects.push(target);
+      return jsonResponse({
+        items: [
+          {
+            objectId: "object-1",
+            kind: "person",
+            displayLabel: "测试对象一",
+            status: "active",
+          },
+        ],
+        nextCursor: null,
+      });
+    }
+    if (target.startsWith("/api/console/objects/object-1/contexts")) {
+      calls.contexts += 1;
+      return jsonResponse({ items: contexts, nextCursor: null });
+    }
+    if (target.startsWith("/api/memories")) {
+      calls.memories += 1;
+      return jsonResponse({ key: "scope-1", items: [], scopes: [], count: 0 });
+    }
+    if (target.startsWith("/api/ledger?")) {
+      calls.ledger += 1;
+      return jsonResponse({ items: [], nextCursor: null });
+    }
+    if (target === "/api/console") return jsonResponse({ sections: {} });
+    return jsonResponse({});
+  };
+  await import(new URL(`file://${appPath}?object-return-case=1`).href);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const fireRoute = async () => {
+    for (const handler of hashHandlers) handler();
+    await tick();
+    await tick();
+  };
+  const click = (node) => {
+    const handler = node.listeners.get("click")?.[0];
+    assert.ok(handler, "expected a click handler");
+    handler();
+  };
+
+  nodes.get("#objectQuery").value = "alice";
+  click(nodes.get("#objectSearchButton"));
+  await tick();
+  assert.ok(
+    calls.objects.some((target) => target.includes("q=alice")),
+    "search must apply the explicit query",
+  );
+  const objectButton = nodes
+    .get("#objectList")
+    .children.find((child) => child.dataset.objectId === "object-1");
+  assert.ok(objectButton, "object directory must render the returned object");
+  click(objectButton);
+  await fireRoute();
+  assert.equal(windowStub.location.hash, "#/objects/person/object-1");
+  assert.equal(nodes.get("#contextList").children.length, 2);
+
+  click(nodes.get("#contextList").children[0]);
+  assert.equal(nodes.get("#openContextMemoryButton").disabled, false);
+  click(nodes.get("#viewContextActivityButton"));
+  await fireRoute();
+  assert.equal(windowStub.location.hash, "#/run/activity");
+  assert.equal(nodes.get("#activityContextActions").hidden, false);
+  assert.equal(nodes.get("#activityOpenMemoryButton").disabled, false);
+  assert.match(nodes.get("#activityContextNote").textContent, /来自对象详情/);
+
+  const memoriesBefore = calls.memories;
+  click(nodes.get("#activityOpenMemoryButton"));
+  await fireRoute();
+  assert.equal(windowStub.location.hash, "#/objects/memory");
+  assert.equal(calls.memories, memoriesBefore + 1, "memory must load once per explicit scope");
+  assert.equal(nodes.get("#memoryReturnActions").hidden, false);
+  assert.match(nodes.get("#memoryTargetNote").textContent, /scope-1/);
+
+  click(nodes.get("#memoryReturnToObjectButton"));
+  await fireRoute();
+  assert.equal(windowStub.location.hash, "#/objects/person/object-1");
+  assert.equal(nodes.get("#selectedContextPanel").hidden, false);
+  assert.match(nodes.get("#selectedContextSummary").textContent, /与测试对象的私聊/);
+
+  click(nodes.get("#objectDetailBackButton"));
+  await fireRoute();
+  assert.equal(windowStub.location.hash, "#/objects");
+  assert.equal(nodes.get("#objectQuery").value, "alice");
+  assert.ok(
+    nodes.get("#objectList").children.some((child) => child.dataset.objectId === "object-1"),
+    "returning to the directory must keep the applied result page",
+  );
+
+  const again = nodes
+    .get("#objectList")
+    .children.find((child) => child.dataset.objectId === "object-1");
+  click(again);
+  await fireRoute();
+  click(nodes.get("#contextList").children[1]);
+  assert.equal(nodes.get("#openContextMemoryButton").disabled, true);
+  assert.match(nodes.get("#selectedContextScope").textContent, /不能写记忆/);
+});
+
+test("all sixteen route pages expose a per-page A-direction heading and flow banner", () => {
+  const pages = [
+    ...html.matchAll(
+      /<section class="task-page" data-task-page="([^"]+)"[^>]*>\s*<header class="page-head">\s*<p class="crumb">([^<]+)<\/p>\s*<h3[^>]*>/g,
+    ),
+  ].map((match) => ({ page: match[1], crumb: match[2].trim() }));
+  assert.equal(pages.length, 16, "each of the sixteen task routes needs one page head");
+  assert.equal(new Set(pages.map((item) => item.page)).size, 16);
+  const expectedCrumbs = {
+    run: "运行 / 当前情况",
+    "run-connections": "运行 / 连接",
+    "run-connection-config": "运行 / 连接 / 配置",
+    "run-connection-detail": "运行 / 连接 / 实例",
+    "run-activity": "运行 / 活动",
+    "run-activity-detail": "运行 / 活动 / 详情",
+    "objects-directory": "会话与对象 / 目录",
+    "objects-detail": "会话与对象 / 对象详情",
+    "objects-memory": "会话与对象 / 会话记忆",
+    "robot-directory": "机器人 / 用途目录",
+    "robot-editor": "机器人 / 用途编辑",
+    "robot-review": "机器人 / 核对并保存",
+    "maintenance-directory": "维护 / 任务目录",
+    "maintenance-diagnostics": "维护 / 排查问题",
+    "maintenance-debug": "维护 / 临时调试",
+    "maintenance-backup": "维护 / 数据保护",
+  };
+  for (const [page, crumb] of Object.entries(expectedCrumbs)) {
+    assert.equal(
+      pages.find((item) => item.page === page)?.crumb,
+      crumb,
+      `${page} must keep its task-root crumb`,
+    );
+  }
+
+  const flowCards = [
+    ...html.matchAll(/<a class="flow-card" href="([^"]+)" data-route="([^"]+)">/g),
+  ];
+  assert.equal(flowCards.length, 4, "the run page keeps the four continuous-task entries");
+  assert.deepEqual(
+    flowCards.map((item) => item[1]),
+    ["#/run/connections", "#/objects", "#/robot/review", "#/maintenance/backup"],
+  );
+
+  const flows = [...html.matchAll(/data-flow="([^"]+)"/g)].map((match) => match[1]);
+  assert.ok(flows.length >= 10, "the four continuous flows must explain their steps on route pages");
+  for (const flow of ["connection", "activity", "object", "memory", "config", "debug", "backup"]) {
+    assert.ok(flows.includes(flow), `missing ${flow} flow banner`);
+  }
+  assert.ok(
+    /保存配置 ≠ 启用实例 ≠ 启动进程/.test(html) &&
+      /验证通过也不切换正式数据根/.test(html),
+    "flow copy must keep the save/enable/start and validate/restore boundaries",
+  );
+  assert.ok(
+    !/显式启用/.test(html),
+    "the shell must not promise an enable action that only exists as a saved config intent",
+  );
+  assert.match(
+    html,
+    /启用意图在本页实例字段中声明/,
+    "the connection flow must name where the enable intent is actually edited",
+  );
+});
+
+test("the A-direction shell keeps every low-frequency real operation reachable", () => {
+  const requiredOperations = [
+    "connectionsRefreshButton",
+    "connectionDetailActions",
+    "ledgerSubmitButton",
+    "ledgerNextButton",
+    "exportLedgerButton",
+    "objectSearchButton",
+    "contextNextButton",
+    "viewContextActivityButton",
+    "openContextMemoryButton",
+    "activityReturnToObjectButton",
+    "activityOpenMemoryButton",
+    "objectDetailBackButton",
+    "memoryReturnToObjectButton",
+    "memoryForm",
+    "configForm",
+    "discardConfigButton",
+    "saveConfigButton",
+    "reviewConflictApplyButton",
+    "reviewConflictRefreshButton",
+    "startDebugButton",
+    "updateDebugButton",
+    "stopDebugButton",
+    "requestBackupButton",
+    "uploadBackupButton",
+    "validateRestoreButton",
+    "reconnectButton",
+    "qzoneLoginButton",
+    "qzonePublishButton",
+    "refreshStickersButton",
+    "refreshIdentityButton",
+    "refreshBackupsButton",
+    "applyPresetButton",
+    "pauseToggle",
+  ];
+  const ids = htmlIds();
+  for (const id of requiredOperations) {
+    assert.ok(ids.has(id), `operation #${id} must remain in the production shell`);
+  }
+  assert.ok(
+    !/阿岚|合成数据|data-testid="draft-button"/.test(html),
+    "prototype-only synthetic labels must not leak into the production shell",
+  );
+  assert.ok(
+    !/1290|135 项合成/.test(html),
+    "prototype check counts are not product verification",
+  );
+});
+
+test("the A-direction stylesheet is warm neutral, serif and single-rail", () => {
+  assert.match(styles, /--paper:\s*#faf9f6/);
+  assert.match(styles, /--side:\s*#f0eeea/);
+  assert.match(styles, /"Source Han Serif SC"/);
+  assert.match(styles, /"SimSun"/);
+  assert.match(
+    styles,
+    /grid-template-columns:\s*var\(--sidebar-width\)\s+minmax\(0,\s*1fr\)/,
+    "the shell must not reserve an empty third rail column",
+  );
+  assert.match(styles, /\.flow-banner\s*\{/);
+  assert.match(styles, /\.page-head\s*\{/);
+  assert.match(styles, /@media \(max-width: 900px\)/);
+  const aLayer = styles.slice(
+    styles.indexOf("逐页 A 原型：暖中性、线轴与宋体节奏"),
+  );
+  assert.ok(aLayer.length > 1000, "the A-direction layer must be present");
+  assert.ok(
+    !/box-shadow:/.test(aLayer.replace(/box-shadow:\s*none\s*;/g, "")),
+    "the A-direction layer should use thin borders, not shadows",
+  );
 });

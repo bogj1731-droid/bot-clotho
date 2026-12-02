@@ -30,6 +30,28 @@
           <button class="drawer-close" id="drawerCloseButton" type="button" aria-label="关闭导航">关闭</button>
         </div>
 
+        <nav class="primary-nav" aria-label="主导航">
+          <div class="nav-group" aria-labelledby="navGroupTasks">
+            <h2 class="nav-group-label" id="navGroupTasks">按任务</h2>
+            <button class="nav-item is-active" type="button" data-view="run" id="nav-run" aria-controls="view-run" aria-current="page">
+              <span class="nav-index" aria-hidden="true">01</span>
+              <span>运行</span>
+            </button>
+            <button class="nav-item" type="button" data-view="objects" id="nav-objects" aria-controls="view-objects">
+              <span class="nav-index" aria-hidden="true">02</span>
+              <span>会话与对象</span>
+            </button>
+            <button class="nav-item" type="button" data-view="robot" id="nav-robot" aria-controls="view-robot">
+              <span class="nav-index" aria-hidden="true">03</span>
+              <span>机器人</span>
+            </button>
+            <button class="nav-item" type="button" data-view="maintenance" id="nav-maintenance" aria-controls="view-maintenance">
+              <span class="nav-index" aria-hidden="true">04</span>
+              <span>维护</span>
+            </button>
+          </div>
+        </nav>
+
         <div class="badge-row">
           <span class="badge badge-demo" id="demoBadge">本地演示</span>
           <span class="badge badge-neutral" id="connectionBadge">未连接</span>
@@ -61,28 +83,6 @@
         </label>
 
         <p class="sidebar-reminder" id="railReminder">等待读取状态</p>
-
-        <nav class="primary-nav" aria-label="主导航">
-          <div class="nav-group" aria-labelledby="navGroupTasks">
-            <h2 class="nav-group-label" id="navGroupTasks">按任务</h2>
-            <button class="nav-item is-active" type="button" data-view="run" id="nav-run" aria-controls="view-run" aria-current="page">
-              <span class="nav-index" aria-hidden="true">01</span>
-              <span>运行</span>
-            </button>
-            <button class="nav-item" type="button" data-view="objects" id="nav-objects" aria-controls="view-objects">
-              <span class="nav-index" aria-hidden="true">02</span>
-              <span>会话与对象</span>
-            </button>
-            <button class="nav-item" type="button" data-view="robot" id="nav-robot" aria-controls="view-robot">
-              <span class="nav-index" aria-hidden="true">03</span>
-              <span>机器人</span>
-            </button>
-            <button class="nav-item" type="button" data-view="maintenance" id="nav-maintenance" aria-controls="view-maintenance">
-              <span class="nav-index" aria-hidden="true">04</span>
-              <span>维护</span>
-            </button>
-          </div>
-        </nav>
 
         <div class="side-footer">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -139,37 +139,79 @@
         <div class="views" id="views">
           <!-- 任务架构：四个固定任务根。旧的九个管理面板仍是唯一控件来源，启动时由 app.js 归位到对应任务子页，不复制控件。 -->
           <section class="view is-active" id="view-run" data-view="run" data-tabpanel="run" aria-labelledby="nav-run" tabindex="-1">
-            <div class="view-heading task-heading">
+            <header class="view-heading task-heading">
               <div>
-                <div class="eyebrow">任务一 · 让它跑起来</div>
+                <p class="eyebrow">任务一 · 让它跑起来</p>
                 <h2>运行</h2>
-                <p>先看当前情况，再看连接与实例；配置、保存、启用与启动是分开的步骤。没有服务端返回的就绪证据时，这里只显示未知。</p>
+                <p class="lede">先看当前情况，再看连接与实例；配置、保存、启用与启动是分开的步骤。没有服务端返回的就绪证据时，这里只显示未知。</p>
               </div>
               <nav class="task-subnav" aria-label="运行子页">
                 <a class="task-subnav-link" href="#/run" data-route="/run">当前情况</a>
                 <a class="task-subnav-link" href="#/run/connections" data-route="/run/connections">连接</a>
                 <a class="task-subnav-link" href="#/run/activity" data-route="/run/activity">活动</a>
               </nav>
-            </div>
+            </header>
             <p class="task-context" data-page-context="run">正在查看：本机运行摘要。数据来自 /api/runtime 与 /api/status。</p>
 
             <section class="task-page" data-task-page="run" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">运行 / 当前情况</p>
                 <h3>当前情况</h3>
-                <p>运行摘要与问题提示保持服务端原值；需要处理连接时进入“连接”子页。</p>
-              </div>
+                <p class="lede">运行摘要与问题提示保持服务端原值；需要处理连接时进入“连接”子页。</p>
+              </header>
+              <section class="flow-grid" aria-label="四条连续任务">
+                <a class="flow-card" href="#/run/connections" data-route="/run/connections">
+                  <span class="flow-index">01</span>
+                  <strong>把连接跑到就绪</strong>
+                  <p>编辑配置（含启用声明）→ 核对 → 保存 → 显式启动 → 真实就绪。</p>
+                  <span class="flow-state">从“连接”开始</span>
+                </a>
+                <a class="flow-card" href="#/objects" data-route="/objects">
+                  <span class="flow-index">02</span>
+                  <strong>找到对象再看活动</strong>
+                  <p>查人物或群 → 选择会话 scope → 活动与记忆只认这个范围。</p>
+                  <span class="flow-state">进入“会话与对象”</span>
+                </a>
+                <a class="flow-card" href="#/robot/review" data-route="/robot/review">
+                  <span class="flow-index">03</span>
+                  <strong>编辑用途并核对保存</strong>
+                  <p>四个用途共享草稿 → 核对差异 → 版本化保存；409 逐字段选择。</p>
+                  <span class="flow-state">查看未提交变更</span>
+                </a>
+                <a class="flow-card" href="#/maintenance/backup" data-route="/maintenance/backup">
+                  <span class="flow-index">04</span>
+                  <strong>调试与备份验证</strong>
+                  <p>临时调试版本保护 → 创建备份 202 → 上传并验证；验证不等于恢复。</p>
+                  <span class="flow-state">进入“维护”</span>
+                </a>
+              </section>
               <div data-compose="run-summary"></div>
             </section>
 
             <section class="task-page" data-task-page="run-connections" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">运行 / 连接</p>
                 <h3>连接</h3>
-                <p>这里只读取声明与真实运行状态。新增或修改连接配置后先保存，再回到实例详情显式启用或启动。</p>
-              </div>
+                <p class="lede">这里只读取声明与真实运行状态。新增或修改连接配置后先保存，再回到实例详情显式启动；启用意图随配置保存，不等于已启动。</p>
+              </header>
+              <details class="flow-banner" data-flow="connection">
+                <summary><span>连续任务 · 从配置到就绪</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>打开配置编辑实例与启用声明；新实例默认关闭</li>
+                    <li>核对差异，确认没有覆盖服务端秘密</li>
+                    <li>版本化保存；保存只写配置，不启动进程</li>
+                    <li>在实例详情显式启动，等待服务端回执</li>
+                    <li>核对账号、owner 与真实就绪</li>
+                  </ol>
+                  <p class="hint">保存配置 ≠ 启用实例 ≠ 启动进程；动作成功只表示服务端受理，不等于 ready。</p>
+                </div>
+              </details>
               <p class="task-context" id="connectionsContext">正在查看：Bridge 实例声明与运行状态</p>
               <div class="inline-error" id="connectionsError" role="alert" hidden></div>
               <div class="action-row">
                 <a class="secondary-button" href="#/run/connections/config" data-route="/run/connections/config">新建 / 编辑连接配置</a>
+                <a class="secondary-button" href="#/robot/review" data-route="/robot/review">核对并保存草稿</a>
                 <button class="secondary-button" id="connectionsRefreshButton" type="button">刷新实例状态</button>
               </div>
               <p class="field-note">保存配置 ≠ 启用实例 ≠ 启动进程；新实例默认关闭，启动/停止/切换必须在实例详情逐次确认。</p>
@@ -177,25 +219,66 @@
             </section>
 
             <section class="task-page" data-task-page="run-connection-config" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">运行 / 连接 / 配置</p>
                 <h3>连接配置</h3>
-                <p>QQ 官方、OneBot 与 Bridge 实例共用同一份内存草稿。密钥留空表示保持现有值，页面不会回显明文。</p>
-              </div>
+                <p class="lede">QQ 官方、OneBot 与 Bridge 实例共用同一份内存草稿。密钥留空表示保持现有值，页面不会回显明文。</p>
+              </header>
+              <details class="flow-banner" data-flow="connection">
+                <summary><span>连续任务 · 保存之后还有三步</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>编辑本页连接字段与实例（含启用声明）</li>
+                    <li>核对逐字段差异，确认没有覆盖服务端秘密</li>
+                    <li>版本化保存；保存不启动进程</li>
+                    <li>回到连接详情显式启动</li>
+                    <li>核对账号、owner 与真实 ready</li>
+                  </ol>
+                </div>
+              </details>
               <p class="task-context" id="connectionConfigContext">正在配置：本机连接字段与 Bridge 实例</p>
-              <div data-compose="run-connection-config"></div>
-              <div id="connectionConfigFormHost" class="config-form-host"></div>
-              <div class="action-row">
-                <a class="primary-button" href="#/robot/review" data-route="/robot/review">去核对并保存草稿</a>
-                <a class="secondary-button" id="connectionConfigDetailLink" href="#/run/connections" data-route="/run/connections">返回连接列表</a>
+              <div class="grid-2">
+                <div class="stack">
+                  <div data-compose="run-connection-config"></div>
+                  <div id="connectionConfigFormHost" class="config-form-host"></div>
+                  <div class="action-row">
+                    <a class="primary-button" href="#/robot/review" data-route="/robot/review">去核对并保存草稿</a>
+                    <a class="secondary-button" id="connectionConfigDetailLink" href="#/run/connections" data-route="/run/connections">返回连接列表</a>
+                  </div>
+                  <p class="field-note">启用意图在本页实例字段中声明，随同一份草稿保存；保存只写配置，启动仍需回到连接详情按需操作，并核对真实就绪状态。</p>
+                </div>
+                <aside class="stack" aria-label="配置边界">
+                  <section class="card">
+                    <h4>秘密字段</h4>
+                    <p class="hint">留空表示保持服务端现值；页面不回显明文，草稿不会写入 URL 或浏览器存储。</p>
+                  </section>
+                  <section class="card">
+                    <h4>保存不会发生什么</h4>
+                    <p class="hint">不会自动启用实例、不会启动进程、不会切换 owner，也不会把配置保存当成账号核验通过。</p>
+                  </section>
+                </aside>
               </div>
-              <p class="field-note">保存只写入配置。启用意图与启动是下一步：回到连接详情按需操作，并核对真实就绪状态。</p>
             </section>
 
             <section class="task-page" data-task-page="run-connection-detail" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">运行 / 连接 / 实例</p>
                 <h3>连接实例详情</h3>
-                <p>声明、连接、账号核验、当前 owner 与运行状态分开显示；未知保持未知。</p>
-              </div>
+                <p class="lede">声明、连接、账号核验、当前 owner 与运行状态分开显示；未知保持未知。</p>
+              </header>
+              <details class="flow-banner" data-flow="connection">
+                <summary><span>连续任务 · 实例生命周期</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>配置已保存；启用声明随配置写入</li>
+                    <li>显式启动并等待回执</li>
+                    <li>账号核验</li>
+                    <li>owner 持有</li>
+                    <li>真实 ready 与代次</li>
+                  </ol>
+                  <p class="hint">启动/停止/切换沿用原确认；成功回执不等于账号已核验或 ready。</p>
+                </div>
+              </details>
               <p class="task-context" id="connectionDetailTitle">正在加载连接实例…</p>
               <div class="inline-error" id="connectionDetailError" role="alert" hidden></div>
               <div id="connectionDetailBody"></div>
@@ -208,19 +291,53 @@
             </section>
 
             <section class="task-page" data-task-page="run-activity" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">运行 / 活动</p>
                 <h3>活动</h3>
-                <p>唯一的活动列表入口。已应用条件、已访问游标链与页位都保留在本页；查询失败不覆盖正在显示的页。</p>
-              </div>
+                <p class="lede">唯一的活动列表入口。已应用条件、已访问游标链与页位都保留在本页；查询失败不覆盖正在显示的页。</p>
+              </header>
+              <details class="flow-banner" data-flow="activity">
+                <summary><span>连续任务 · 先限定范围，再翻页与查看详情</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>应用路线 / 用户 / 时间条件</li>
+                    <li>翻页只沿服务端返回的游标链</li>
+                    <li>失败时保留当前页与游标，提供重试</li>
+                    <li>进入详情重新授权读取</li>
+                    <li>返回恢复已应用条件、页位、滚动与行焦点</li>
+                  </ol>
+                  <p class="hint">导出只使用已应用条件；失败不推进游标。编辑中的筛选不会污染当前结果。</p>
+                </div>
+              </details>
               <p class="task-context" id="activityContextNote">正在查看：全部已授权活动</p>
+              <div class="action-row" id="activityContextActions" hidden>
+                <button class="secondary-button" id="activityReturnToObjectButton" type="button">返回对象详情</button>
+                <button class="secondary-button" id="activityOpenMemoryButton" type="button">用同一 scope 管理记忆</button>
+              </div>
               <div data-compose="run-activity"></div>
+              <div class="action-row">
+                <a class="secondary-button" href="#/run" data-route="/run">返回当前情况</a>
+              </div>
             </section>
 
             <section class="task-page" data-task-page="run-activity-detail" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">运行 / 活动 / 详情</p>
                 <h3>活动详情</h3>
-                <p>每次打开都重新向后端请求并按元数据授权校验；列表缓存不替代详情授权。</p>
-              </div>
+                <p class="lede">每次打开都重新向后端请求并按元数据授权校验；列表缓存不替代详情授权。</p>
+              </header>
+              <details class="flow-banner" data-flow="activity">
+                <summary><span>返回行为</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>详情独立重新读取</li>
+                    <li>撤回或越权时仍显示服务端原值</li>
+                    <li>返回列表不重新查询</li>
+                    <li>恢复已应用条件与游标页位</li>
+                    <li>恢复滚动位置与行焦点</li>
+                  </ol>
+                </div>
+              </details>
               <p class="task-context" id="activityDetailContext">正在加载活动详情…</p>
               <div class="inline-error" id="activityDetailError" role="alert" hidden></div>
               <div id="activityDetailBody"></div>
@@ -231,25 +348,38 @@
           </section>
 
           <section class="view" id="view-objects" data-view="objects" data-tabpanel="objects" aria-labelledby="nav-objects" tabindex="-1" hidden>
-            <div class="view-heading task-heading">
+            <header class="view-heading task-heading">
               <div>
-                <div class="eyebrow">任务二 · 找到这个人和这段关系</div>
+                <p class="eyebrow">任务二 · 找到这个人和这段关系</p>
                 <h2>会话与对象</h2>
-                <p>先查人物或群，再进入对象详情选择平台账号与会话；活动与记忆只使用明确选中的 route / scope。</p>
+                <p class="lede">先查人物或群，再进入对象详情选择平台账号与会话；活动与记忆只使用明确选中的 route / scope。</p>
               </div>
               <nav class="task-subnav" aria-label="对象子页">
                 <a class="task-subnav-link" href="#/objects" data-route="/objects">目录</a>
                 <a class="task-subnav-link" href="#/objects/memory" data-route="/objects/memory">会话记忆</a>
               </nav>
-            </div>
+            </header>
             <p class="task-context" data-page-context="objects">正在查看：对象目录与既有身份浏览</p>
 
             <section class="task-page" data-task-page="objects-directory" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">会话与对象 / 目录</p>
                 <h3>对象目录</h3>
-                <p>目录接口只返回当前授权范围内可见的对象；没有总数，也不做随机跳页。旧的身份与群浏览仍保留在下方。</p>
-              </div>
-              <section class="console-panel" id="objectDirectoryPanel">
+                <p class="lede">目录接口只返回当前授权范围内可见的对象；没有总数，也不做随机跳页。旧的身份与群浏览仍保留在下方。</p>
+              </header>
+              <details class="flow-banner" data-flow="object">
+                <summary><span>连续任务 · 对象要落到明确会话</span><span class="flow-step-count">4 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>按人物或群查找</li>
+                    <li>进入对象详情，选平台账号与会话</li>
+                    <li>用选中的 route / scope 查看活动或记忆</li>
+                    <li>清除选择后不默认回落到第一个范围</li>
+                  </ol>
+                  <p class="hint">contextId 只是稳定标识，不是授权凭据；对象身份、会话范围与受众是三层，不自动等同。</p>
+                </div>
+              </details>
+              <section class="card" id="objectDirectoryPanel">
                 <h3>按人物 / 群查找</h3>
                 <div class="object-directory-toolbar">
                   <label class="field">
@@ -285,10 +415,22 @@
             </section>
 
             <section class="task-page" data-task-page="objects-detail" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">会话与对象 / 对象详情</p>
                 <h3>对象详情</h3>
-                <p>对象身份与会话上下文分开读取。未明确选择会话前，不会用默认值加载活动或可写记忆。</p>
-              </div>
+                <p class="lede">对象身份与会话上下文分开读取。未明确选择会话前，不会用默认值加载活动或可写记忆。</p>
+              </header>
+              <details class="flow-banner" data-flow="object">
+                <summary><span>连续任务 · 先选会话，再决定去向</span><span class="flow-step-count">4 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>确认对象身份与平台账号</li>
+                    <li>在本页选择一个会话上下文</li>
+                    <li>带着明确 scope 查看活动或管理记忆</li>
+                    <li>返回时恢复对象页与已选会话</li>
+                  </ol>
+                </div>
+              </details>
               <p class="task-context" id="objectDetailTitle">尚未选择对象</p>
               <p class="field-note" id="objectDetailMeta"></p>
               <div class="inline-error" id="objectDetailError" role="alert" hidden></div>
@@ -296,6 +438,9 @@
                 <span>这个对象是：</span>
                 <button class="small-button" type="button" data-object-kind="person">人物</button>
                 <button class="small-button" type="button" data-object-kind="group">群</button>
+              </div>
+              <div class="action-row">
+                <button class="secondary-button" id="objectDetailBackButton" type="button">返回对象目录</button>
               </div>
               <section class="console-panel" aria-labelledby="objectContextTitle">
                 <h3 id="objectContextTitle">平台账号与会话</h3>
@@ -329,34 +474,51 @@
             </section>
 
             <section class="task-page" data-task-page="objects-memory" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">会话与对象 / 会话记忆</p>
                 <h3>会话记忆</h3>
-                <p>记忆按明确的 scopeKey 读取；从对象会话进入时会先选中该会话的 scope，不默认回落到第一个范围。</p>
-              </div>
+                <p class="lede">记忆按明确的 scopeKey 读取；从对象会话进入时会先选中该会话的 scope，不默认回落到第一个范围。</p>
+              </header>
+              <details class="flow-banner" data-flow="memory">
+                <summary><span>连续任务 · 记忆始终绑定一个范围</span><span class="flow-step-count">4 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>确认当前 scopeKey</li>
+                    <li>读取该范围已有记忆</li>
+                    <li>新增或删除都指明同一范围</li>
+                    <li>切换对象时重新选择，不复用旧 scope</li>
+                  </ol>
+                  <p class="hint">没有明确 scopeKey 时不提供可写记忆动作，也不默认使用第一个范围。</p>
+                </div>
+              </details>
               <p class="task-context" id="memoryTargetNote">正在查看：当前选择的记忆范围</p>
+              <div class="action-row" id="memoryReturnActions" hidden>
+                <button class="secondary-button" id="memoryReturnToObjectButton" type="button">返回对象详情</button>
+              </div>
               <div data-compose="objects-memory"></div>
             </section>
           </section>
 
           <section class="view" id="view-robot" data-view="robot" data-tabpanel="robot" aria-labelledby="nav-robot" tabindex="-1" hidden>
-            <div class="view-heading task-heading">
+            <header class="view-heading task-heading">
               <div>
-                <div class="eyebrow">任务三 · 让它像你</div>
+                <p class="eyebrow">任务三 · 让它像你</p>
                 <h2>机器人</h2>
-                <p>按用途编辑人格、模型、互动方式与空间媒体；所有用途共享一份草稿，最后在核对页一次版本化提交。</p>
+                <p class="lede">按用途编辑人格、模型、互动方式与空间媒体；所有用途共享一份草稿，最后在核对页一次版本化提交。</p>
               </div>
               <nav class="task-subnav" aria-label="机器人子页">
                 <a class="task-subnav-link" href="#/robot" data-route="/robot">用途目录</a>
                 <a class="task-subnav-link" href="#/robot/review" data-route="/robot/review">核对并保存</a>
               </nav>
-            </div>
+            </header>
             <p class="task-context" data-page-context="robot">正在查看：机器人用途与配置草稿</p>
 
             <section class="task-page" data-task-page="robot-directory" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">机器人 / 用途目录</p>
                 <h3>用途目录</h3>
-                <p>每个用途只显示相关字段，不再用一张“全部设置”长表作为唯一入口。高级字段与预设仍在对应用途或核对页可达。</p>
-              </div>
+                <p class="lede">每个用途只显示相关字段，不再用一张“全部设置”长表作为唯一入口。高级字段与预设仍在对应用途或核对页可达。</p>
+              </header>
               <div class="purpose-grid">
                 <a class="purpose-card" href="#/robot/persona" data-route="/robot/persona">
                   <strong>人格</strong>
@@ -383,10 +545,24 @@
             </section>
 
             <section class="task-page" data-task-page="robot-editor" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">机器人 / 用途编辑</p>
                 <h3 id="purposeTitle">用途编辑</h3>
-                <p id="purposeDescription">只显示当前用途相关的真实配置字段。</p>
-              </div>
+                <p class="lede" id="purposeDescription">只显示当前用途相关的真实配置字段。</p>
+              </header>
+              <details class="flow-banner" data-flow="config">
+                <summary><span>连续任务 · 修改不直接生效</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>在本用途编辑字段，草稿保留在内存</li>
+                    <li>切换到其他用途继续编辑，不丢失</li>
+                    <li>到核对页查看全部差异与秘密状态</li>
+                    <li>按版本保存；409 时逐字段选择</li>
+                    <li>保存只写配置，不启用、不启动、不重连</li>
+                  </ol>
+                  <p class="hint">秘密字段留空表示不更改；未改字段保留服务端最新值。</p>
+                </div>
+              </details>
               <p class="task-context" id="purposeContext">正在编辑：机器人配置草稿</p>
               <nav class="purpose-nav" id="purposeNav" aria-label="切换机器人用途">
                 <button class="purpose-nav-link" type="button" data-purpose="persona">人格</button>
@@ -403,14 +579,28 @@
               <p class="field-note">这里的修改先留在内存草稿；切换用途、页内跳转或普通侧栏导航不会丢失。秘密字段保持空白表示不更改。</p>
               <div class="action-row">
                 <a class="primary-button" href="#/robot/review" data-route="/robot/review">核对全部差异并保存</a>
+                <a class="secondary-button" href="#/robot" data-route="/robot">返回用途目录</a>
               </div>
             </section>
 
             <section class="task-page" data-task-page="robot-review" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">机器人 / 核对并保存</p>
                 <h3>核对并保存</h3>
-                <p>核对全部已改字段后一次提交；保存只写配置，不启用、不启动、不重连。遇 409 时逐字段选择，未改字段保留服务端最新值。</p>
-              </div>
+                <p class="lede">核对全部已改字段后一次提交；保存只写配置，不启用、不启动、不重连。遇 409 时逐字段选择，未改字段保留服务端最新值。</p>
+              </header>
+              <details class="flow-banner" data-flow="config">
+                <summary><span>连续任务 · 冲突时也不覆盖未选择字段</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>核对每个用途的草稿差异</li>
+                    <li>确认秘密字段留空或显式替换</li>
+                    <li>按读取版本提交</li>
+                    <li>409 时逐字段选择“我的草稿/最新服务端”</li>
+                    <li>未涉及字段保留服务端最新值，再提交</li>
+                  </ol>
+                </div>
+              </details>
               <div class="review-toolbar">
                 <p class="task-context" id="reviewVersion">配置版本未知</p>
                 <p class="task-context" id="reviewDraftState">尚未读取设置</p>
@@ -430,28 +620,32 @@
               </section>
               <div data-compose="review-meta"></div>
               <div id="reviewFormHost" class="config-form-host"></div>
+              <div class="action-row">
+                <a class="secondary-button" href="#/robot" data-route="/robot">返回用途目录</a>
+              </div>
             </section>
           </section>
 
           <section class="view" id="view-maintenance" data-view="maintenance" data-tabpanel="maintenance" aria-labelledby="nav-maintenance" tabindex="-1" hidden>
-            <div class="view-heading task-heading">
+            <header class="view-heading task-heading">
               <div>
-                <div class="eyebrow">任务四 · 出问题时能查、能退</div>
+                <p class="eyebrow">任务四 · 出问题时能查、能退</p>
                 <h2>维护</h2>
-                <p>诊断、临时调试与数据保护分开；验证恢复材料不等于恢复，本控制台不会切换正式数据根。</p>
+                <p class="lede">诊断、临时调试与数据保护分开；验证恢复材料不等于恢复，本控制台不会切换正式数据根。</p>
               </div>
               <nav class="task-subnav" aria-label="维护子页">
                 <a class="task-subnav-link" href="#/maintenance" data-route="/maintenance">任务目录</a>
                 <a class="task-subnav-link" href="#/maintenance/backup" data-route="/maintenance/backup">数据保护</a>
               </nav>
-            </div>
+            </header>
             <p class="task-context" data-page-context="maintenance">正在查看：维护任务</p>
 
             <section class="task-page" data-task-page="maintenance-directory" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">维护 / 任务目录</p>
                 <h3>维护任务</h3>
-                <p>先看运行原因，再按需开启临时调试或处理备份。所有操作保留原有确认、权限与服务端回执。</p>
-              </div>
+                <p class="lede">先看运行原因，再按需开启临时调试或处理备份。所有操作保留原有确认、权限与服务端回执。</p>
+              </header>
               <div class="purpose-grid">
                 <a class="purpose-card" href="#/maintenance/diagnostics" data-route="/maintenance/diagnostics">
                   <strong>排查问题</strong>
@@ -469,30 +663,64 @@
             </section>
 
             <section class="task-page" data-task-page="maintenance-diagnostics" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">维护 / 排查问题</p>
                 <h3>排查问题</h3>
-                <p>状态与诊断原因都来自服务端；这里不补造连接或 AI 就绪。</p>
-              </div>
+                <p class="lede">状态与诊断原因都来自服务端；这里不补造连接或 AI 就绪。</p>
+              </header>
               <div class="action-row">
                 <button class="secondary-button" id="diagnosticsRefreshButton" type="button">刷新诊断状态</button>
+                <a class="secondary-button" href="#/maintenance" data-route="/maintenance">返回维护任务</a>
               </div>
               <div data-compose="maintenance-diagnostics"></div>
             </section>
 
             <section class="task-page" data-task-page="maintenance-debug" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">维护 / 临时调试</p>
                 <h3>临时调试</h3>
-                <p>调试是内存临时覆盖，重启即关闭；调试会话 active / closing 时持久设置保持只读。</p>
-              </div>
+                <p class="lede">调试是内存临时覆盖，重启即关闭；调试会话 active / closing 时持久设置保持只读。</p>
+              </header>
+              <details class="flow-banner" data-flow="debug">
+                <summary><span>连续任务 · 启动、更新、停止都带版本</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>显式确认后启动调试会话</li>
+                    <li>更新覆盖时携带预期版本</li>
+                    <li>409 只刷新状态，不覆盖新值</li>
+                    <li>重新确认后再提交</li>
+                    <li>停止只撤销覆盖，不撤销已发生费用或发送</li>
+                  </ol>
+                </div>
+              </details>
               <div data-compose="maintenance-debug"></div>
+              <div class="action-row">
+                <a class="secondary-button" href="#/maintenance" data-route="/maintenance">返回维护任务</a>
+              </div>
             </section>
 
             <section class="task-page" data-task-page="maintenance-backup" hidden>
-              <div class="task-page-heading">
+              <header class="page-head">
+                <p class="crumb">维护 / 数据保护</p>
                 <h3>数据保护</h3>
-                <p>创建备份与验证恢复材料分开；验证结果按内层真实结果判定，不显示“验证并恢复”。</p>
-              </div>
+                <p class="lede">创建备份与验证恢复材料分开；验证结果按内层真实结果判定，不显示“验证并恢复”。</p>
+              </header>
+              <details class="flow-banner" data-flow="backup">
+                <summary><span>连续任务 · 202 只表示受理，验证不等于恢复</span><span class="flow-step-count">5 步</span></summary>
+                <div class="flow-body">
+                  <ol>
+                    <li>创建备份并轮询直到真实完成</li>
+                    <li>上传恢复材料，记录资源 ID</li>
+                    <li>验证失败时保留文件与目标上下文</li>
+                    <li>按内层 result 判定是否通过</li>
+                    <li>验证通过也不切换正式数据根</li>
+                  </ol>
+                </div>
+              </details>
               <div data-compose="maintenance-backup"></div>
+              <div class="action-row">
+                <a class="secondary-button" href="#/maintenance" data-route="/maintenance">返回维护任务</a>
+              </div>
             </section>
           </section>
 
@@ -1067,7 +1295,7 @@
               <div class="panel-head">
                 <div>
                   <h3 id="bridgeTitle">Bridge 平台状态</h3>
-                  <p class="panel-note">按「选择后端 → 填地址/账号/令牌 → 保存 → 显式启用或启动 → 核对就绪」的顺序使用。能力来自模块声明与合成样本，不等于真实后端已验证；每个实例按“配置声明 → 连接 → 账号核验 → 当前 owner → 运行状态”阅读。</p>
+                  <p class="panel-note">按「选择后端 → 填地址/账号/令牌 → 保存 → 显式启动 → 核对就绪」的顺序使用；启用意图随配置声明保存。能力来自模块声明与合成样本，不等于真实后端已验证；每个实例按“配置声明 → 连接 → 账号核验 → 当前 owner → 运行状态”阅读。</p>
                 </div>
                 <button class="secondary-button" id="refreshBridgeButton" type="button">重新读取运行状态</button>
               </div>
@@ -1075,7 +1303,7 @@
                 <li><strong>选择后端</strong>：在“Bridge 平台实例”里选择 legacy 或 managed；改模式需重启服务。</li>
                 <li><strong>填地址 / 账号 / 令牌</strong>：编辑实例配置；令牌留空表示保持原值，不回显。</li>
                 <li><strong>保存配置</strong>：保存只写配置，不会连接、启动或切换实例，也不代替就绪核验。</li>
-                <li><strong>显式启用 / 启动</strong>：每行的“启动 / 停止 / 切换”是独立运行操作，点击前会确认目标实例。</li>
+                <li><strong>显式启动</strong>：每行的“启动 / 停止 / 切换”是独立运行操作，点击前会确认目标实例。</li>
                 <li><strong>核对就绪</strong>：以本面板的连接、账号核验、owner 与最后错误为准；HTTP 成功但未就绪不算成功。</li>
               </ol>
               <p class="bridge-mode-line">当前模式 <strong id="bridgeModeState">待加载</strong></p>
