@@ -32,6 +32,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 
+import { summarizeAuthority } from "../cutover/backup-authority.js";
 import {
   createBackup,
   resolveBackupIncludes,
@@ -322,6 +323,8 @@ function summarizeManifest(manifest) {
     resources,
     config,
     createdAt: Number.isInteger(manifest?.createdAt) ? manifest.createdAt : null,
+    formatVersion: Number.isInteger(manifest?.version) ? manifest.version : null,
+    authority: summarizeAuthority(manifest?.authority),
   };
 }
 

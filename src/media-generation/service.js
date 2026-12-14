@@ -11,6 +11,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { conversationKeyFor, routeIdForEvent } from "../core/conversation.js";
+import { deliveryCapability, generationCapability } from "../extensions/media-capabilities.js";
 import { createMediaGenerationProvider, MediaGenerationProviderError } from "./provider.js";
 
 const MAX_PROMPT_CHARS = 1000;
@@ -142,11 +143,23 @@ export class MediaGenerationService {
     };
     const image = check("image");
     const audio = check("audio");
+    const videoCheck = generationCapability({
+      kind: "video",
+      config,
+      channel,
+      budgetAvailable: budgetOk,
+    });
+    const video = {
+      available: videoCheck.available,
+      reason: videoCheck.reason,
+      message: videoCheck.message,
+    };
     return {
       enabled: base,
       image,
       audio,
-      available: image.available || audio.available,
+      video,
+      available: image.available || audio.available || video.available,
     };
   }
 
@@ -459,6 +472,8 @@ export class MediaGenerationService {
           generated: true,
           provider: "openai-compatible",
           model: providerConfig.model,
+          originType: "generation",
+          taskId,
         },
       });
       if (!registered?.ok) {
@@ -571,6 +586,89 @@ export class MediaGenerationService {
       turnId,
       text: phrases,
     });
+  }
+
+  /**
+   * 视频生成预检（阶段 11-Media）：默认关闭，且必须在发起付费 provider
+   * 请求之前确认目标平台确实支持视频投递——平台不支持时生成前拒绝。
+   * 真正的异步任务（start/poll/cancel/expire）由 MediaJobService 受理；
+   * 本方法不调用 provider、不预占预算、不落任务，不记 sent/published。
+   */
+  async generateVideo({
+    event,
+    access,
+    prompt,
+    config,
+    target = "chat",
+    edge = null,
+    signal = null,
+    sourceKeys = null,
+    turnId = null,
+  }) {
+    const text = String(prompt ?? "").trim();
+    if (!text || textLength(text) > MAX_PROMPT_CHARS) {
+      return {
+        ok: false,
+        code: "invalid_input",
+        accepted: false,
+        error: `视频 prompt 必须为 1..${MAX_PROMPT_CHARS} 字符。`,
+      };
+    }
+    if (!event || !access) {
+      return {
+        ok: false,
+        code: "no_access",
+        accepted: false,
+        error: "当前没有生成媒体的授权。",
+      };
+    }
+    if (event.channel !== "onebot") {
+      return {
+        ok: false,
+        code: "unsupported_channel",
+        accepted: false,
+        error: "当前通道只支持文字；生成媒体只能通过 OneBot 发送。",
+      };
+    }
+    const capability = generationCapability({
+      kind: "video",
+      config,
+      channel: event.channel,
+      budgetAvailable: Boolean(this.#budget),
+    });
+    if (!capability.available) {
+      return {
+        ok: false,
+        code: capability.reason,
+        accepted: false,
+        error: capability.message,
+      };
+    }
+    const delivery = deliveryCapability({
+      target,
+      mediaKind: "video",
+      config,
+      channel: event.channel,
+      edge,
+    });
+    if (!delivery.available) {
+      return {
+        ok: false,
+        code: delivery.reason,
+        accepted: false,
+        error: delivery.message,
+        platformReason: delivery.platformReason ?? null,
+      };
+    }
+    return {
+      ok: false,
+      code: "async_job_required",
+      accepted: false,
+      error: "视频生成为异步任务，需由 MediaJobService 受理；本次未发起 provider 请求，也未记 sent/published。",
+      sourceKeys: Array.isArray(sourceKeys) ? sourceKeys.length : 0,
+      turnId: turnId ?? null,
+      signal: signal ? "provided" : null,
+    };
   }
 
   #audioMaxChars(config) {

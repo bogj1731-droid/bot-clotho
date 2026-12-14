@@ -66,6 +66,10 @@ import {
   mainSql as mediaGenerationMainSql,
   yearSql as mediaGenerationYearSql,
 } from "./migrations/016-media-generation.js";
+import {
+  mainSql as memoryV1MainSql,
+  yearSql as memoryV1YearSql,
+} from "./migrations/017-memory-v1.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -147,6 +151,11 @@ const MIGRATIONS = Object.freeze([
     version: 16,
     mainSql: mediaGenerationMainSql,
     yearSql: mediaGenerationYearSql,
+  }),
+  Object.freeze({
+    version: 17,
+    mainSql: memoryV1MainSql,
+    yearSql: memoryV1YearSql,
   }),
 ]);
 

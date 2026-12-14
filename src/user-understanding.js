@@ -503,7 +503,10 @@ export class UserUnderstanding {
     stage3 = null,
     learning = null,
     canImport = false,
+    profiles = null,
+    profileService = null,
   } = {}) {
+    const profileStore = profileService ?? profiles;
     if (typeof root !== "string" || !root.trim()) {
       throw new TypeError("root 不能为空");
     }
@@ -531,6 +534,18 @@ export class UserUnderstanding {
     ) {
       throw new TypeError("learning 必须提供增量学习仓库接口");
     }
+    if (
+      profileStore !== null &&
+      profileStore !== undefined &&
+      (typeof profileStore !== "object" ||
+        typeof profileStore.view !== "function" ||
+        typeof profileStore.artifactIdsForSync !== "function" ||
+        typeof profileStore.invalidateDerived !== "function" ||
+        typeof profileStore.forgetForUser !== "function" ||
+        typeof profileStore.resetAll !== "function")
+    ) {
+      throw new TypeError("profiles 必须提供 view/artifactIdsForSync/invalidateDerived/forgetForUser/resetAll");
+    }
     this.root = path.resolve(root);
     this.file = path.join(this.root, "data", "user-understanding.json");
     this.getConfig = getConfig;
@@ -542,6 +557,7 @@ export class UserUnderstanding {
     this.setIntervalImpl = setIntervalImpl;
     this.clearIntervalImpl = clearIntervalImpl;
     this.learning = learning ?? null;
+    this.profiles = profileStore ?? null;
     this.canImport = canImport === true;
     this._state = emptyState();
     this._initPromise = null;
@@ -1096,6 +1112,39 @@ export class UserUnderstanding {
       .filter((message) => message.content);
     if (!accepted.length) return false;
 
+    if (this.profiles) {
+      // 画像模式继续把增量素材交给学习管线，但不再写旧 JSON 日/周大段摘要。
+      if (!this.learning) return false;
+      try {
+        await this.learning.registerInput({
+          pipeline: "profile",
+          scopeKey: userKey,
+          day,
+          sourceKey: this._profileSourceKey(event, atMs, accepted),
+          sourceVersion: 1,
+          sourceEventId:
+            typeof event.ledgerEventId === "string"
+              ? event.ledgerEventId
+              : null,
+          payload: {
+            messages: accepted,
+            refs,
+            sourceKeys: refs.map((source) => source.key),
+            day,
+            at: atMs,
+            event: this._serializableEvent(event),
+            access,
+            epochs: this._epochs(userKey),
+          },
+        });
+        this._rememberWorkOrigin(userKey, day, origin);
+        return true;
+      } catch {
+        this._log("RECORD_WRITE_FAILED");
+        return false;
+      }
+    }
+
     try {
       await this._mutate(async (state) => {
         let user = state.users[userKey];
@@ -1200,6 +1249,60 @@ export class UserUnderstanding {
     return profile?.traits?.length ? profile : null;
   }
 
+  _profileSubjectKeys(event, config, access) {
+    const key = identityKey(event, config);
+    if (event.scope !== "group") return [`user:${key}`];
+    const route = isPlainObject(access?.route) ? access.route : null;
+    const eventRoute = isPlainObject(event.fact?.route) ? event.fact.route : null;
+    const candidates = [
+      access?.groupId,
+      route?.conversationType === "group" ? route.conversationId : null,
+      event.groupId,
+      eventRoute?.conversationType === "group" ? eventRoute.conversationId : null,
+    ];
+    const groupId = candidates.find(
+      (value) => typeof value === "string" && value.length > 0,
+    ) ?? candidates.map((value) => (typeof value === "number" ? String(value) : "")).find(Boolean) ?? "";
+    if (!groupId) return [];
+    return [`member:${groupId}:${key}`, `group:${groupId}`];
+  }
+
+  _profileKinds(event) {
+    return event.scope === "group"
+      ? ["member", "group", "impression"]
+      : ["personal", "impression"];
+  }
+
+  async _profileContext(event, config, conf, options) {
+    if (!isPlainObject(options?.access)) return "";
+    const subjects = this._profileSubjectKeys(event, config, options.access);
+    if (!subjects.length) return "";
+    try {
+      const result = await this.profiles.view(options.access, {
+        subjectKeys: subjects,
+        kinds: this._profileKinds(event),
+        scenario:
+          typeof options.scenario === "string"
+            ? options.scenario
+            : event.scope === "group"
+              ? "group"
+              : "private",
+        query:
+          typeof options.query === "string"
+            ? options.query
+            : typeof event.content === "string"
+              ? event.content
+              : "",
+        charBudget: conf.maxInjectedChars,
+        limit: 4,
+      });
+      return typeof result?.rendered === "string" ? result.rendered : "";
+    } catch {
+      this._log("PROFILE_CONTEXT_FAILED");
+      return "";
+    }
+  }
+
   async context(event, configOverride, options = {}) {
     await this.init();
     const config = configOverride ?? this.getConfig();
@@ -1213,6 +1316,8 @@ export class UserUnderstanding {
     ) {
       return "";
     }
+    // 画像模式只读当前 access 可见的字段；不读取旧 JSON 大段摘要作回退。
+    if (this.profiles) return this._profileContext(event, config, conf, options);
     const today = dayAt(this.now(), conf.timezone);
     const cutoff = addDays(today, -conf.retentionDays);
     const user = this._state.users[identityKey(event, config)];
@@ -1396,6 +1501,7 @@ export class UserUnderstanding {
   }
 
   async _processDaily(userKey, day, config) {
+    if (this.profiles) return false;
     if (!this.stage3) return this._processDailyUnscoped(userKey, day, config);
     let origin = this._workOrigins.get(this._workOriginKey(userKey, day)) ?? null;
     if (!origin) {
@@ -2009,6 +2115,7 @@ export class UserUnderstanding {
     origin = null,
     materials = null,
   ) {
+    if (this.profiles) return false;
     const resolved =
       Array.isArray(materials) && materials.length
         ? materials
@@ -2246,7 +2353,12 @@ export class UserUnderstanding {
   /** 当前用户可注入画像的派生 artifact，供生成前来源快照使用。 */
   artifactIdsFor(event, config) {
     if (!isPlainObject(event)) return [];
-    const user = this._state.users[identityKey(event, config ?? this.getConfig())];
+    const resolvedConfig = config ?? this.getConfig();
+    if (this.profiles) {
+      const subjects = this._profileSubjectKeys(event, resolvedConfig, null);
+      return subjects.length ? this.profiles.artifactIdsForSync(subjects) : [];
+    }
+    const user = this._state.users[identityKey(event, resolvedConfig)];
     if (!isPlainObject(user)) return [];
     const ids = [];
     for (const [day, entry] of Object.entries(user.days ?? {})) {
@@ -2268,7 +2380,7 @@ export class UserUnderstanding {
    * 投影 hook 的派生清理：来源被撤回/删除/撤权后，命中来源的原始消息、
    * 每日画像与周画像一并退出注入；不依赖 TTL，也不写回任何正文。
    */
-  async invalidateDerived({ artifactIds = [], sourceKeys = [] } = {}) {
+  async invalidateDerived({ artifactIds = [], sourceKeys = [], routeIds = [] } = {}) {
     await this.init();
     const keys = new Set(
       (Array.isArray(sourceKeys) ? sourceKeys : []).filter(
@@ -2280,7 +2392,27 @@ export class UserUnderstanding {
         (id) => typeof id === "string" && id,
       ),
     );
-    if (!keys.size && !artifacts.size) return false;
+    const routes = (Array.isArray(routeIds) ? routeIds : []).filter(
+      (id) => typeof id === "string" && id,
+    );
+    let profileChanged = false;
+    if (this.profiles) {
+      try {
+        const result = await this.profiles.invalidateDerived({
+          artifactIds: [...artifacts],
+          sourceKeys: [...keys],
+          routeIds: routes,
+        });
+        profileChanged = Boolean(
+          result?.affectedFieldIds?.length ||
+            result?.suspendedFieldIds?.length ||
+            result?.registeredArtifacts?.length,
+        );
+      } catch {
+        this._log("PROFILE_INVALIDATE_FAILED");
+      }
+    }
+    if (!keys.size && !artifacts.size) return profileChanged;
     const affectedUsers = new Set();
     for (const artifact of artifacts) {
       const match = /^user-understanding:(?:daily|weekly):([^:]+):/u.exec(artifact);
@@ -2362,10 +2494,10 @@ export class UserUnderstanding {
           });
         }
       }
-      return changed;
+      return Boolean(changed || profileChanged);
     } catch {
       this._log("INVALIDATE_FAILED");
-      return false;
+      return profileChanged;
     }
   }
 
@@ -2377,6 +2509,8 @@ export class UserUnderstanding {
     const now = this.now();
     await this._pruneForDay(config);
     if (this._stopped) return;
+    // 画像模式下旧调度只保留清理/查询兼容，不再生成日/周大段摘要。
+    if (this.profiles) return;
     const runEpoch = this._epoch;
     if (!conf.enabled) return;
     if (minuteOfDay(now, conf.timezone) < conf.hour * 60 + conf.minute) {
@@ -2569,6 +2703,19 @@ export class UserUnderstanding {
       return false;
     }
     const key = identityKey(event, this.getConfig());
+    let profileCleared = false;
+    if (this.profiles) {
+      try {
+        const result = await this.profiles.forgetForUser(key);
+        profileCleared = Boolean(result?.affectedFieldIds?.length);
+      } catch {
+        this._log("PROFILE_CLEAR_FAILED");
+        throw fixedOperationError(
+          "User understanding clear failed",
+          "USER_UNDERSTANDING_CLEAR_FAILED",
+        );
+      }
+    }
     if (this.learning) {
       // 持久 epoch 使所有在途日/周作业在提交前失效；旧输入不重学。
       await this.learning.bumpEpoch(this._userEpochScope(key), "profile_reset");
@@ -2586,7 +2733,7 @@ export class UserUnderstanding {
       return await this._mutate((state) => {
         const existed = Boolean(state.users[key]);
         delete state.users[key];
-        return existed;
+        return existed || profileCleared;
       });
     } catch {
       this._log("CLEAR_WRITE_FAILED");
@@ -2608,6 +2755,7 @@ export class UserUnderstanding {
     }
     this._workOrigins.clear();
     try {
+      if (this.profiles) await this.profiles.resetAll();
       await this._mutate((state) => {
         state.version = STATE_VERSION;
         state.users = {};

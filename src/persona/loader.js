@@ -73,6 +73,18 @@ function freezeSnapshot(snapshot) {
   if (snapshot.goodnightTemplates) {
     Object.freeze(snapshot.goodnightTemplates);
   }
+  if (snapshot.studio) {
+    const studio = snapshot.studio;
+    if (studio.sections) {
+      if (Array.isArray(studio.sections.examples)) {
+        Object.freeze(studio.sections.examples);
+      }
+      Object.freeze(studio.sections);
+    }
+    if (studio.behavior) Object.freeze(studio.behavior);
+    if (Array.isArray(studio.warnings)) Object.freeze(studio.warnings);
+    Object.freeze(studio);
+  }
   return Object.freeze(snapshot);
 }
 
@@ -287,6 +299,7 @@ function builtinSnapshot(config) {
     packagePath: null,
     warning: null,
     fallback: false,
+    studio: null,
   });
 }
 
@@ -378,11 +391,45 @@ async function readPackage({
   } catch {
     return { ok: false, error: "JSON 解析失败" };
   }
-  const checked = validatePersonaFields(parsed, {
-    label: "人格包",
-    requireName: true,
-    requirePrompt: true,
-  });
+  let checked;
+  let studio = null;
+  if (
+    isPlainObject(parsed) &&
+    (Object.hasOwn(parsed, "schemaVersion") ||
+      Object.hasOwn(parsed, "sections") ||
+      Object.hasOwn(parsed, "behavior"))
+  ) {
+    // v2 人格包由 studio/package-format.js 统一校验；动态导入避免与
+    // package-format.js 对 loader 常量的依赖形成初始化环。
+    const format = await import("./studio/package-format.js");
+    const detected = format.detectPackageVersion(parsed);
+    if (!detected.ok) return { ok: false, error: detected.error };
+    if (detected.version === 2) {
+      const valid = format.validateV2PersonaPackage(parsed, {
+        label: "人格包",
+        strictUnknown: false,
+      });
+      if (!valid.ok) return { ok: false, error: valid.error };
+      const pkg = valid.value;
+      checked = { ok: true, value: format.v2ToLegacyFields(pkg) };
+      studio = {
+        schemaVersion: pkg.schemaVersion,
+        packageId: pkg.packageId,
+        revision: pkg.revision,
+        language: pkg.language,
+        sections: pkg.sections,
+        behavior: pkg.behavior,
+        warnings: valid.warnings ?? [],
+      };
+    }
+  }
+  if (!checked) {
+    checked = validatePersonaFields(parsed, {
+      label: "人格包",
+      requireName: true,
+      requirePrompt: true,
+    });
+  }
   if (!checked.ok) return { ok: false, error: checked.error };
   return {
     ok: true,
@@ -394,6 +441,7 @@ async function readPackage({
       opinions: checked.value.opinions ?? [],
       firstContactTemplates: checked.value.firstContactTemplates ?? null,
       goodnightTemplates: checked.value.goodnightTemplates ?? null,
+      studio,
     },
   };
 }
@@ -444,6 +492,10 @@ export async function loadPersonaSnapshot({
     });
   }
 
+  for (const studioWarning of loaded.value.studio?.warnings ?? []) {
+    reportWarning(warn, `人格包 ${selected}：${studioWarning}`);
+  }
+
   const base = freezeSnapshot({
     id: loaded.value.id,
     name: loaded.value.name,
@@ -456,6 +508,7 @@ export async function loadPersonaSnapshot({
     packagePath: selected,
     warning: null,
     fallback: false,
+    studio: loaded.value.studio ?? null,
   });
   return applyOverrides(base, overrides, overrideError, warn);
 }

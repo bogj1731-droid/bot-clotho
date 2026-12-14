@@ -36,9 +36,18 @@ import { DatabaseSync, backup } from "node:sqlite";
 
 import { publicConfig } from "../config.js";
 import { fail, ok } from "../core/contracts.js";
+import {
+  collectBackupAuthority,
+  restoreGovernancePlan,
+  validateBackupAuthority,
+} from "../cutover/backup-authority.js";
+import {
+  BACKUP_FORMAT_VERSION,
+  BACKUP_MIN_FORMAT_VERSION,
+} from "../cutover/constants.js";
 import { writeRestoreMarker } from "../hub/restore-state.js";
 
-export const BACKUP_FORMAT_VERSION = 1;
+export { BACKUP_FORMAT_VERSION };
 const COMPLETE_FILE = "complete.json";
 const COMPLETE_ALGORITHM = "sha256";
 const MANIFEST_FILE = "manifest.json";
@@ -595,9 +604,18 @@ export async function createBackup(storage, options = {}) {
         );
       }
 
+      const authority = collectBackupAuthority({
+        storage,
+        root,
+        includePaths: includePlan.files.map((file) => file.rel),
+        entries,
+        mainSchema,
+      });
+      if (!authority.ok) return authority;
       const manifest = {
         version: BACKUP_FORMAT_VERSION,
         createdAt: Date.now(),
+        authority: authority.value,
         entries,
       };
       const manifestBytes = Buffer.from(
@@ -707,7 +725,11 @@ function validateManifest(manifest) {
   if (!isPlainObject(manifest)) {
     return fail("INVALID_MANIFEST", "manifest 必须是对象");
   }
-  if (manifest.version !== BACKUP_FORMAT_VERSION) {
+  if (
+    !Number.isInteger(manifest.version) ||
+    manifest.version < BACKUP_MIN_FORMAT_VERSION ||
+    manifest.version > BACKUP_FORMAT_VERSION
+  ) {
     return fail("INVALID_MANIFEST", "不支持的备份格式版本");
   }
   if (!Array.isArray(manifest.entries) || manifest.entries.length === 0) {
@@ -739,6 +761,8 @@ function validateManifest(manifest) {
   if (configCount > 1) {
     return fail("INVALID_MANIFEST", "manifest 最多包含一个安全配置");
   }
+  const authority = validateBackupAuthority(manifest);
+  if (!authority.ok) return authority;
   return ok();
 }
 
@@ -827,7 +851,9 @@ async function readMarker(directory) {
   }
   if (
     !isPlainObject(marker) ||
-    marker.version !== BACKUP_FORMAT_VERSION ||
+    !Number.isInteger(marker.version) ||
+    marker.version < BACKUP_MIN_FORMAT_VERSION ||
+    marker.version > BACKUP_FORMAT_VERSION ||
     marker.algorithm !== COMPLETE_ALGORITHM ||
     typeof marker.manifestChecksum !== "string" ||
     !/^[0-9a-f]{64}$/.test(marker.manifestChecksum)
@@ -889,6 +915,9 @@ async function inspectBackup(backupDir, { requireComplete }) {
   }
   const structure = validateManifest(manifest);
   if (!structure.ok) return structure;
+  if (marker && marker.version !== manifest.version) {
+    return fail("INVALID_MANIFEST", "完成标记版本与 manifest 不一致");
+  }
 
   for (const entry of manifest.entries) {
     const absolute = path.join(directory, ...entry.path.split("/"));
@@ -1067,6 +1096,10 @@ export async function restoreBackup({
     if (error?.code !== "ENOENT") throw error;
   }
 
+  const governancePlan = restoreGovernancePlan({ manifest, revocationsPath });
+  if (!governancePlan.ok) return governancePlan;
+  const restorePlan = governancePlan.value;
+
   const state = { created: false };
   try {
     await mkdir(targetRootPath, { mode: 0o700 });
@@ -1090,18 +1123,20 @@ export async function restoreBackup({
     await secureRestoredConfig(targetRootPath);
 
     let marker;
-    if (revocationsPath !== null) {
-      const journalFile = path.resolve(revocationsPath);
+    if (restorePlan.markerVersion === 2) {
       marker = {
         version: 2,
         outboundDisabled: true,
         restoredAt: new Date().toISOString(),
         governance: {
           status: "pending",
-          journalPath: journalFile,
+          journalPath: restorePlan.journalFile,
           lastSeq: 0,
           appliedAt: null,
-          error: existsSync(journalFile) ? null : "REVOCATIONS_MISSING",
+          error: null,
+          backupWatermark: restorePlan.requiredSeq,
+          storageVersion: manifest.authority?.storageVersion ?? "legacy",
+          backupFormatVersion: manifest.version,
         },
       };
     } else {
@@ -1121,6 +1156,9 @@ export async function restoreBackup({
       governance: {
         status: marker.version === 2 ? "pending" : "legacy-incomplete",
         journalPath: marker.version === 2 ? marker.governance.journalPath : null,
+        backupWatermark: restorePlan.requiredSeq,
+        storageVersion: manifest.authority?.storageVersion ?? "legacy",
+        backupFormatVersion: manifest.version,
       },
     });
   } catch (error) {

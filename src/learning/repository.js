@@ -257,6 +257,39 @@ export class LearningRepository {
     return row ? this.#mapInput(row) : null;
   }
 
+  /**
+   * 按来源定位已登记输入（含任意状态）。用于入站重复判断，避免同一来源
+   * 版本在窗口/作业中再次计费。
+   */
+  findInput({ pipeline, sourceKey, sourceVersion = 1, scopeKey = null } = {}) {
+    const pipe = requireString(pipeline, "pipeline");
+    const source = requireString(sourceKey, "sourceKey");
+    const version =
+      Number.isSafeInteger(sourceVersion) && sourceVersion >= 1
+        ? sourceVersion
+        : 1;
+    const row =
+      scopeKey === null
+        ? this.#get(
+            `SELECT * FROM learning_inputs
+             WHERE pipeline = ? AND source_key = ? AND source_version = ?
+             ORDER BY created_at, id LIMIT 1`,
+            pipe,
+            source,
+            version,
+          )
+        : this.#get(
+            `SELECT * FROM learning_inputs
+             WHERE pipeline = ? AND scope_key = ? AND source_key = ? AND source_version = ?
+             ORDER BY created_at, id LIMIT 1`,
+            pipe,
+            requireString(scopeKey, "scopeKey"),
+            source,
+            version,
+          );
+    return row ? this.#mapInput(row) : null;
+  }
+
   async markInputs(ids, status) {
     if (!INPUT_STATUSES.has(status)) {
       throw new TypeError(`未知学习输入状态：${String(status)}`);
@@ -337,24 +370,187 @@ export class LearningRepository {
     return [...scopes];
   }
 
+  /**
+   * 把已领取但尚未调用模型的输入放回待领取；只在原状态为 processing 时生效。
+   * 已进入未知/成功终态的行不会被回滚。
+   */
+  async releaseInputs(ids) {
+    const list = [...new Set((ids ?? []).filter((id) => typeof id === "string" && id))];
+    if (!list.length) return 0;
+    const placeholders = list.map(() => "?").join(",");
+    const result = await this.#write((db) =>
+      db
+        .prepare(
+          `UPDATE learning_inputs SET status = 'pending', updated_at = ?
+           WHERE id IN (${placeholders}) AND status = 'processing'`,
+        )
+        .run(this.now(), ...list),
+    );
+    return result?.changes ?? 0;
+  }
+
+  /**
+   * 主库短事务内一次完成：校验全部输入仍 pending → 标记 processing →
+   * 写 job（含自动递增 attempt）→ 写 job 输入清单文档。
+   * 任一步失败整事务回滚，保证一个片段只有一个消费者/一次扣费入口。
+   */
+  async claimInputsAndJob({
+    pipeline,
+    scopeKey,
+    inputIds,
+    jobKeyBase,
+    epochs = {},
+    inputHash = "",
+    now = null,
+  }) {
+    const pipe = requireString(pipeline, "pipeline");
+    const scope = requireString(scopeKey, "scopeKey");
+    const base = requireString(jobKeyBase, "jobKeyBase");
+    const ids = [
+      ...new Set((inputIds ?? []).filter((id) => typeof id === "string" && id)),
+    ];
+    if (!ids.length) throw new TypeError("inputIds 不能为空");
+    const timestamp = Number.isSafeInteger(now) ? now : this.now();
+    const placeholders = ids.map(() => "?").join(",");
+    const likePrefix = `${base.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}:%`;
+    return this.#write((db) => {
+      const rows = db
+        .prepare(`SELECT * FROM learning_inputs WHERE id IN (${placeholders})`)
+        .all(...ids);
+      if (rows.length !== ids.length) {
+        const found = new Set(rows.map((row) => row.id));
+        return {
+          claimed: false,
+          reason: "missing_input",
+          missing: ids.filter((id) => !found.has(id)),
+        };
+      }
+      for (const row of rows) {
+        if (row.pipeline !== pipe) {
+          return {
+            claimed: false,
+            reason: "pipeline_mismatch",
+            inputId: row.id,
+            inputPipeline: row.pipeline,
+          };
+        }
+        if (row.status !== "pending") {
+          return {
+            claimed: false,
+            reason: "not_pending",
+            inputId: row.id,
+            status: row.status,
+          };
+        }
+      }
+      const jobs = db
+        .prepare(
+          "SELECT job_key FROM learning_jobs WHERE job_key LIKE ? ESCAPE '\\'",
+        )
+        .all(likePrefix);
+      let attempt = 0;
+      for (const job of jobs) {
+        const suffix = job.job_key.slice(base.length + 1);
+        if (/^\d+$/.test(suffix)) attempt = Math.max(attempt, Number(suffix));
+      }
+      const nextAttempt = attempt + 1;
+      const jobKey = `${base}:${nextAttempt}`;
+      const updated = db
+        .prepare(
+          `UPDATE learning_inputs SET status = 'processing', updated_at = ?
+           WHERE id IN (${placeholders}) AND status = 'pending'`,
+        )
+        .run(timestamp, ...ids);
+      if (Number(updated?.changes) !== ids.length) {
+        throw new Error("学习输入领取并发冲突");
+      }
+      db.prepare(
+        `INSERT INTO learning_jobs
+           (job_key, pipeline, scope_key, epoch_json, input_hash, status, started_at)
+         VALUES (?, ?, ?, ?, ?, 'started', ?)`,
+      ).run(
+        jobKey,
+        pipe,
+        scope,
+        JSON.stringify(epochs ?? {}),
+        String(inputHash ?? ""),
+        timestamp,
+      );
+      db.prepare(
+        `INSERT INTO learning_documents (kind, doc_key, payload_json, updated_at)
+         VALUES ('learning_job_inputs', ?, ?, ?)
+         ON CONFLICT(kind, doc_key) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at`,
+      ).run(
+        jobKey,
+        JSON.stringify({
+          baseKey: base,
+          pipeline: pipe,
+          scopeKey: scope,
+          inputIds: ids,
+        }),
+        timestamp,
+      );
+      return {
+        claimed: true,
+        jobKey,
+        attempt: nextAttempt,
+        inputIds: ids,
+        pipeline: pipe,
+        scopeKey: scope,
+        epochs: epochs ?? {},
+        inputHash: String(inputHash ?? ""),
+      };
+    });
+  }
+
   getJob(jobKey) {
     const row = this.#get(
       "SELECT * FROM learning_jobs WHERE job_key = ?",
       requireString(jobKey, "jobKey"),
     );
-    return row
-      ? {
-          jobKey: row.job_key,
-          pipeline: row.pipeline,
-          scopeKey: row.scope_key,
-          epochs: parseJson(row.epoch_json, {}),
-          inputHash: row.input_hash,
-          status: row.status,
-          result: parseJson(row.result_json, null),
-          startedAt: row.started_at,
-          finishedAt: row.finished_at,
-        }
-      : null;
+    return row ? this.#mapJob(row) : null;
+  }
+
+  #mapJob(row) {
+    return {
+      jobKey: row.job_key,
+      pipeline: row.pipeline,
+      scopeKey: row.scope_key,
+      epochs: parseJson(row.epoch_json, {}),
+      inputHash: row.input_hash,
+      status: row.status,
+      result: parseJson(row.result_json, null),
+      startedAt: row.started_at,
+      finishedAt: row.finished_at,
+    };
+  }
+
+  listJobs({ pipeline = null, scopeKey = null, status = null, limit = 100 } = {}) {
+    const clauses = [];
+    const params = [];
+    if (pipeline) {
+      clauses.push("pipeline = ?");
+      params.push(requireString(pipeline, "pipeline"));
+    }
+    if (scopeKey) {
+      clauses.push("scope_key = ?");
+      params.push(requireString(scopeKey, "scopeKey"));
+    }
+    if (status) {
+      clauses.push("status = ?");
+      params.push(requireString(status, "status"));
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const capped =
+      Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 2000) : 100;
+    return this.#all(
+      `SELECT * FROM learning_jobs ${where}
+       ORDER BY started_at, job_key LIMIT ?`,
+      ...params,
+      capped,
+    ).map((row) => this.#mapJob(row));
   }
 
   async claimJob({
@@ -415,6 +611,39 @@ export class LearningRepository {
     return payload === null
       ? null
       : { payload, updatedAt: row.updated_at };
+  }
+
+  listDocuments(kind, { limit = 500 } = {}) {
+    const capped =
+      Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 5000) : 500;
+    const rows = this.#all(
+      `SELECT doc_key, payload_json, updated_at FROM learning_documents
+       WHERE kind = ? ORDER BY updated_at, doc_key LIMIT ?`,
+      requireString(kind, "kind"),
+      capped,
+    );
+    const result = [];
+    for (const row of rows) {
+      const payload = parseJson(row.payload_json, null);
+      if (payload === null) continue;
+      result.push({
+        docKey: row.doc_key,
+        payload,
+        updatedAt: row.updated_at,
+      });
+    }
+    return result;
+  }
+
+  async deleteDocument(kind, docKey) {
+    const result = await this.#write((db) =>
+      db
+        .prepare(
+          "DELETE FROM learning_documents WHERE kind = ? AND doc_key = ?",
+        )
+        .run(requireString(kind, "kind"), requireString(docKey, "docKey")),
+    );
+    return result?.changes ?? 0;
   }
 
   async putDocument(kind, docKey, payload) {

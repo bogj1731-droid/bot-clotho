@@ -39,18 +39,37 @@ function externalOperations(journal) {
 }
 
 function markerFor(existing, { journalPath, lastSeq, status, error = null, now }) {
+  const previous = existing?.governance;
+  const governance = {
+    status,
+    journalPath,
+    lastSeq,
+    appliedAt: status === "complete" ? new Date(now()).toISOString() : null,
+    error,
+  };
+  if (
+    Number.isSafeInteger(previous?.backupWatermark) &&
+    previous.backupWatermark >= 0
+  ) {
+    governance.backupWatermark = previous.backupWatermark;
+  }
+  if (typeof previous?.storageVersion === "string") {
+    governance.storageVersion = previous.storageVersion;
+  }
+  if (previous?.backupFormatVersion === 1 || previous?.backupFormatVersion === 2) {
+    governance.backupFormatVersion = previous.backupFormatVersion;
+  }
   return {
     version: 2,
     outboundDisabled: true,
     restoredAt: existing?.restoredAt ?? new Date(now()).toISOString(),
-    governance: {
-      status,
-      journalPath,
-      lastSeq,
-      appliedAt: status === "complete" ? new Date(now()).toISOString() : null,
-      error,
-    },
+    governance,
   };
+}
+
+function markerWatermark(marker) {
+  const value = marker?.governance?.backupWatermark;
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
 /**
@@ -118,6 +137,25 @@ export async function applyRestoreGovernance({
     return fail(
       "REVOCATIONS_INVALID",
       "提供的 revocations 日志损坏或不完整，普通读与外发保持关闭",
+    );
+  }
+
+  const externalLastSeq = external.length > 0 ? external.at(-1).seq : 0;
+  const requiredSeq = markerWatermark(baseMarker);
+  if (externalLastSeq < requiredSeq) {
+    await writeRestoreMarker(
+      stateRoot,
+      markerFor(baseMarker, {
+        journalPath,
+        lastSeq: externalLastSeq,
+        status: "pending",
+        error: "REVOCATIONS_STALE",
+        now,
+      }),
+    );
+    return fail(
+      "REVOCATIONS_STALE",
+      `提供的 revocations 日志水位 ${externalLastSeq} 低于恢复备份要求 ${requiredSeq}，普通读与外发保持关闭`,
     );
   }
 

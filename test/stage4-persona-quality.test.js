@@ -305,6 +305,7 @@ test("persona package replaces legacy defaults and validated overrides layer on 
     "packagePath",
     "preferences",
     "source",
+    "studio",
     "systemPrompt",
     "warning",
   ]);

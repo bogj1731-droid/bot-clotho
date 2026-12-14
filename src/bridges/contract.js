@@ -193,3 +193,25 @@ export function createBridgeProfile({
     },
   });
 }
+
+/**
+ * Bridge API v1 标准契约（纯函数）。旧能力声明/接口保持原样，新增入口独立导出，
+ * 暂不改变现有 adapter/gateway 行为。
+ */
+export * as bridgeApiV1 from "./contract-v1/index.js";
+
+export {
+  BRIDGE_API_VERSION,
+  BridgeContractError,
+  createStandardEvent,
+  admitStandardEvent,
+  normalizeStandardSegments,
+  standardEventDedupeKey,
+  createCapabilitySet,
+  combineCapabilities,
+  createOperationRequest,
+  checkOperationCapabilities,
+  createOperationResult,
+  gatewayDispositionForResult,
+  mergeOperationResults,
+} from "./contract-v1/index.js";

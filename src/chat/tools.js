@@ -560,6 +560,12 @@ export function createToolRuntime({
           );
         }
       }
+      // 03 回忆服务把完整宿主结果（id/rev/路径/证据组）保存在不可枚举的
+      // __recallView 内；给模型的始终是受限视图（短文本、角色、时态、why）。
+      // 旧 engine/自定义 hook 没有 __recallView 时保持原样回传，兼容旧调用。
+      if (content && typeof content === "object" && content.__recallView) {
+        return content.__recallView;
+      }
       return content;
     }
     if (name === "remember") {
