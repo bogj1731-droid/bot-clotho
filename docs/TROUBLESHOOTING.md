@@ -9,9 +9,9 @@
 | Node不支持SQLite或启动报版本错误 | 使用Node.js≥22.23.2；首次 `npm ci`，不安装替代SQLite驱动或Web框架 |
 | Windows 双击 `start.bat` 闪退、出现 `cho`/`rrorlevel` 或乱码 | 脚本应为纯 ASCII、CRLF、无 BOM；不要用编辑器另存为 UTF-8 BOM/LF。Node 由 PATH 上的 `node.exe` 及同目录 `npm.cmd` 检查；使用 fnm 时普通 cmd 不继承 PowerShell 的 PATH，先在终端执行 `fnm list` 与 `fnm default <已安装版本>`，脚本会通过 `fnm exec` 使用 default。不会自动安装 Node；错误窗口会保留。 |
 | 管理页连不上 | 先确认是否获准启动；默认仅127.0.0.1:3210，检查端口而不扩大监听；`--no-web` 或 `CLOTHO_DISABLE_WEB=1`（仅新变量未定义时才读旧 `ALICE_DISABLE_WEB=1`）本就不启动管理HTTP，但平台可能仍运行 |
-| 窄屏找不到侧栏或页面入口 | 点左上“导航”打开带标签抽屉；Tab 在抽屉内循环，Esc 关闭并还焦“导航”按钮。九个页面和三组导航都保留，不靠横向滑动寻找入口 |
+| 窄屏找不到侧栏或页面入口 | 点左上“导航”打开带标签抽屉；Tab 在抽屉内循环，Esc 关闭并还焦“导航”按钮。顶层为运行、会话与对象、机器人、维护四个任务根（16 类页面），旧九视图只在迁移期隐藏保留，不靠横向滑动寻找入口 |
 | 401/403 | 使用本次启动终端的新令牌/正确回环地址；保持Bearer、Host/Origin，不删校验、不开公网、不给日志贴令牌 |
-| 旧本机聊天或配置写接口410 | 已退役，不是临时故障；使用九视图与settings CAS，不能恢复LocalChat或旧import/export |
+| 旧本机聊天或配置写接口410 | 已退役，不是临时故障；使用四个任务根与 settings CAS，不能恢复 LocalChat 或旧 import/export |
 | 普通配置409 | GET最新settings/version，由人合并；不要自动重放旧patch覆盖别人修改 |
 | debug更新409 | 刷新真实session/version，确认本次临时改动后再提交；不新造第二debug对象 |
 | debug时普通设置不能改 | active/closing期间正常只读；停止调试后再改，等真实在途settle，不改磁盘配置绕过锁 |
@@ -36,6 +36,12 @@ OneBot 后端需独立启动并人工登录。先核对控制台选的是 `legac
 空间发布/评论只走现有Edge。没有真实tid就不显示发帖成功；Cookie仅内存，不能复制到日志或配置。原生feed、帖子like、video未实现，QQ账号send_like不能充当帖子点赞。重启不补发过期Autonomy任务，显式@的generating/sending恢复为unknown也不能重放。检查静默原因、授权来源与当前窗口，而不是删SQL意图/旧状态绕过幂等。
 
 ASR只接受当前支持的可信PCM WAV≤60秒，其他编码会诚实降级，不自动安装转码器；图片最多2张。供应商必须显式配置，默认关闭，不复用聊天密钥。弱ASR/OCR还未确认时不能绑定/外发/稳定学习；typed更正通过合法采集门产生新revision，保留原媒体来源，不能删除原事件模拟修改。生成图片/语音成功但未sent，不能补写已发送历史。
+
+## Clotho Development v1.0 模块
+
+部分 Clotho v1.0 模块只有独立实现与定向测试，尚未接入默认进程、服务或控制台。遇到新功能不出现或行为未变时，先看[实施手册](CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)与对应 `docs/CLOTHO-*.md` 的接线边界，不要直接改 `data/`、手工 SQL 或调用未接线服务冒充启用。
+
+`017-memory-v1.js` 已注册到主库迁移；`018-evolution.js` 未注册，`EvolutionService` 通过幂等建表，身份/画像 schema 也由服务构造惰性建表。旧 `store_memories` 不自动迁移，须走显式迁移流程并先备份。完成 Clotho 模块相关升级后，按说明在维护窗口重启，不因运行测试或文档修改启动正式实例。
 
 ## 记录、记忆与投递
 

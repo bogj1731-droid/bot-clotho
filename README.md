@@ -15,6 +15,7 @@ bot-clotho 把对话、来源授权、持久记忆、动作预算、媒体与控
 - **表情与媒体**：旧表情库保持独立权威，新资源服务按来源授权桥接。选中工作后可按需处理短 WAV 语音和少量图片；PNG 生成与 WAV TTS 使用独立、默认关闭的供应商配置。
 - **空间能力**：统一 Qzone Edge 处理发布与评论，SQL 候选和调用前阶段防止把未知发送当未执行重放。原生 feed、帖子 like 和视频仍不可用。
 - **管理控制台**：四个任务根（运行 / 会话与对象 / 机器人 / 维护），覆盖连接、对象会话与活动、用途配置和维护；保留版本化设置、临时 debug、安全记录分页、完整备份及上传验证。生产本机聊天已退役，不把浏览器当 QQ 对话通道。旧九视图不再是顶层导航，旧能力在迁移期仍可从任务页或隐藏面板到达，以实际界面为准。
+- **Clotho v1.0 分层模块**：00–12 的身份与人格归属、记忆存储、学习、回忆、画像、人格工作室、演化、标准 Bridge 契约与管理、可选向量、空间、媒体和统一切换已有独立模块、文档与定向测试；部分模块尚未接入默认主流程，默认关闭或未启用。完整边界见[实施手册](docs/CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)。
 
 项目使用 Node.js ESM、内置 `node:sqlite` 和 `ws`，无前端构建步骤。控制台仅监听 `127.0.0.1`，所有 API 保留 Bearer 与 Host/Origin 校验。NapCat 是独立进程，不包含在源码中。
 
@@ -26,6 +27,7 @@ bot-clotho 把对话、来源授权、持久记忆、动作预算、媒体与控
 - [默认人格与回退](docs/XI-PERSONA.md)：汐、Alice 选回与旧默认配置兼容
 - [架构](docs/ARCHITECTURE.md) · [排障](docs/TROUBLESHOOTING.md)
 - [开发历史](docs/DEVELOPMENT-HISTORY.md)：阶段记录和实际验证边界
+- [Clotho Development v1.0 实施手册](docs/CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)：00–12 模块边界、验证与接线状态
 - [Bridge 模块化开发方案](docs/BRIDGE-DEVELOPMENT.md)：保留 NapCat，分阶段接入 LuckyLilliaBot / Lagrange；[公共客户端与 NapCat 基线](docs/BRIDGE-IMPLEMENTATION.md)、[两后端标准 profile](docs/BRIDGE-IMPLEMENTATION-P2-P3.md)及[账号与切换](docs/BRIDGE-IMPLEMENTATION-P4.md)、[管理接线](docs/BRIDGE-IMPLEMENTATION-P5.md)已完成代码与约定合成验收；模式转换需手动重启，真实后端/P6未验证
 - [许可](docs/LICENSING.md) · [源码发布](docs/PUBLISHING.md)
 
@@ -265,6 +267,8 @@ src/config.js / server.js    配置校验、队列CAS与鉴权API
 src/hub/                     采集、动作、预算、关系作息、场景和debug
 src/chat/ / persona/         Engine消费的上下文、工具、生成与人格快照
 src/security/ / sources/     ReadGate、名单、来源与派生失效
+src/identity/ / memory-store/ / recall/ / profiles/ / evolution/ / vector/ / cutover/
+                          Clotho v1.0 服务层（部分未接默认主流程）
 src/storage/                 SQLite迁移、完整备份/恢复与三线manager
 src/modules/ledger/          主库定位与年度账本查询
 src/learning/                学习材料、任务与版本水印
@@ -293,6 +297,8 @@ npm test             # 全部测试；不是每次小改动都必须重复运行
 
 发布后的定向结果整理在[维护里程碑](docs/DEVELOPMENT-HISTORY.md#发布后的维护里程碑)。控制台完整重做通过 9 项定向测试，并用隔离 Chromium 验证桌面浅色、窄屏深色、模拟 Bridge 启动失败、记录翻页失败保留、抽屉键盘关闭和标题不被顶栏遮挡；后续交互重做通过 10 项定向测试，并在隔离 Chromium 中抽查设置草稿与冲突重提、Bridge 单独确认且未就绪不报成功、记录按已应用条件翻页及失败重试。Windows 启动包通过完整性和入口字节核对。尚未验证真实 QQ 登录与切换、Windows 实机双击、真实模型输出、供应商账单或正式部署。
 
+Clotho Development v1.0（`ed46da3`）新增 13 份模块说明与 13 个定向测试，新增测试 136/136 通过，涉及的 15 个既有测试文件 124/124 通过；未重跑全量。部分模块（尤其人格工作室、演化、Bridge 管理、向量、空间扩展、媒体任务与统一切换）尚未全部接入 `src/index.js`、`src/server.js` 或控制台默认流程，`018-evolution.js` 也未注册到主迁移链；独立测试通过不等于这些功能已在线启用。详见[实施手册](docs/CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md) §8 与[开发历史](docs/DEVELOPMENT-HISTORY.md)。
+
 Qzone 网页协议、编解码器范围、官方通道限制及模型输出质量仍有边界。代码中的去重与未知状态处理不是对任何网络、进程崩溃或第三方平台的“绝不重复”保证。使用者应遵守账号与服务条款，不将机器人用于骚扰或规避风控。
 
 ## 许可与文档
@@ -303,7 +309,8 @@ Qzone 网页协议、编解码器范围、官方通道限制及模型输出质�
 - [控制台设计与验收](docs/CONSOLE-UI-DESIGN.md)：暖中性、思源宋体、导航、操作反馈、字体维护与验收边界
 - [架构](docs/ARCHITECTURE.md)：权威归属、数据与调用边界
 - [排障](docs/TROUBLESHOOTING.md)：连接、权限、费用、调试和恢复
-- [开发历史](docs/DEVELOPMENT-HISTORY.md)：阶段0–8索引和历史验证语境
+- [开发历史](docs/DEVELOPMENT-HISTORY.md)：阶段、发布后维护与 Clotho v1.0 验证语境
+- [Clotho Development v1.0 实施手册](docs/CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)：00–12 模块说明、测试与接线边界
 - [协作约定](docs/WORKING-AGREEMENTS.md) · [开发者入口](AGENTS.md)
 - [源码发布](docs/PUBLISHING.md)：安全暂存、保留历史与普通推送
 

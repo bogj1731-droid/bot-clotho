@@ -1,8 +1,8 @@
 # 开发历史索引
 
-bot-clotho 是框架名；默认人格是汐（Alice 可显式选回）。本页把阶段0–8的开发记录按顺序串起来，便于区分历史记录与当前使用说明。项目仓库：<https://github.com/kerzeftu/bot-clotho>。
+bot-clotho 是框架名；默认人格是汐（Alice 可显式选回）。本页把阶段0–8、发布后的维护与 Clotho Development v1.0 的开发记录按顺序串起来，便于区分历史记录与当前使用说明。项目仓库：<https://github.com/kerzeftu/bot-clotho>。
 
-历史页面保留当时的实现、验证数字和限制，不应当作当前全量测试、真实平台验收或上线证明。阶段 0–8 的代码与约定隔离验收已完成；发布后的维护另记于下。已有隔离浏览器抽样，真实账号、完整生产进程、部署和供应商计费仍未验证。当前能力与限制以 [README](../README.md)、[维护指南](MAINTENANCE.md)、[架构说明](ARCHITECTURE.md) 和代码为准。
+历史页面保留当时的实现、验证数字和限制，不应当作当前全量测试、真实平台验收或上线证明。阶段 0–8 的代码与约定隔离验收已完成；发布后的维护与 Clotho Development v1.0 另记于下。已有隔离浏览器抽样，真实账号、完整生产进程、部署和供应商计费仍未验证。当前能力与限制以 [README](../README.md)、[维护指南](MAINTENANCE.md)、[架构说明](ARCHITECTURE.md) 和代码为准。
 
 ## 阶段索引
 
@@ -34,9 +34,19 @@ bot-clotho 是框架名；默认人格是汐（Alice 可显式选回）。本页
 | `5d7e1c1` | [控制台完整重做](CONSOLE-UI-DESIGN.md)：Claude 式暖中性、思源宋体、分组侧栏/抽屉、设置与诊断分节、滚动标题避让。 | 9/9 定向 UI 测试；隔离 Chromium 1280×900 浅色/390×844 深色，Bridge 未就绪、记录翻页失败、抽屉键盘与字体命中；无真实平台、全量或逐页矩阵。 |
 | `a4a6c42` | 控制台品牌收口：删除“QQ 陪伴机器人”平台限定副标题；品牌标记改为线轴加线，呼应 Clotho 纺线，也表达多平台消息编织。 | 9/9 定向测试；隔离 Chromium 浅色/深色抽样通过；未接真实平台。 |
 | `02d12bb` | [控制台交互重做](CONSOLE-UI-DESIGN.md#交互契约)：按用途组织设置、草稿与服务端版本分离、记录按已应用条件翻页、Bridge 保存与运行分离。 | 定向 10/10；隔离 Chromium 桌面浅色验证冲突重提、翻页失败重试及 Bridge 未就绪，窄屏深色验证抽屉及布局；无真实服务、全量或部署。 |
-| 任务式控制台（本次提交） | 从九视图改为运行/会话与对象/机器人/维护四任务根；新增对象目录/上下文、活动详情、有效人格四个只读接口；统一草稿与逐字段冲突选择，活动按已应用条件分页，连接保存与实际启动分离。 | 最终 API 8/8、UI 10/10；隔离 Chromium 1440×900 浅色与 375×812 深色抽样，连接未就绪、对象范围→活动详情返回、409 手动选择及秘密确认通过。保留初轮失败记录；无全量、真实平台、正式实例或部署。 |
+| `bdaf4b5` | 任务式控制台：从九视图改为运行/会话与对象/机器人/维护四任务根；新增对象目录/上下文、活动详情、有效人格四个只读接口；统一草稿与逐字段冲突选择，活动按已应用条件分页，连接保存与实际启动分离。 | 最终 API 8/8、UI 10/10；隔离 Chromium 1440×900 浅色与 375×812 深色抽样，连接未就绪、对象范围→活动详情返回、409 手动选择及秘密确认通过。保留初轮失败记录；无全量、真实平台、正式实例或部署。 |
+| `9b6b16b` | [控制台逐页 A 迁移](CONSOLE-PAGE-INTERACTION-REDESIGN.md)：四个任务根、16 类路由、操作迁移清单与四类连续流程落地。 | UI 14/14；隔离 Chromium 四流程/19 场景在 1440×900 浅色与 375×812 深色通过；CDP 实测回退字体为 SimSun，不是思源宋体。未接真实 API、全量或部署。 |
+| `ed46da3` | [Clotho Development v1.0](CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)：按附件 00–12 实现 13 个独立模块、文档与定向测试；主库注册迁移 017。 | 新增定向 136/136，15 个受影响既有测试文件 124/124；未重跑全量。部分模块尚未接入默认主流程，`018-evolution.js` 未注册；真实平台/迁移/恢复演练未执行。 |
 
 阶段 8 修复前的全量记录是 818 项、800 通过、2 失败、16 旧跳过；修复后 38 个相关用例和 11 项语法检查通过，之后未重新确认全量结果。
+
+## Clotho Development v1.0
+
+2026-12-14 的 `ed46da3` 按附件 `00–12` 落地 13 个独立实现；每部分有独立文档、定向测试和未验证边界，详见[实施手册](CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)：
+
+00 [Identity](CLOTHO-00-IDENTITY.md) · 01 [MemoryStore](CLOTHO-01-MEMORY.md) · 02 [Learning](CLOTHO-02-LEARNING.md) · 03 [Recall](CLOTHO-03-RECALL.md) · 04 [Profiles](CLOTHO-04-PROFILES.md) · 05 [PersonaStudio](CLOTHO-05-PERSONA-STUDIO.md) · 06 [Evolution](CLOTHO-06-EVOLUTION.md) · 07 [BridgeAPI](CLOTHO-07-BRIDGE-API.md) · 08 [BridgeManager](CLOTHO-08-BRIDGE-MANAGER.md) · 09 [Vector](CLOTHO-09-VECTOR.md) · 10 [Qzone](CLOTHO-10-QZONE.md) · 11 [Media](CLOTHO-11-MEDIA.md) · 12 [Cutover](CLOTHO-12-CUTOVER.md)
+
+新增定向测试 136/136 通过；15 个受影响既有测试文件 124/124 通过；未运行全量测试。部分模块尚未全部接入 `src/index.js`、`src/server.js` 或控制台默认流程；`017-memory-v1.js` 已注册到 `src/storage/sqlite.js`，`018-evolution.js` 未注册（EvolutionService 通过幂等建表），身份与画像 schema 由服务构造惰性建表。模块测试通过不等于这些功能已默认启用。
 
 ## 相关说明
 

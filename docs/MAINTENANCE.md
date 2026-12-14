@@ -1,6 +1,6 @@
 # bot-clotho 维护指南
 
-本节是当前操作指南，覆盖阶段 0–8，以及发布后的 Bridge、汐默认人格、命名兼容、控制台与 Windows 启动更新。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回）。状态根与无 Web 模式的主环境变量是 `CLOTHO_STATE_ROOT`、`CLOTHO_DISABLE_WEB`；仅在它们未定义时兼容读取旧 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB`，不迁移已有状态。旧停止入口已由 `stop-bot-clotho.*` 取代。
+本节是当前操作指南，覆盖阶段 0–8，以及发布后的 Bridge、汐默认人格、命名兼容、控制台、Windows 启动与 Clotho Development v1.0 更新。文末折叠区保留早期模块笔记用于理解历史，**不是当前命令或安全策略**。框架名 bot-clotho；默认人格汐（Alice 可显式选回）。状态根与无 Web 模式的主环境变量是 `CLOTHO_STATE_ROOT`、`CLOTHO_DISABLE_WEB`；仅在它们未定义时兼容读取旧 `ALICE_STATE_ROOT`、`ALICE_DISABLE_WEB`，不迁移已有状态。旧停止入口已由 `stop-bot-clotho.*` 取代。
 
 ## 当前指南：安装与维护窗口
 
@@ -40,11 +40,17 @@ npm run setup
 - **切换与模式变更**：模式保存后若提示待重启，安排维护窗口手动重启；不将旧模式继续当可用目标。同账号不能由两个实例同时持有；手动切换只支持当前有唯一活动持有者的情形，不自动故障转移。旧目标的结果若为 `unknown`，保留记录，不借新实例补发。空间只在适用的 NapCat 实例上启用；多实例时明确选定空间目标。
 - **升级默认人格**：汐为默认，Alice 可显式选择 `fallback/alice.json`。只对严格命中的旧默认配置按新默认加载，不能确认的旧配置不靠猜测，显式包/覆盖保留。加载和持久化是两回事：升级后正常重启才加载，下次版本化保存才写入；聊天历史、记忆和关系仍按既有账号上下文沿用，两个人格并未隔离。详见[默认人格指南](XI-PERSONA.md)。
 
+## 当前指南：Clotho Development v1.0 模块
+
+2026-12-14 的 `ed46da3` 增加了 `00–12` 独立模块、文档与定向测试。部分模块尚未接入 `src/index.js`、`src/server.js` 或控制台主流程；具体接线状态见[实施手册](CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)与各 `docs/CLOTHO-*.md`，不要把独立测试通过理解为默认运行行为已改变。
+
+主库迁移已注册 `001–017`；`018-evolution.js` 未注册在 `src/storage/sqlite.js`，`EvolutionService` 会幂等建表；身份归属与画像 schema 也由服务构造惰性建表。旧 `store_memories` 不会自动迁移，旧记忆迁移走 `MemoryStore` 的显式预览/应用流程并先备份。`Cutover` 受控切换与恢复演练未接入常规控制台流程；恢复仍写入新目标目录、使用最新完整撤权日志，完成后继续默认禁发。不要手工改 SQL/JSON 或绕过 ReadGate、来源授权、CAS 与鉴权来启用新模块。
+
 ## 当前指南：数据与权限
 
 | 权威 | 位置与维护边界 |
 | --- | --- |
-| 主库 | 状态根下 `data/main.sqlite`；当前迁移001–016，包含身份/来源/投递/学习/任务等 |
+| 主库 | 状态根下 `data/main.sqlite`；当前已注册迁移001–017（含 Clotho 记忆库迁移），包含身份/来源/投递/学习/任务等；`018-evolution.js` 尚未注册 |
 | 年度账本 | `data/events/YYYY.sqlite`，不能只恢复主库而丢失引用的年度库 |
 | 独立治理日志 | `data/revocations.jsonl`；恢复必须另外取得最新完整日志，不只信旧快照副本 |
 | 配置 | `data/config.json`，私密；版本化保存、空秘密保留 |
