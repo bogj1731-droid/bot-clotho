@@ -68,7 +68,10 @@ import { QzoneCommentsManager } from "./qzone-comments.js";
 import { QzonePublisher } from "./qzone.js";
 import { createQzoneEdge } from "./edges/qzone.js";
 import { createWebServer, listenLocal } from "./server.js";
-import { loadPersonaSnapshot } from "./persona/loader.js";
+import { PersonaService } from "./persona/identity-service.js";
+import { PersonaRuntime } from "./persona/runtime.js";
+import { PersonaSnapshotService } from "./persona/studio/snapshot-service.js";
+import { AccountService } from "./identity/account-service.js";
 import { StickerLibrary } from "./stickers.js";
 import { ResourceRepository } from "./resources/repository.js";
 import { createResourceAuthority } from "./resources/authority.js";
@@ -1085,6 +1088,42 @@ async function main() {
   });
 
   const identity = new IdentityService(storage);
+  // 07-Persona 运行时：账号绑定 → 冻结包快照，供 Engine 与主动场景只读解析。
+  // 兼容开关来自显式配置 persona.runtimeMode（默认 legacy-global 保留旧行为）。
+  const personaAccountService = new AccountService(storage);
+  const personaService = new PersonaService(storage);
+  const personaSnapshotService = new PersonaSnapshotService(storage);
+  const personaRuntime = new PersonaRuntime({
+    accountService: personaAccountService,
+    personaService,
+    snapshotService: personaSnapshotService,
+    getConfig,
+    warn: (message) => safeLog(logger, "warn", message),
+    storage,
+  });
+  const resolveScenarioPersona = async (context = null) => {
+    const result = await personaRuntime.resolve({
+      accountId: null,
+      routeId:
+        typeof context?.routeId === "string" && context.routeId
+          ? context.routeId
+          : null,
+      purpose:
+        typeof context?.purpose === "string" && context.purpose
+          ? context.purpose
+          : "chat",
+      pinned: context?.pinned ?? null,
+    });
+    if (!result?.ok) {
+      safeLog(
+        logger,
+        "warn",
+        `场景人格解析失败：${result?.message ?? result?.code ?? "unknown"}`,
+      );
+      return null;
+    }
+    return result.value.snapshot;
+  };
   const sources = new SourceService(storage);
   const sourcesInit = await sources.init();
   if (!sourcesInit.ok) {
@@ -2077,6 +2116,7 @@ async function main() {
       webSearch,
       qzoneComments,
       readGate,
+      personaRuntime,
       perception,
       sources,
       inputMedia,
@@ -2406,11 +2446,7 @@ async function main() {
     storage,
     logger,
     getConfig,
-    getPersona: () =>
-      loadPersonaSnapshot({
-        config: getConfig(),
-        warn: (message) => safeLog(logger, "warn", message),
-      }),
+    getPersona: resolveScenarioPersona,
     stage3: stage3State.instance,
     governance: hub,
     relationships,
@@ -2439,11 +2475,7 @@ async function main() {
   // 发送复用同一 Stage3/ActionService/gateway，不新增正文库或第二时钟。
   groupParticipation = new GroupParticipationCoordinator({
     getConfig,
-    getPersona: () =>
-      loadPersonaSnapshot({
-        config: getConfig(),
-        warn: (message) => safeLog(logger, "warn", message),
-      }),
+    getPersona: resolveScenarioPersona,
     stage3: stage3State.instance,
     readGate,
     governance: hub,
@@ -2468,11 +2500,7 @@ async function main() {
   goodnight = new GoodnightCoordinator({
     storage,
     getConfig,
-    getPersona: () =>
-      loadPersonaSnapshot({
-        config: getConfig(),
-        warn: (message) => safeLog(logger, "warn", message),
-      }),
+    getPersona: resolveScenarioPersona,
     stage3: stage3State.instance,
     readGate,
     identity,

@@ -60,15 +60,21 @@ export class ReadGate {
 
   /**
    * 从事件事实构造可信 access；失败/route 阻断返回 null（读链关闭）。
-   * @param {{event: object, fact?: object|null, purpose?: string, postKey?: string|null}} input
+   * @param {{event: object, fact?: object|null, purpose?: string, postKey?: string|null, persona?: object|null}} input
    */
-  async access({ event, fact = null, purpose = "chat", postKey = null } = {}) {
+  async access({ event, fact = null, purpose = "chat", postKey = null, persona = null } = {}) {
     if (!event || typeof event !== "object") return null;
     if (event.channel === "local" || event.fact?.route?.platform === "local") {
       if (!LOCAL_PURPOSES.has(purpose)) return null;
-      return this.#localAccess(purpose, postKey);
+      return this.#localAccess(purpose, postKey, persona);
     }
-    const result = await this.#hub.trustedAccess({ event, fact, purpose, postKey });
+    const result = await this.#hub.trustedAccess({
+      event,
+      fact,
+      purpose,
+      postKey,
+      persona,
+    });
     if (!result?.ok || !result.value?.access) return null;
     const access = result.value.access;
     if (this.#hub.isRouteBlocked?.(access.routeId)) return null;
@@ -78,7 +84,7 @@ export class ReadGate {
     });
   }
 
-  #localAccess(purpose, postKey) {
+  #localAccess(purpose, postKey, persona = null) {
     return Object.freeze({
       ...makeAccessContext({
         actor: { identityId: "local-owner", linkId: null, refs: [] },
@@ -88,6 +94,7 @@ export class ReadGate {
         permissionVersion: 1,
         sharedRouteIds: [],
         postKey,
+        persona,
       }),
       legacyMemoryKeys: [],
     });

@@ -675,8 +675,18 @@ export class FirstContactCoordinator {
 
   async #pickTemplate(row, context) {
     let personaSnapshot = null;
+    const trustedRouteId =
+      typeof context?.access?.routeId === "string" && context.access.routeId
+        ? context.access.routeId
+        : row.route_id;
     try {
-      personaSnapshot = this.#getPersona ? await this.#getPersona() : null;
+      personaSnapshot = this.#getPersona
+        ? await this.#getPersona({
+            routeId: trustedRouteId,
+            route: context?.route ?? null,
+            purpose: "first_contact",
+          })
+        : null;
     } catch {
       personaSnapshot = null;
     }

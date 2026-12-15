@@ -454,10 +454,14 @@ export class GroupParticipationCoordinator {
     return allowedGroups.includes(route?.conversationId);
   }
 
-  async #matchInterest(text) {
+  async #matchInterest(text, context = null) {
     let persona;
     try {
-      persona = await this.#getPersona();
+      persona = await this.#getPersona({
+        routeId: context?.routeId ?? null,
+        route: context?.route ?? null,
+        purpose: "group_participation",
+      });
     } catch {
       persona = null;
     }
@@ -640,7 +644,10 @@ export class GroupParticipationCoordinator {
       cancelled: false,
     };
     state.pending = pending;
-    const keyword = await this.#matchInterest(value);
+    const keyword = await this.#matchInterest(value, {
+      routeId: pending.routeId,
+      route: pending.route,
+    });
     if (this.#closed || pending.cancelled || state.pending !== pending) {
       if (state.pending === pending) state.pending = null;
       return;

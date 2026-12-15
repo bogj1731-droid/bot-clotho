@@ -562,6 +562,7 @@ export { createReadAdapter, createContextReadAdapter } from "./read-adapter.js";
 export function createLegacyContextSnapshot({
   access,
   persona,
+  personaResolution = null,
   event = null,
   runtime = {},
   sourceRefs = [],
@@ -585,14 +586,31 @@ export function createLegacyContextSnapshot({
     return { ok: false, code: "ACCOUNT_NOT_FOUND", message: "缺少可投影的 bot 账号标识" };
   }
   const personaRecord = isRecord(persona) ? persona : {};
+  const resolution = isRecord(personaResolution) ? personaResolution : null;
+  const personaSource =
+    resolution?.personaSource === "account-binding"
+      ? "account-binding"
+      : "legacy-global";
   const personaId =
-    (typeof personaRecord.studio?.packageId === "string" && personaRecord.studio.packageId)
+    (typeof resolution?.personaId === "string" && resolution.personaId)
+    || (typeof resolution?.snapshot?.personaId === "string" &&
+      resolution.snapshot.personaId)
+    || (typeof personaRecord.studio?.packageId === "string" && personaRecord.studio.packageId)
     || (typeof personaRecord.id === "string" && personaRecord.id)
     || "fallback/xi";
   const packageRev =
-    Number.isSafeInteger(personaRecord.studio?.revision) && personaRecord.studio.revision > 0
-      ? personaRecord.studio.revision
-      : 1;
+    Number.isSafeInteger(resolution?.packageRev) && resolution.packageRev > 0
+      ? resolution.packageRev
+      : Number.isSafeInteger(personaRecord.studio?.revision) && personaRecord.studio.revision > 0
+        ? personaRecord.studio.revision
+        : 1;
+  const bindingRev =
+    personaSource === "account-binding" &&
+    Number.isSafeInteger(resolution?.bindingRev) &&
+    resolution.bindingRev > 0
+      ? resolution.bindingRev
+      : null;
+  const bindingActive = resolution?.bindingActive === true;
   const frozenPersona = Object.isFrozen(personaRecord)
     ? personaRecord
     : deepFreeze(JSON.parse(JSON.stringify(personaRecord)));
@@ -613,9 +631,9 @@ export function createLegacyContextSnapshot({
     purpose: purpose ?? access.purpose,
     personaId,
     packageRev,
-    bindingActive: false,
+    bindingActive,
     snapshot: frozenPersona,
-    bindingRev: null,
+    bindingRev,
     identityId,
     actorLinkId: identityId === null ? null : access.actor.linkId ?? null,
     identityRev:
@@ -658,7 +676,10 @@ export function createLegacyContextSnapshot({
     accessContext: access,
     route,
     runtime: normalizedRuntime,
-    compat: { legacy: true, personaSource: "legacy-global" },
+    compat: {
+      legacy: personaSource === "legacy-global",
+      personaSource,
+    },
   });
   if (!result.ok) return result;
   return { ok: true, snapshot: result.value };

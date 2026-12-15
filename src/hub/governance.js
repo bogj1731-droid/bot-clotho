@@ -286,9 +286,15 @@ export class GovernanceHub {
 
   /**
    * 从可信事实构造 AccessContext；模型/HTTP 调用方不能传入 actor。
-   * @param {{event?: object, fact?: object, purpose?: string, postKey?: string|null}} input
+   * @param {{event?: object, fact?: object, purpose?: string, postKey?: string|null, persona?: object|null}} input
    */
-  async trustedAccess({ event = null, fact = null, purpose = "chat", postKey = null } = {}) {
+  async trustedAccess({
+    event = null,
+    fact = null,
+    purpose = "chat",
+    postKey = null,
+    persona = null,
+  } = {}) {
     if (!PURPOSES.has(purpose)) {
       return fail("INVALID_PURPOSE", "不支持的访问用途");
     }
@@ -322,6 +328,7 @@ export class GovernanceHub {
       permissionVersion: state.value.permissionVersion,
       sharedRouteIds,
       postKey,
+      persona,
     });
     return ok({
       access,

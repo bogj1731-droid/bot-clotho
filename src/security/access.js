@@ -122,6 +122,73 @@ function normalizeActor(actor) {
   });
 }
 
+// 人格只是 AccessContext 上的版本元数据，不能改变 canRead/canWrite 的
+// 权限判断；这里只做形状校验并保留原冻结快照引用，方便与 IdentityContext
+// 的 snapshot.persona 做同一对象核对。
+function freezeInPlace(value) {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+    return value;
+  }
+  for (const key of Object.keys(value)) {
+    const child = value[key];
+    if (child !== null && typeof child === "object" && !Object.isFrozen(child)) {
+      freezeInPlace(child);
+    }
+  }
+  return Object.freeze(value);
+}
+
+function normalizePersona(persona) {
+  if (persona === null || persona === undefined) return null;
+  if (!isRecord(persona)) {
+    throw new TypeError("persona 必须是普通对象或 null");
+  }
+  // 01 ContextSnapshot 的既有契约是 access.persona 直接引用
+  // identityContext.snapshot（原始冻结人格快照）。兼容该形状时保留原
+  // 对象引用，才能在 composeContextSnapshot 中通过“同一冻结对象”核对。
+  const isWrapper =
+    Object.hasOwn(persona, "personaSource") ||
+    Object.hasOwn(persona, "bindingActive") ||
+    Object.hasOwn(persona, "snapshot");
+  if (!isWrapper) {
+    return freezeInPlace(persona);
+  }
+  if (!isNonEmptyString(persona.personaId)) {
+    throw new TypeError("persona.personaId 必须是非空字符串");
+  }
+  const personaSource = persona.personaSource;
+  if (personaSource !== "account-binding" && personaSource !== "legacy-global") {
+    throw new TypeError(
+      "persona.personaSource 必须是 account-binding 或 legacy-global",
+    );
+  }
+  const bindingRev = persona.bindingRev ?? null;
+  if (personaSource === "account-binding") {
+    if (!Number.isSafeInteger(bindingRev) || bindingRev < 1) {
+      throw new TypeError("persona.bindingRev 在 account-binding 下必须是正整数");
+    }
+  } else if (bindingRev !== null) {
+    throw new TypeError("legacy-global 人格不得携带 bindingRev");
+  }
+  const packageRev = persona.packageRev ?? null;
+  if (
+    packageRev !== null &&
+    (!Number.isSafeInteger(packageRev) || packageRev < 1)
+  ) {
+    throw new TypeError("persona.packageRev 必须是正整数或 null");
+  }
+  if (personaSource === "account-binding" && packageRev === null) {
+    throw new TypeError("persona.packageRev 在 account-binding 下必须是正整数");
+  }
+  if (typeof persona.bindingActive !== "boolean") {
+    throw new TypeError("persona.bindingActive 必须是布尔值");
+  }
+  if (!isRecord(persona.snapshot)) {
+    throw new TypeError("persona.snapshot 必须是冻结的人格快照对象");
+  }
+  return freezeInPlace(persona);
+}
+
 function normalizeSharedRouteIds(sharedRouteIds) {
   if (!Array.isArray(sharedRouteIds)) {
     throw new TypeError("sharedRouteIds 必须是字符串数组");
@@ -158,6 +225,7 @@ export function makeAccessContext({
   permissionVersion,
   sharedRouteIds = [],
   postKey = null,
+  persona = null,
 }) {
   assertPurpose(purpose);
   assertVersion(identityVersion, "identityVersion");
@@ -166,7 +234,8 @@ export function makeAccessContext({
     throw new TypeError("postKey 必须是非空字符串或 null");
   }
   const copied = copyRoute(route);
-  return Object.freeze({
+  const normalizedPersona = normalizePersona(persona);
+  const context = {
     actor: normalizeActor(actor),
     route: copied.route,
     routeId: copied.routeId,
@@ -175,7 +244,9 @@ export function makeAccessContext({
     permissionVersion,
     sharedRouteIds: normalizeSharedRouteIds(sharedRouteIds),
     postKey: postKey ?? null,
-  });
+  };
+  if (normalizedPersona) context.persona = normalizedPersona;
+  return Object.freeze(context);
 }
 
 // canRead 只要求最小可信形状；字段错误属于调用方契约错误，明确抛 TypeError。

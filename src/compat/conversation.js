@@ -7,7 +7,12 @@
  */
 
 import { conversationStateKey } from "../conversation-state.js";
-import { conversationKeyFor, eventSourceIds, routeForEvent } from "../core/conversation.js";
+import {
+  conversationKeyFor,
+  eventSourceIds,
+  routeForEvent,
+  routeIdForEvent,
+} from "../core/conversation.js";
 import {
   EXPRESSION_ENVELOPE_PREFIX,
   buildExpressionPlan,
@@ -424,7 +429,7 @@ export async function prepareCoordinatorTurn(
   const conversationKey = engine._conversationKey(event);
   const stateKey = conversationStateKey(event);
   const memoryKey = engine._memoryKey(event, config);
-  const access = engine.readGate
+  let access = engine.readGate
     ? await engine.readGate.access({ event, purpose: "chat" })
     : null;
   if (engine.readGate && !access) {
@@ -731,10 +736,52 @@ export async function prepareCoordinatorTurn(
     }
   }
   const weakMedia = inputMediaContext?.weak === true;
-  const persona = await engine.personaLoader({
-    config,
-    warn: (message) => engine._logWarning?.(message),
-  });
+  let persona;
+  let personaResolution = null;
+  if (engine.personaRuntime) {
+    let resolved;
+    try {
+      resolved = await engine.personaRuntime.resolve({
+        accountId: null,
+        routeId: routeIdForEvent(event) ?? null,
+        purpose: "chat",
+        pinned: options.personaPinned ?? null,
+      });
+    } catch (error) {
+      engine._logWarning?.(`人格解析失败：${error?.message ?? "unknown"}`);
+      resolved = null;
+    }
+    if (!resolved?.ok) {
+      const reason = resolved?.code ?? "persona_unavailable";
+      engine._logWarning?.(
+        `人格解析失败，已抑制本回合：${resolved?.message ?? reason}`,
+      );
+      return { suppressed: true, reason, commit: true };
+    }
+    personaResolution = resolved.value;
+    persona = personaResolution.snapshot;
+    if (engine.readGate) {
+      const accessWithPersona = await engine.readGate.access({
+        event,
+        purpose: "chat",
+        persona,
+      });
+      if (!accessWithPersona) {
+        engine._logWarning?.("人格解析后读取权限失效，已抑制本回合");
+        return { suppressed: true, reason: "read_denied", commit: true };
+      }
+      access = accessWithPersona;
+      planInputBase.access = access;
+      planInputBase.inputVersion = access.identityVersion ?? 0;
+      planInputBase.accessVersion = access.permissionVersion ?? 0;
+      planInputBase.route = access.route ?? planInputBase.route;
+    }
+  } else {
+    persona = await engine.personaLoader({
+      config,
+      warn: (message) => engine._logWarning?.(message),
+    });
+  }
   let evidenceSnapshot = null;
   let evidenceKeys = [];
   if (engine.readGate && access) {
@@ -834,7 +881,7 @@ export async function prepareCoordinatorTurn(
     .filter(Boolean)
     .join("\n\n");
 
-  const sessionAccess = access ?? engine._legacyAccessFor(event);
+  const sessionAccess = access ?? engine._legacyAccessFor(event, personaResolution);
   const promptSourceRefs = [
     ...(Array.isArray(evidenceSnapshot?.sources) ? evidenceSnapshot.sources : []),
     ...(Array.isArray(evidenceSnapshot?.keys)
@@ -846,6 +893,7 @@ export async function prepareCoordinatorTurn(
   const promptSnapshotResult = createLegacyContextSnapshot({
     access: sessionAccess,
     persona,
+    personaResolution,
     event,
     sourceRefs: promptSourceRefs,
     accountId: routeForEvent(event)?.botAccountId ?? null,

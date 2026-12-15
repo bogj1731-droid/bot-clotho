@@ -413,6 +413,9 @@ export const defaultConfig = deepFreeze({
     overrides: {},
     preferences: [...DEFAULT_PERSONA.preferences],
     opinions: [...DEFAULT_PERSONA.opinions],
+    // 显式兼容开关：未绑定的路由/账号在 legacy-global 下仍走旧配置快照，
+    // 且结果标记 personaSource="legacy-global"；strict 下无绑定必须失败。
+    runtimeMode: "legacy-global",
   },
   identityLinks: {},
   access: {
@@ -477,8 +480,15 @@ function isLegacyDefaultPersonaConfig(parsed) {
     "overrides",
     "preferences",
     "opinions",
+    "runtimeMode",
   ]);
   if (Object.keys(persona).some((key) => !personaKeys.has(key))) return false;
+  if (
+    Object.hasOwn(persona, "runtimeMode") &&
+    !["legacy-global", "strict"].includes(persona.runtimeMode)
+  ) {
+    return false;
+  }
   if (Object.hasOwn(persona, "name") && persona.name !== LEGACY_DEFAULT_PERSONA.name) {
     return false;
   }
@@ -517,6 +527,7 @@ function fillPartialLegacyAlicePersona(parsed) {
     "overrides",
     "preferences",
     "opinions",
+    "runtimeMode",
   ]);
   if (
     isPlainObject(persona) &&
@@ -2062,6 +2073,9 @@ function validateConfig(config) {
   }
   assertPersonaPackagePath(config.persona.package);
   validatePersonaOverrides(config.persona.overrides);
+  if (!["legacy-global", "strict"].includes(config.persona.runtimeMode)) {
+    throw new TypeError("persona.runtimeMode 必须是 legacy-global 或 strict");
+  }
   if (!isPlainObject(config.identityLinks)) {
     throw new TypeError("identityLinks 必须是对象");
   }

@@ -41,6 +41,7 @@ import {
   conversationKeyFor,
   eventSourceIds,
   routeForEvent,
+  routeIdForEvent,
 } from "./core/conversation.js";
 import { extractQzonePostLinks } from "./qzone-links.js";
 import { loadPersonaSnapshot } from "./persona/loader.js";
@@ -159,6 +160,9 @@ export class Engine {
       services.reviewChat ??
       (Object.prototype.hasOwnProperty.call(services, "chat") ? null : defaultChat);
     this.personaLoader = services.personaLoader ?? loadPersonaSnapshot;
+    // 07-Persona：注入后每轮只用 runtime 解析一次并钉住快照；解析失败
+    // 直接抑制本回合，绝不静默回退 config 旧快照。
+    this.personaRuntime = services.personaRuntime ?? null;
     this.stickers = services.stickers ?? null;
     this.memory = services.memory ?? null;
     this.memoryService =
@@ -467,15 +471,17 @@ export class Engine {
 
   // 未配置 ReadGate 的本地/旧测试环境：显式 legacy-unbound 访问，
   // 不冒充真实身份绑定或权限；正常生产链路始终使用 ReadGate.access。
-  _legacyAccessFor(event) {
+  _legacyAccessFor(event, personaResolution = null) {
     const route = routeForEvent(event);
     if (!route) return null;
+    const persona = personaResolution ? personaResolution.snapshot : null;
     const access = makeAccessContext({
       actor: { identityId: "legacy-unbound", linkId: null, refs: [] },
       route,
       purpose: "chat",
       identityVersion: 1,
       permissionVersion: 1,
+      persona,
     });
     return Object.freeze({ ...access, legacyUnbound: true });
   }
@@ -1571,7 +1577,7 @@ export class Engine {
     const conversationKey = this._conversationKey(event);
     const stateKey = conversationStateKey(event);
     const memoryKey = this._memoryKey(event, config);
-    const access = this.readGate
+    let access = this.readGate
       ? await this.readGate.access({ event, purpose: "chat" })
       : null;
     const readAllowed = !this.readGate || Boolean(access);
@@ -1610,10 +1616,61 @@ export class Engine {
     }
     const weakMedia = inputMediaContext?.weak === true;
     // 每轮只构建一次；本轮生成/工具环/审校共用这份不可变人格快照。
-    const persona = await this.personaLoader({
-      config,
-      warn: (message) => this._logWarning(message),
-    });
+    let persona;
+    let personaResolution = null;
+    if (this.personaRuntime) {
+      let resolved;
+      try {
+        resolved = await this.personaRuntime.resolve({
+          accountId: null,
+          routeId: routeIdForEvent(event) ?? null,
+          purpose: "chat",
+          pinned: options.personaPinned ?? null,
+        });
+      } catch (error) {
+        this._logWarning(
+          `人格解析失败：${error?.message ?? "unknown"}`,
+        );
+        resolved = null;
+      }
+      if (!resolved?.ok) {
+        const reason = resolved?.code ?? "persona_unavailable";
+        this._logWarning(
+          `人格解析失败，已抑制本回合：${resolved?.message ?? reason}`,
+        );
+        return {
+          text: "",
+          faces: [],
+          images: [],
+          suppressed: true,
+          reason,
+        };
+      }
+      personaResolution = resolved.value;
+      persona = personaResolution.snapshot;
+    } else {
+      persona = await this.personaLoader({
+        config,
+        warn: (message) => this._logWarning(message),
+      });
+    }
+    if (this.readGate && access) {
+      const accessWithPersona = await this.readGate.access({
+        event,
+        purpose: "chat",
+        persona,
+      });
+      if (!accessWithPersona) {
+        return {
+          text: "",
+          faces: [],
+          images: [],
+          suppressed: true,
+          reason: "read_denied",
+        };
+      }
+      access = accessWithPersona;
+    }
     let evidenceSnapshot = null;
     let evidenceKeys = [];
     if (this.readGate && access) {
@@ -1714,7 +1771,7 @@ export class Engine {
       "本会话短期状态只用于延续当前聊天；整体情绪只表现为轻微语气变化，不解释内部数值，也不把某人的消息说成另一个会话的原因。",
       STYLE_CONTRACT,
     ].filter(Boolean).join("\n\n");
-    const sessionAccess = access ?? this._legacyAccessFor(event);
+    const sessionAccess = access ?? this._legacyAccessFor(event, personaResolution);
     const promptSourceRefs = [
       ...(Array.isArray(evidenceSnapshot?.sources) ? evidenceSnapshot.sources : []),
       ...(Array.isArray(evidenceSnapshot?.keys)
@@ -1726,6 +1783,7 @@ export class Engine {
     const promptSnapshotResult = createLegacyContextSnapshot({
       access: sessionAccess,
       persona,
+      personaResolution,
       event,
       sourceRefs: promptSourceRefs,
       accountId: routeForEvent(event)?.botAccountId ?? null,

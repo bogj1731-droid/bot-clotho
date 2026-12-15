@@ -198,10 +198,10 @@ export function resolveServiceAccess(access, { write = false } = {}) {
     throw new MemoryServiceError("read_denied", "当前访问上下文无记忆写入授权");
   }
   const personaId = access.personaId
-    ?? (isRecord(access.persona) ? (access.persona.id ?? access.persona.personaId) : undefined)
+    ?? (isRecord(access.persona) ? access.persona.personaId : undefined)
     ?? (isRecord(access.identity) ? access.identity.personaId : undefined)
     ?? (isRecord(access.binding) ? access.binding.personaId : undefined)
-    ?? (write ? "legacy-global" : "legacy-global");
+    ?? "legacy-global";
   const raw = {
     ...access,
     personaId,

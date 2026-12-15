@@ -82,7 +82,7 @@ export class IdentityContextService {
    * @param {{route: object, actorRef?: object|null, bindingRev?: number|null,
    *          packageRev?: number|null, purpose?: string, audienceRev?: number,
    *          sourceRefs?: Array<{key: string, version: number}>,
-   *          groupRef?: object|null}} input
+   *          groupRef?: object|null, permissionVersion?: number}} input
    */
   async resolve(input = {}) {
     if (!isRecord(input)) {
@@ -173,6 +173,20 @@ export class IdentityContextService {
     }
     const refsResult = validateSourceRefs(input.sourceRefs ?? []);
     if (!refsResult.ok) return refsResult;
+    const permissionVersion = input.permissionVersion ?? 0;
+    if (!isNonNegativeSafeInteger(permissionVersion)) {
+      return fail("INVALID_CONTEXT", "permissionVersion 必须是非负安全整数");
+    }
+    const version = Object.freeze({
+      accountId: account.accountId,
+      bindingRev: binding.bindingRev,
+      personaId: snapshot.personaId,
+      packageRev,
+      identityRev: actor.identityRev,
+      audienceRev,
+      groupMappingRev: group.groupMappingRev,
+      permissionVersion,
+    });
 
     return ok(
       Object.freeze({
@@ -193,6 +207,8 @@ export class IdentityContextService {
         audienceRev,
         sourceRefs: refsResult.refs,
         snapshot,
+        permissionVersion,
+        version,
       }),
     );
   }
