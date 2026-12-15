@@ -495,6 +495,11 @@ export function createToolRuntime({
     media: [],
     generatedMedia: { image: 0, audio: 0 },
     actionResults: [],
+    // 04：工具只声明动作/候选材料，由 Coordinator 在生成后提交或执行；
+    // 工具本身没有 transport/历史/存储写入入口。
+    actions: [],
+    candidates: { memory: [] },
+    toolTrace: [],
     sourceSnapshot,
     execution,
   };
@@ -532,7 +537,7 @@ export function createToolRuntime({
     return webSearch.fetch({ url: args.url, signal });
   }
 
-  async function run(call) {
+  async function executeTool(call) {
     if (signal?.aborted) throw cancelledError();
     const name = call?.name;
     if (state.toolCalls >= maxToolCalls) {
@@ -575,6 +580,18 @@ export function createToolRuntime({
       const result = await hooks.remember({ args, readAllowed });
       state.rememberedThisTurn = Boolean(result?.remembered);
       if (result?.noted) state.actionResults.push("已写入一条长期记忆。");
+      // 04 候选模式：生成阶段只登记候选，提交阶段由服务经权限复核后写入；
+      // 不得在生成中用 actionResults 声称“已写入”。
+      if (result?.candidate) {
+        state.candidates.memory.push({
+          type: "remember",
+          text: args.text,
+          access: result.candidate.access ?? null,
+          sourceSnapshot: state.sourceSnapshot,
+          status: "candidate",
+        });
+        if (!result.noted) state.actionResults.push("已记录一条待提交的长期记忆候选。");
+      }
       return result?.content ?? { ok: false, error: "记忆写入没有返回结果。" };
     }
     if (name === "send_face") {
@@ -779,7 +796,17 @@ export function createToolRuntime({
         params: { userId: args.userId, times: args.times },
         sourceSnapshot: state.sourceSnapshot,
       });
-      state.actionResults.push("已提交点赞操作。");
+      state.actions.push({
+        type: "like",
+        params: { userId: args.userId, times: args.times },
+        sourceSnapshot: state.sourceSnapshot,
+        status: content?.requested === true ? "requested" : content?.ok === false ? "failed" : "executed",
+      });
+      if (content?.requested === true) {
+        state.actionResults.push("已登记点赞动作，待提交前复核执行。");
+      } else {
+        state.actionResults.push("已提交点赞操作。");
+      }
       return content;
     }
     if (name === "publish_qzone") {
@@ -791,11 +818,44 @@ export function createToolRuntime({
         params: { text: args.text, images: args.images },
         sourceSnapshot: state.sourceSnapshot,
       });
-      state.actionResults.push("已提交空间动态。");
+      state.actions.push({
+        type: "publish_qzone",
+        params: { text: args.text, images: args.images },
+        sourceSnapshot: state.sourceSnapshot,
+        status: content?.requested === true ? "requested" : content?.ok === false ? "failed" : "executed",
+      });
+      if (content?.requested === true) {
+        state.actionResults.push("已登记空间动态动作，待提交前复核执行。");
+      } else {
+        state.actionResults.push("已提交空间动态。");
+      }
       return content;
     }
     // validateToolArguments 已对未知工具抛错，这里只防御未来新增清单遗漏。
     throw new Error(`未知工具：${name}`);
+  }
+
+  async function run(call) {
+    const name = typeof call?.name === "string" && call.name ? call.name : "unknown";
+    try {
+      const result = await executeTool(call);
+      const ok = !(result && typeof result === "object" && result.ok === false);
+      state.toolTrace.push({
+        tool: name,
+        ok,
+        ...(ok ? {} : { code: typeof result?.reason === "string" ? result.reason : "failed" }),
+        ...(ok ? {} : { summary: typeof result?.error === "string" ? result.error.slice(0, 200) : "工具未成功" }),
+      });
+      return result;
+    } catch (error) {
+      state.toolTrace.push({
+        tool: name,
+        ok: false,
+        code: error?.code ?? "error",
+        summary: String(error?.message ?? error).slice(0, 200),
+      });
+      throw error;
+    }
   }
 
   return { run, state };

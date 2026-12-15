@@ -22,10 +22,16 @@ import {
 import { createToolRuntime, resolveTools } from "./chat/tools.js";
 import { createDeliveryCommitService } from "./gateway/commit.js";
 import {
-  EXPRESSION_ENVELOPE_PREFIX,
-  buildExpressionPlan,
-  maxUnitsFor,
-} from "./gateway/expression-plan.js";
+  LEGACY_ENVELOPE_PREFIX,
+  LEGACY_PLAN_KEY,
+  handleLegacyLocalCommand,
+  legacyMaxUnitsFor,
+  legacyPlanFor,
+} from "./compat/conversation.js";
+import {
+  createFailedOutcome,
+  normalizeGenerationOutcome,
+} from "./conversation/outcome.js";
 import { explicitMemoryDirective } from "./memory.js";
 import { createMemoryService } from "./memory/service.js";
 import { createProfileCompat } from "./compat/profile.js";
@@ -53,8 +59,8 @@ const MEMORY_TYPE_LABELS = {
   fact: "事实",
 };
 
-function memoryTypeLabel(type) {
-  return MEMORY_TYPE_LABELS[type] ?? "事实";
+function joinLines(parts) {
+  return (Array.isArray(parts) ? parts : []).join("\n");
 }
 
 function cancelledError() {
@@ -224,7 +230,7 @@ export class Engine {
     this._actionLog = new Map();
     this._lastActionAt = new Map();
     // 唯一历史提交服务；下面 commitTurn/commitDeliveredTurn 只做兼容转发。
-    this.deliveryCommit = createDeliveryCommitService(this);
+    this.historyCommit = createDeliveryCommitService(this);
     this.readAdapter =
       services.readAdapter ??
       createReadAdapter({
@@ -244,6 +250,218 @@ export class Engine {
         logger: this.logger,
       });
     }
+  }
+
+  /**
+   * 04：唯一纯生成入口。
+   *
+   * 输入是 Coordinator 已构建并冻结的 PromptContext、工具运行时、信号与预算；
+   * 输出是规范化的 GenerationOutcome。本方法不构建上下文、不读写 Store/记忆/画像/
+   * 会话状态，不规划表达单元，不发送、不操作 typing，也不提交历史。
+   */
+  async generate(request = {}) {
+    if (!request || typeof request !== "object") {
+      throw new TypeError("Engine.generate 需要请求对象");
+    }
+    const { context, runtime = null } = request;
+    if (!context || typeof context !== "object" || !Array.isArray(context.messages)) {
+      return createFailedOutcome({
+        code: "context_invalid",
+        message: "Engine.generate 需要已构建的 PromptContext",
+      });
+    }
+    if (context.tooLong === true) {
+      return createFailedOutcome({ code: "context_too_long", message: "上下文超出上限" });
+    }
+    if (
+      typeof context.expiresAt === "number" &&
+      Number.isFinite(context.expiresAt) &&
+      Date.now() >= context.expiresAt
+    ) {
+      return createFailedOutcome({ code: "context_expired", message: "上下文快照已过期" });
+    }
+    const signal = request.signal ?? null;
+    const failureForAbort = () => {
+      const timeout = signal?.reason?.code === "GENERATION_TIMEOUT";
+      return createFailedOutcome({
+        code: timeout ? "generation_timeout" : "cancelled",
+        message: timeout ? "生成超时" : "生成已取消",
+      });
+    };
+    if (signal?.aborted) return failureForAbort();
+
+    const config =
+      request.config && typeof request.config === "object"
+        ? request.config
+        : await this.getConfig();
+    const state =
+      runtime && typeof runtime === "object" && runtime.state && typeof runtime.state === "object"
+        ? runtime.state
+        : {};
+    const requestedMax = request.limits?.maxToolCalls;
+    const maxToolCalls = Number.isInteger(requestedMax)
+      ? Math.max(1, Math.min(10, requestedMax))
+      : boundedInteger(config.maxToolCallsPerTurn, 6, 1, 10);
+    const session = createGenerationSession({
+      messages: context.messages,
+      historySpan: context.historySpan,
+      requestChars: context.stats?.requestChars ?? 0,
+    });
+    let generated;
+    try {
+      generated = await generateReply({
+        chat: request.chat ?? this.chat,
+        chatOptions: {
+          config: config.ai,
+          timeoutMs: Number.isFinite(request.timeoutMs) ? request.timeoutMs : 30000,
+          fetchImpl: this.services.fetchImpl,
+        },
+        imageUrls: request.inputImages ?? request.imageUrls ?? [],
+        session,
+        tools: Array.isArray(request.tools) ? request.tools : [],
+        maxChars: contextMaxChars(config),
+        maxToolCalls,
+        runtime,
+        logWarning:
+          typeof request.logWarning === "function" ? request.logWarning : () => {},
+        signal,
+      });
+    } catch (error) {
+      if (signal?.aborted) return failureForAbort();
+      if (error?.code === "CANCELLED") {
+        return createFailedOutcome({ code: "cancelled", message: "生成已取消" });
+      }
+      if (
+        typeof error?.code === "string" &&
+        (error.code.startsWith("STAGE3_") || error.code === "DEBUG_SESSION_INVALID")
+      ) {
+        return createFailedOutcome({
+          code: "policy_blocked",
+          message: "生成被当前执行策略阻止",
+          toolTrace: state.toolTrace,
+          candidates: state.candidates,
+        });
+      }
+      return createFailedOutcome({
+        code: "model_error",
+        message: "模型生成失败",
+        toolTrace: state.toolTrace,
+        candidates: state.candidates,
+      });
+    }
+    if (generated.status === "context_too_long") {
+      return createFailedOutcome({
+        code: "context_too_long",
+        message: "上下文超出上限",
+        toolTrace: state.toolTrace,
+        candidates: state.candidates,
+      });
+    }
+    if (signal?.aborted) return failureForAbort();
+
+    const faces = Array.isArray(state.faces) ? state.faces.slice() : [];
+    const images = Array.isArray(state.images) ? state.images.slice() : [];
+    const media = Array.isArray(state.media) ? state.media.slice() : [];
+    const hasMedia = faces.length > 0 || images.length > 0 || media.length > 0;
+    let text = typeof generated.modelText === "string" ? generated.modelText.trim() : "";
+    if (!text && !hasMedia) {
+      const exhausted = generated.status === "exhausted";
+      return createFailedOutcome({
+        code: exhausted ? "tool_budget_exceeded" : "empty_reply",
+        message: exhausted ? "工具调用次数已用尽" : "模型没有返回可发送内容",
+        toolTrace: state.toolTrace,
+        candidates: state.candidates,
+        diagnostics: {
+          model: config.ai?.model ?? null,
+          toolCalls: Number.isInteger(state.toolCalls) ? state.toolCalls : 0,
+          stopReason: generated.status ?? "final",
+        },
+      });
+    }
+
+    const silenceAllowed = request.silenceAllowed === true;
+    const styleFlags =
+      request.styleFlags ??
+      buildStyleFlags(context.historyRows ?? [], text, {
+        silenceAllowed,
+        stickerSent: state.stickerSent === true,
+      });
+    const qualityMode = resolveQualityMode(config);
+    let reviewInfo = { mode: qualityMode, applied: false, silent: false };
+    let finalText = text;
+    let silenceReason = null;
+    const toolActionHappened =
+      (Number.isInteger(state.toolCalls) && state.toolCalls > 0) ||
+      (Array.isArray(state.actions) && state.actions.length > 0) ||
+      hasMedia ||
+      state.rememberedThisTurn === true ||
+      state.stickerSent === true;
+    if (!toolActionHappened && qualityMode === "review") {
+      let review = null;
+      try {
+        review = await reviewDraft({
+          reviewer: request.reviewer ?? this.reviewChat,
+          conversationState:
+            request.reviewState ?? { enabled: config.conversationState?.enabled !== false },
+          event: request.event ?? { text: "" },
+          config,
+          draftText: text,
+          signal,
+          styleFlags,
+          scope: request.scope ?? null,
+          fetchImpl: this.services.fetchImpl,
+        });
+      } catch (error) {
+        if (signal?.aborted) return failureForAbort();
+        if (error?.code === "CANCELLED") {
+          return createFailedOutcome({ code: "cancelled", message: "生成已取消" });
+        }
+        review = null;
+      }
+      if (review) {
+        if (review.silence && silenceAllowed) {
+          silenceReason = "review_silent";
+          finalText = "";
+        } else {
+          finalText =
+            typeof review.reply === "string" && review.reply.trim()
+              ? review.reply.trim()
+              : text;
+        }
+        reviewInfo = {
+          mode: "review",
+          applied: true,
+          silent: silenceReason !== null,
+        };
+      }
+    }
+
+    const common = {
+      actions: Array.isArray(state.actions) ? state.actions : [],
+      candidates: state.candidates ?? { memory: [], profile: [] },
+      toolTrace: Array.isArray(state.toolTrace) ? state.toolTrace : [],
+      review: reviewInfo,
+      diagnostics: {
+        model: config.ai?.model ?? null,
+        toolCalls: Number.isInteger(state.toolCalls) ? state.toolCalls : 0,
+        webCalls: Number.isInteger(state.webCalls) ? state.webCalls : 0,
+        stopReason: generated.status ?? "final",
+        ...(toolActionHappened && qualityMode === "review"
+          ? { reviewSkipped: "tool_or_media" }
+          : {}),
+      },
+    };
+    if (silenceReason) {
+      return createSilentOutcome({ silenceReason, ...common });
+    }
+    return createReplyOutcome({
+      text: finalText,
+      faces,
+      images,
+      media,
+      stickerOnly: false,
+      ...common,
+    });
   }
 
   // 未配置 ReadGate 的本地/旧测试环境：显式 legacy-unbound 访问，
@@ -409,51 +627,6 @@ export class Engine {
       text: review.reply || draftText,
       silent: false,
     };
-  }
-
-  // 可信侧生成表达计划：route/access/来源/有效期/资源引用都取自宿主状态，
-  // 模型只能提供文本与基本表情。失败时返回 error，由调用方明确抑制本轮，
-  // 不把未验证的 JSON 或裸媒体交给旧发送器。
-  _expressionPlanFor({
-    text,
-    faces = [],
-    images = [],
-    media = [],
-    event,
-    config,
-    access = null,
-    sourceSnapshot = null,
-    sourceEventIds = [],
-    typo = null,
-  }) {
-    const inputVersion =
-      this.readGate &&
-      sourceSnapshot &&
-      typeof this.readGate.inputVersionForSnapshot === "function"
-        ? this.readGate.inputVersionForSnapshot(sourceSnapshot)
-        : 0;
-    try {
-      const plan = buildExpressionPlan({
-        text,
-        faces,
-        images,
-        media,
-        conversationKey: conversationKeyFor(event),
-        route: access?.route ?? routeForEvent(event) ?? null,
-        access,
-        sourceSnapshot,
-        sourceEventIds,
-        maxUnits: maxUnitsFor(config),
-        inputVersion,
-        typo,
-      });
-      return { plan };
-    } catch (error) {
-      this._logWarning(
-        `表达计划生成失败：${error?.code ?? error?.message ?? error}`,
-      );
-      return { error };
-    }
   }
 
   _pacingFor(event, { toolUsed = false, webUsed = false, recallUsed = false } = {}) {
@@ -735,13 +908,13 @@ export class Engine {
       ["onebot", "qq"].includes(event.channel) &&
       trimmedText.toLocaleLowerCase("en-US") === "/profile reset";
     if (event.channel === "local" && trimmedText.startsWith("/")) {
-      return this._handleLocalCommand(event, config);
+      return handleLegacyLocalCommand(this, event, config);
     }
     if (!this._allowedConversation(event, config.policy)) {
       return { text: "", faces: [], images: [], suppressed: true };
     }
     if (remoteProfileCommand) {
-      return this._handleLocalCommand(event, config);
+      return handleLegacyLocalCommand(this, event, config);
     }
     const inputMediaCommand = await this._handleInputMediaCommand(event, config);
     if (inputMediaCommand) return inputMediaCommand;
@@ -1047,7 +1220,13 @@ export class Engine {
     };
   }
 
-  async _handleLocalCommand(event, config) {
+  async _legacyLocalCommandFacade(event, config) {
+    // 旧 /help 等命令实现已迁至 src/compat/conversation.js；Engine 不再直接
+    // 操作 Store/记忆/画像。仅保留此薄转发供 legacy Engine.handle 调用。
+    return handleLegacyLocalCommand(this, event, config);
+  }
+  /*
+  async _removedLegacyLocalCommandBody(event, config) {
     const text = event.text.trim();
     const [command, ...rest] = text.split(/\s+/);
     const conversationKey = this._conversationKey(event);
@@ -1294,6 +1473,8 @@ export class Engine {
     return { text: "未知命令，发送 /help 查看可用命令。", faces: [], images: [] };
   }
 
+  */
+
   _images(event) {
     return (event.attachments ?? [])
       .filter((item) => isPlainObject(item) && item.type === "image")
@@ -1504,10 +1685,10 @@ export class Engine {
           }；主动发表情建议间隔：约 ${proactiveCooldownMinutes} 分钟。需要主动发表情时，先调用 sticker_catalog 获取全部标签，再调用 send_sticker；本轮不需要就不要调用。`
         : "表情库：不可用或未启用。",
     ];
-    const maxUnits = maxUnitsFor(config);
+    const maxUnits = legacyMaxUnitsFor(config);
     const expressionProtocol =
       maxUnits > 1
-        ? `表达格式（可选）：默认直接回复纯文本，不要为了排版而输出 JSON。只有确实需要按顺序拆成 2–${maxUnits} 个语义单元时，才在回复最前面写 ${EXPRESSION_ENVELOPE_PREFIX}，紧跟一个 JSON 对象：{"units":[{"type":"text","text":"…"},{"type":"face","faceId":14}]}。units 只能包含 type/text/faceId；绝对不要写路由、路径、URL、planId、unitId、状态或平台回执。`
+        ? `表达格式（可选）：默认直接回复纯文本，不要为了排版而输出 JSON。只有确实需要按顺序拆成 2–${maxUnits} 个语义单元时，才在回复最前面写 ${LEGACY_ENVELOPE_PREFIX}，紧跟一个 JSON 对象：{"units":[{"type":"text","text":"…"},{"type":"face","faceId":14}]}。units 只能包含 type/text/faceId；绝对不要写路由、路径、URL、planId、unitId、状态或平台回执。`
         : "";
     const systemPrompt = [
       persona.systemPrompt,
@@ -1924,7 +2105,7 @@ export class Engine {
     if (generated.status === "final") {
       const modelText = generated.modelText;
       const draftText =
-        modelText || actionResults.join("\n") || "我暂时没有可回复的内容。";
+        modelText || joinLines(actionResults) || "我暂时没有可回复的内容。";
       const actionExecuted =
         toolCalls > 0 || execution.attempted || Boolean(event.qzoneCommentResult);
       const silenceAllowed =
@@ -1960,7 +2141,7 @@ export class Engine {
       );
       if (signal?.aborted) throw cancelledError();
       const text = reviewed.text;
-      let expressionPlan = null;
+      let planned = null;
       let finalText = text;
       let finalFaces = faces;
       let finalImages = replyImages;
@@ -1976,7 +2157,7 @@ export class Engine {
           faces.length === 0 &&
           replyImages.length === 0 &&
           replyMedia.length === 0;
-        const expression = this._expressionPlanFor({
+        const expression = legacyPlanFor(this, {
           text,
           faces,
           images: replyImages,
@@ -1998,10 +2179,10 @@ export class Engine {
             contextRefs,
           };
         }
-        expressionPlan = expression.plan;
-        finalText = expressionPlan.legacy.text;
-        finalFaces = expressionPlan.legacy.faces;
-        finalImages = expressionPlan.legacy.images;
+        planned = expression.plan;
+        finalText = planned.legacy.text;
+        finalFaces = planned.legacy.faces;
+        finalImages = planned.legacy.images;
       }
       const actionSideEffect =
         execution.attempted ||
@@ -2023,7 +2204,7 @@ export class Engine {
         text: finalText,
         faces: finalFaces,
         images: finalImages,
-        ...(expressionPlan ? { expressionPlan } : {}),
+        ...(planned ? { [LEGACY_PLAN_KEY]: planned } : {}),
         stickerOnly,
         ...pacing,
         styleFlags,
@@ -2057,8 +2238,8 @@ export class Engine {
 
     if (signal?.aborted) throw cancelledError();
     const draftText =
-      actionResults.join("\n") || "工具调用次数已达到上限，请稍后再试。";
-    const expression = this._expressionPlanFor({
+      joinLines(actionResults) || "工具调用次数已达到上限，请稍后再试。";
+    const expression = legacyPlanFor(this, {
       text: draftText,
       faces,
       images: replyImages,
@@ -2079,10 +2260,10 @@ export class Engine {
         contextRefs,
       };
     }
-    const expressionPlan = expression.plan;
-    const text = expressionPlan.legacy.text;
-    const finalFaces = expressionPlan.legacy.faces;
-    const finalImages = expressionPlan.legacy.images;
+    const planned = expression.plan;
+    const text = planned.legacy.text;
+    const finalFaces = planned.legacy.faces;
+    const finalImages = planned.legacy.images;
     const stickerOnly =
       stickerSent &&
       actionResults.length === 1 &&
@@ -2116,7 +2297,7 @@ export class Engine {
       text,
       faces: finalFaces,
       images: finalImages,
-      expressionPlan,
+      [LEGACY_PLAN_KEY]: planned,
       stickerOnly,
       ...pacing,
       styleFlags,
@@ -2346,7 +2527,7 @@ export class Engine {
 
   async commitTurn(reply, { assistantUnitId = null } = {}) {
     // 兼容签名只转发；唯一实现与幂等规则在 gateway/commit.js。
-    return this.deliveryCommit.commitTurn(reply, { assistantUnitId });
+    return this.historyCommit.commitTurn(reply, { assistantUnitId });
   }
 
   async commitDeliveredTurn(
@@ -2354,7 +2535,7 @@ export class Engine {
     { assistantText = null, assistantUnitId = null, userTexts = [], final = false } = {},
   ) {
     // 兼容签名只转发；逐段幂等/部分历史/学习钩子唯一实现在 gateway/commit.js。
-    return this.deliveryCommit.commitDeliveredTurn(reply, {
+    return this.historyCommit.commitDeliveredTurn(reply, {
       assistantText,
       assistantUnitId,
       userTexts,

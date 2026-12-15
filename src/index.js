@@ -17,15 +17,17 @@ import {
 } from "./conversation-state.js";
 import {
   ConversationDeliveryQueue,
-  buildCompatExpressionPlan,
+  buildCompatExpressionPlan as legacyBuildCompatExpressionPlan,
   calculateReplyDelay,
   conversationDeliveryKey,
   deliverExpressionPlan,
   deliverPlannedReply,
   deliveryCapabilities,
-  planReplySegments,
+  planReplySegments as legacyPlanReplySegments,
   segmentReply,
 } from "./compat/delivery.js";
+import { createConversationCoordinator } from "./conversation/coordinator.js";
+import { prepareCoordinatorTurn } from "./compat/conversation.js";
 import { maxUnitsFor } from "./gateway/expression-plan.js";
 import { createCorrectionCoordinator } from "./gateway/correction.js";
 import { appendDeliveredCorrection } from "./gateway/commit.js";
@@ -193,7 +195,7 @@ function restrictedLocalSupportDanger(event, config) {
   }
 }
 
-export function createReplyFlow({
+export function createLegacyReplyFlow({
   getConfig,
   engine,
   delivery,
@@ -338,7 +340,7 @@ export function createReplyFlow({
     if (!hasExpressionPlan && !hasMediaReply) {
       planned =
         segmentation && latest.replyDelay?.enabled !== false
-          ? planReplySegments(reply, { event, settings: segmentSettings })
+          ? legacyPlanReplySegments(reply, { event, settings: segmentSettings })
           : [{ index: 0, total: 1, text: String(reply?.text ?? "") }];
     }
     const delaySource = planned ? segmentReply(reply, planned[0]) : reply;
@@ -349,7 +351,7 @@ export function createReplyFlow({
     let expressionPlan = reply?.expressionPlan ?? null;
     if (!expressionPlan && hasMediaReply) {
       try {
-        expressionPlan = buildCompatExpressionPlan({
+        expressionPlan = legacyBuildCompatExpressionPlan({
           reply,
           event,
           access: planAccess,
@@ -931,6 +933,9 @@ export function createReplyFlow({
     cancelCorrections: (scope) => corrections.cancelForScope(scope),
   };
 }
+
+// 兼容导出：历史测试/主动场景仍按旧名导入；普通消息不得再调用此路径。
+export { createLegacyReplyFlow as createReplyFlow };
 
 // 部分消费者在 ActionService/OneBot 就绪前就要构造。给它们一个晚绑定的
 // stage3 视图：方法总是委托给最终实例，避免为了顺序把恢复门拆散。
@@ -1979,7 +1984,26 @@ async function main() {
   // access/source，hydrate 结果只交给本次 adapter，不回写账本。
   const resourceAuthority = createResourceAuthority({ stickers, resources });
 
-  replyFlow = createReplyFlow({
+  // 主回复的真实生命周期必须包在同一个 passive 候选里：typing、生成、
+  // 发送与事实提交都发生在 runWork 的 scope/调试上下文之内。本机网页聊天
+  // 不经过平台被动入口，也不虚构 passive 候选或占用真实 route 槽。
+  const runStage3Passive = (event, work) =>
+    event?.channel === "local"
+      ? work(event)
+      : stage3State.instance.runWork(
+          {
+            type: "passive",
+            event,
+            route: routeForEvent(event),
+            sourceEventIds: eventSourceIds(event),
+            // 接收层已通过 ingress.accept 完成采集；之后的互动名单拒绝不能
+            // 反推为“未采集”，否则受限危险支持会被错当成 suppressed。
+            collectionAllowed: true,
+          },
+          work,
+        );
+
+  replyFlow = createLegacyReplyFlow({
     getConfig,
     engine: runtimeEngine,
     delivery,
@@ -1992,24 +2016,234 @@ async function main() {
     isTakeover: routeInTakeover,
     verifyResource: resourceAuthority.verifyResource,
     hydrateResource: resourceAuthority.hydrateResource,
-    runPassive: (event, work) =>
-      // 本机网页聊天不经过平台被动入口，Engine 自身也跳过 stage3；不要为
-      // 它虚构 passive 候选或占用真实 route 槽。
-      event?.channel === "local"
-        ? work(event)
-        : stage3State.instance.runWork(
-            {
-              type: "passive",
-              event,
-              route: routeForEvent(event),
-              sourceEventIds: eventSourceIds(event),
-              // 接收层已通过 ingress.accept 完成采集；之后的互动名单拒绝不能
-              // 反推为“未采集”，否则受限危险支持会被错当成 suppressed。
-              collectionAllowed: true,
-            },
-            work,
-          ),
+    runPassive: runStage3Passive,
   });
+  // 04-Conversation：普通消息与本机用户消息的唯一生成/投递/提交入口。
+  // 旧 replyFlow 仅保留给主动场景（FirstContact/Goodnight/FollowUp 等）
+  // 的 trusted-plan 投递；普通消息不再调用旧 processEvent。
+  const coordinatorReplies = new Map();
+  const coordinatorSupplementState = new WeakMap();
+  function coordinatorSupplementsFor(request) {
+    if (coordinatorSupplementState.get(request) === true) return [];
+    let raw = [];
+    if (typeof request?.getSupplements === "function") {
+      raw = request.getSupplements() ?? [];
+    } else if (Array.isArray(request?.supplements)) {
+      raw = request.supplements;
+    }
+    const texts = [];
+    for (const supplement of raw) {
+      if (typeof supplement === "string") {
+        if (supplement.trim()) texts.push(supplement);
+        continue;
+      }
+      if (!supplement || typeof supplement !== "object") continue;
+      const text = eventHistoryText(supplement);
+      if (!text || !text.trim()) continue;
+      const sourceEventIds = (supplement.sourceEventIds ?? []).filter(
+        (id) => typeof id === "string" && id,
+      );
+      // 保留每个补充事件的真实账本引用；没有引用时不伪造来源。
+      texts.push(sourceEventIds.length ? { text, sourceEventIds } : text);
+    }
+    return texts;
+  }
+  function coordinatorReplyFor({ prepared, turnView, request, outcome, config }) {
+    const existing = coordinatorReplies.get(turnView.turnId);
+    if (existing) return existing;
+    const event = request.event;
+    const access = prepared?.planInput?.access ?? null;
+    const sourceSnapshot = prepared?.planInput?.sourceSnapshot ?? null;
+    const replyText = outcome?.reply?.text ?? "";
+    const reply = {
+      text: replyText,
+      faces: Array.isArray(outcome?.reply?.faces) ? outcome.reply.faces.slice() : [],
+      images: Array.isArray(outcome?.reply?.images) ? outcome.reply.images.slice() : [],
+      media: Array.isArray(outcome?.reply?.media) ? outcome.reply.media.slice() : [],
+      turn: {
+        conversationKey: prepared?.conversationKey ?? conversationKeyFor(event),
+        stateKey: prepared?.stateKey ?? null,
+        userText: prepared?.userText ?? event?.text ?? "",
+        assistantText: replyText || null,
+        memoryKey: prepared?.memoryKey ?? null,
+        history: [],
+        config,
+        event,
+        explicitRemembered: false,
+        stateReview: outcome?.review ?? null,
+        styleFlags: null,
+        access,
+        sourceSnapshot,
+        evidenceSnapshot: prepared?.contextRefs?.evidenceSnapshot ?? sourceSnapshot,
+        evidenceKeys: prepared?.contextRefs?.evidenceSnapshot?.keys ?? [],
+        sourceEventIds: prepared?.planInput?.sourceEventIds ?? eventSourceIds(event),
+        contextRefs: prepared?.contextRefs ?? null,
+        weakMedia: prepared?.weakMedia === true,
+        localCommand: prepared?.contextRefs?.localCommand === true,
+      },
+    };
+    coordinatorReplies.set(turnView.turnId, reply);
+    return reply;
+  }
+
+  const coordinator = createConversationCoordinator({
+    getConfig,
+    prepare: (request, ctx) =>
+      prepareCoordinatorTurn(runtimeEngine, {
+        event: request.event,
+        config: ctx.config,
+        signal: ctx.signal,
+        turnId: ctx.turnId,
+        attemptId: ctx.attemptId,
+        scope: request.scope ?? null,
+        options: request.options ?? {},
+      }),
+    engine: runtimeEngine,
+    deliver: async ({
+      plan,
+      outcome,
+      request,
+      turn: turnView,
+      prepared,
+      signal,
+      onBeforeSend,
+      onStatus,
+    }) => {
+      const config = getConfig();
+      const reply = coordinatorReplyFor({
+        prepared,
+        turnView,
+        request,
+        outcome,
+        config,
+      });
+      const adapter = request.adapter;
+      const planInput = prepared?.planInput ?? {};
+      return replyFlow.deliverPreparedPlan(adapter, request.event, reply, {
+        plan,
+        signal,
+        access: planInput.access ?? null,
+        sourceEventIds: planInput.sourceEventIds ?? eventSourceIds(request.event),
+        inputVersion: planInput.inputVersion ?? 0,
+        accessVersion: planInput.accessVersion ?? 0,
+        beforeSend: async () => {
+          onBeforeSend?.();
+          if (typeof request.onBeforeSend === "function") {
+            await request.onBeforeSend();
+          }
+        },
+        onStatus: (status, extra) => {
+          if (typeof request.onStatus === "function") {
+            request.onStatus(status, extra);
+          }
+          onStatus?.(status, extra);
+        },
+        onDeliveryResult: (result) => result,
+      });
+    },
+    commit: async ({
+      request,
+      turn: turnView,
+      outcome,
+      delivery,
+      plan,
+      prepared,
+      final,
+      assistantText,
+      assistantUnitId,
+      commitEachUnit = false,
+    }) => {
+      const config = getConfig();
+      const reply = coordinatorReplyFor({
+        prepared,
+        turnView,
+        request,
+        outcome,
+        config,
+      });
+      if (!reply) return false;
+      if (commitEachUnit && delivery?.requiresCommit) {
+        for (const unit of delivery.sentUnits) {
+          if (unit.kind !== "text") continue;
+          const text = typeof unit.text === "string" ? unit.text : "";
+          if (!text.trim()) continue;
+          const unitId =
+            unit.unitId ??
+            plan?.units?.[unit.ordinal]?.unitId ??
+            `${plan?.planId ?? "plan"}:${unit.ordinal}`;
+          await engine.commitDeliveredTurn(reply, {
+            assistantText: text,
+            assistantUnitId: unitId,
+            userTexts: [],
+            final: false,
+          });
+        }
+      }
+      const supplements = coordinatorSupplementsFor(request);
+      const committed = await engine.commitDeliveredTurn(reply, {
+        assistantText: assistantText ?? null,
+        assistantUnitId: assistantUnitId ?? null,
+        userTexts: supplements,
+        final: final === true,
+      });
+      if (supplements.length > 0) {
+        coordinatorSupplementState.set(request, true);
+        if (typeof request.markSupplementsCommitted === "function") {
+          request.markSupplementsCommitted();
+        }
+      }
+      if (final === true) coordinatorReplies.delete(turnView.turnId);
+      return committed;
+    },
+    applyCandidates: async ({ request, prepared, outcome }) => {
+      const candidates = Array.isArray(outcome?.candidates?.memory)
+        ? outcome.candidates.memory
+        : [];
+      const access = prepared?.planInput?.access ?? null;
+      for (const candidate of candidates) {
+        const text =
+          typeof candidate?.text === "string" ? candidate.text.trim() : "";
+        if (!text) continue;
+        await engine
+          ._rememberFromTool({
+            event: request.event,
+            config: getConfig(),
+            memoryKey: prepared?.memoryKey,
+            args: { text },
+            access,
+            readAllowed: true,
+            scope: request.scope ?? null,
+          })
+          .catch((error) =>
+            safeLog(logger, "warn", "coordinator memory candidate failed", error),
+          );
+      }
+    },
+    executeActions: async ({ request, prepared, outcome }) => {
+      const actions = Array.isArray(outcome?.actions) ? outcome.actions : [];
+      for (const action of actions) {
+        if (!action || action.status !== "requested") continue;
+        const execution = { attempted: true, succeeded: false };
+        try {
+          await engine._runExternalAction({
+            event: request.event,
+            action: action.action,
+            params: action.params,
+            execution,
+            scope: request.scope ?? null,
+            access: prepared?.planInput?.access ?? null,
+            sourceSnapshot: prepared?.planInput?.sourceSnapshot ?? null,
+          });
+        } catch (error) {
+          safeLog(logger, "warn", "coordinator action request failed", error);
+        }
+      }
+    },
+    isExplicitAck: (request) =>
+      request?.explicitAck === true || request?.kind === "supplement",
+    logger,
+  });
+
   // 初见：只由真实好友建立成功 / bot 自身入群通知触发；默认关闭，等待
   // 真实首轮（0..60s）后至多一次本地模板欢迎。通知不是用户消息，模板
   // 不调用模型、不伪造 user 回合；真实发送仍走原 gateway/unit/attempt，
@@ -2177,13 +2411,26 @@ async function main() {
       getSupplements,
       markSupplementsCommitted,
     }) => {
-      const outcome = await replyFlow.processEvent(context.adapter, event, {
-        signal,
-        deferCommit: true,
-        onBeforeSend,
-        getSupplements,
-        markSupplementsCommitted,
-      });
+      const outcome = await runStage3Passive(event, (scope) =>
+        coordinator.submit({
+          event,
+          adapter: context.adapter,
+          scope: scope ?? null,
+          signal,
+          onBeforeSend,
+          getSupplements,
+          markSupplementsCommitted,
+        }),
+      );
+      // 收集器中止发生在首 transport 前：让 batcher 按原语义重排事件，
+      // 由下一轮合并后的 turn 统一生成，不提交旧 turn、不重复生成。
+      if (
+        signal?.aborted &&
+        outcome?.status === "cancelled" &&
+        outcome?.transportStarted !== true
+      ) {
+        throw new BatchCancelledError();
+      }
       const state = ["suppressed", "duplicate"].includes(outcome?.status)
         ? "suppressed"
         : "handled";
@@ -2577,9 +2824,14 @@ async function main() {
       } catch (error) {
         safeLog(logger, "warn", "chat activity update failed", error);
       }
-      const outcome = await replyFlow.processEvent(adapter, event, {
-        onStatus: (status, extra) => rememberEvent(key, { status, ...extra }),
-      });
+      const outcome = await runStage3Passive(event, (scope) =>
+        coordinator.submit({
+          event,
+          adapter,
+          scope: event?.channel === "local" ? null : (scope ?? null),
+          onStatus: (status, extra) => rememberEvent(key, { status, ...extra }),
+        }),
+      );
       rememberEvent(key, outcome);
       await markProcessed(
         ledgerEventId,
