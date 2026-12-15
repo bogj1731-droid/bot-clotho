@@ -574,9 +574,9 @@
               <div id="personaEffectiveHost"></div>
               <section class="console-panel" id="profilePanel" aria-labelledby="profilePanelTitle">
                 <div class="section-label-row">
-                  <h3 id="profilePanelTitle">用户画像（只读）</h3>
+                  <h3 id="profilePanelTitle">用户画像（读取与写入）</h3>
                 </div>
-                <p class="field-note">输入主体键（例如 user:123 或 group:456）读取服务端当前可见的画像字段；此面板没有写入、发布或删除入口。</p>
+                <p class="field-note">输入主体键（例如 user:123 或 group:456）读取服务端当前可见的画像字段；展开下方写入区可提交 ingest、correct 或 forget。写入需显式填写列表中的 rev，沿用服务端访问范围与权限 scope。</p>
                 <div class="action-row">
                   <label class="field profile-subject-field" for="profileSubjectKey">
                     <span>主体键</span>
@@ -588,6 +588,87 @@
                 <p class="panel-reason" id="profileReason"></p>
                 <div id="profileRendered"></div>
                 <div class="object-list" id="profileList"></div>
+                <details class="profile-write-details" id="profileWriteDetails">
+                  <summary>写入画像（ingest / correct / forget）</summary>
+                  <p class="field-note">ingest 使用上方主体键输入框的当前值；correct 与 forget 必须填写 fieldId 和正整数 expectedRev（请按列表中的 rev 手动填写，不从旧视图自动补全）。forget 与撤回意图提交前会再次确认；失败时保留已填输入。</p>
+                  <form id="profileWriteForm" class="profile-write-form" novalidate>
+                    <div class="profile-write-grid">
+                      <label class="field" for="profileAction">
+                        <span>操作（action）</span>
+                        <select id="profileAction" name="action">
+                          <option value="ingest">ingest · 添加或补充字段</option>
+                          <option value="correct">correct · 纠错/确认/撤回</option>
+                          <option value="forget">forget · 遗忘字段</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="profile-write-grid" id="profileIngestFields">
+                      <label class="field" for="profileKind">
+                        <span>kind（必填）</span>
+                        <select id="profileKind" name="kind">
+                          <option value="personal">personal</option>
+                          <option value="member">member</option>
+                          <option value="group">group</option>
+                          <option value="impression">impression</option>
+                        </select>
+                      </label>
+                      <label class="field" for="profileFieldKey">
+                        <span>fieldKey（必填）</span>
+                        <input id="profileFieldKey" type="text" autocomplete="off" placeholder="例如 preferred_name" />
+                      </label>
+                      <label class="field" for="profileCategory">
+                        <span>category（必填）</span>
+                        <select id="profileCategory" name="category">
+                          <option value="self_report">self_report</option>
+                          <option value="observation" selected>observation</option>
+                          <option value="impression">impression</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="profile-write-grid" id="profileTargetFields" hidden>
+                      <label class="field" for="profileFieldId">
+                        <span>fieldId（必填）</span>
+                        <input id="profileFieldId" type="text" autocomplete="off" placeholder="来自画像列表" />
+                      </label>
+                      <label class="field" for="profileExpectedRev">
+                        <span>expectedRev（必填，正整数）</span>
+                        <input id="profileExpectedRev" type="text" inputmode="numeric" autocomplete="off" placeholder="按列表中的 rev 手动填写" />
+                      </label>
+                      <label class="field" for="profileIntent" id="profileIntentField" hidden>
+                        <span>intent（correct 必填）</span>
+                        <select id="profileIntent" name="intent">
+                          <option value="change">change</option>
+                          <option value="confirm">confirm</option>
+                          <option value="correct">correct</option>
+                          <option value="wrong">wrong</option>
+                          <option value="retract">retract</option>
+                          <option value="forget">forget</option>
+                          <option value="misattributed">misattributed</option>
+                          <option value="ambiguous">ambiguous</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="profile-write-grid" id="profileContentFields">
+                      <label class="field" for="profileLabel">
+                        <span>label（可选）</span>
+                        <input id="profileLabel" type="text" maxlength="120" autocomplete="off" placeholder="字段显示名" />
+                      </label>
+                      <label class="field" for="profileValue">
+                        <span>value（可选）</span>
+                        <textarea id="profileValue" rows="3" maxlength="500" placeholder="字段内容"></textarea>
+                      </label>
+                    </div>
+                    <label class="field" for="profileWriteReason">
+                      <span>reason（可选）</span>
+                      <textarea id="profileWriteReason" rows="2" maxlength="240" placeholder="变更原因"></textarea>
+                    </label>
+                    <div class="inline-error" id="profileWriteError" role="alert" hidden></div>
+                    <p class="profile-write-result" id="profileWriteResult" role="status" hidden></p>
+                    <div class="action-row">
+                      <button class="primary-button" id="profileWriteSubmit" type="submit">提交画像操作</button>
+                    </div>
+                  </form>
+                </details>
               </section>
               <div data-compose="robot-header"></div>
               <div id="purposeSpaceHost" hidden></div>

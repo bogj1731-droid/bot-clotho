@@ -90,7 +90,7 @@ test("console UI uses unified memory, persona, extension, profile and task endpo
   assert.ok(!toggleSource.includes("innerHTML"), "extension toggle must not use innerHTML");
 });
 
-test("new read-only panels live in existing robot and maintenance pages", () => {
+test("profile read/write panel and read-only candidate panel live in existing robot and maintenance pages", () => {
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
   for (const id of [
     "profilePanel",
@@ -100,6 +100,25 @@ test("new read-only panels live in existing robot and maintenance pages", () => 
     "profileReason",
     "profileRendered",
     "profileList",
+    "profileWriteDetails",
+    "profileWriteForm",
+    "profileAction",
+    "profileIngestFields",
+    "profileKind",
+    "profileFieldKey",
+    "profileCategory",
+    "profileTargetFields",
+    "profileFieldId",
+    "profileExpectedRev",
+    "profileIntentField",
+    "profileIntent",
+    "profileContentFields",
+    "profileLabel",
+    "profileValue",
+    "profileWriteReason",
+    "profileWriteError",
+    "profileWriteResult",
+    "profileWriteSubmit",
     "candidateTasksPanel",
     "refreshCandidateTasksButton",
     "candidateTasksError",
@@ -111,10 +130,40 @@ test("new read-only panels live in existing robot and maintenance pages", () => 
   const profilePanel = sliceBetween(html, 'id="profilePanel"', "</section>");
   assert.equal(
     [...profilePanel.matchAll(/<button\b/g)].length,
-    1,
-    "profile panel must only contain the read button",
+    2,
+    "profile panel must contain exactly the read and write submit buttons",
   );
-  assert.ok(!/写入|发布|删除/.test(profilePanel.replace(/没有[^<]*/g, "")), "profile panel must not expose write actions");
+  const profileWriteForm = sliceBetween(html, 'id="profileWriteForm"', "</form>");
+  for (const label of ["profileAction", "profileKind", "profileFieldKey", "profileCategory", "profileFieldId", "profileExpectedRev", "profileIntent", "profileLabel", "profileValue", "profileWriteReason"]) {
+    assert.match(
+      profileWriteForm,
+      new RegExp(`<label[^>]*for="${label}"`),
+      `profile write form must label ${label}`,
+    );
+  }
+  for (const action of ["ingest", "correct", "forget"]) {
+    assert.match(
+      profileWriteForm,
+      new RegExp(`<option value="${action}"`),
+      `profile write form must offer ${action}`,
+    );
+  }
+  const expectedRevInput = profileWriteForm.match(
+    /<input[^>]*id="profileExpectedRev"[^>]*>/,
+  );
+  assert.ok(expectedRevInput, "profile write form must render the expectedRev input");
+  assert.ok(
+    !/\bvalue=/.test(expectedRevInput[0]),
+    "expectedRev must be entered explicitly instead of pre-filled from a snapshot",
+  );
+  assert.ok(
+    !/name="access"|\baccess\b\s*[:=]/.test(profileWriteForm),
+    "profile write form must not expose an access field",
+  );
+  assert.ok(
+    !/发布|删除/.test(profilePanel.replace(/没有[^<]*/g, "")),
+    "profile panel must not expose publish or delete actions",
+  );
   const candidatePanel = sliceBetween(html, 'id="candidateTasksPanel"', "</section>");
   assert.equal(
     [...candidatePanel.matchAll(/<button\b/g)].length,
@@ -239,6 +288,10 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   let extensionsUnavailable = false;
   let extensionLocked = false;
   let profileUnavailable = false;
+  let profileWriteFailure = null;
+  let profileWriteGate = null;
+  let confirmResult = true;
+  const confirmCalls = [];
   let memoryItems = [
     { id: "memory-1", text: "测试记忆", type: "fact", importance: 8 },
   ];
@@ -271,6 +324,8 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     profile: {
       fields: [
         {
+          fieldId: "profile-1",
+          rev: 3,
           fieldKey: "preferred_name",
           label: "称呼",
           kind: "identity",
@@ -383,8 +438,9 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
       return { matches: false, addEventListener() {} };
     },
     history: { replaceState() {} },
-    confirm() {
-      return true;
+    confirm(message) {
+      confirmCalls.push(String(message));
+      return confirmResult;
     },
     setInterval() {
       return 1;
@@ -421,6 +477,53 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     }
     if (target === "/api/console/persona") return jsonResponse({ ok: true, ...states.persona });
     if (target.startsWith("/api/console/profiles")) {
+      if (method === "POST") {
+        const body = JSON.parse(init.body);
+        if (profileWriteGate) await profileWriteGate;
+        if (profileWriteFailure) {
+          return jsonResponse(profileWriteFailure.payload, profileWriteFailure.status);
+        }
+        const fieldId = body.action === "ingest" ? "profile-2" : body.fieldId;
+        const rev = body.action === "ingest" ? 1 : Number(body.expectedRev) + 1;
+        if (body.action === "ingest") {
+          states.profile.fields.push({
+            fieldId,
+            rev,
+            fieldKey: body.fieldKey,
+            label: body.label ?? body.fieldKey,
+            kind: body.kind,
+            validity: "active",
+            value: body.value ?? "",
+          });
+        } else if (body.action === "correct") {
+          const field = states.profile.fields.find((item) => item.fieldId === body.fieldId);
+          if (!field) {
+            return jsonResponse({ ok: false, error: "画像字段不存在", code: "NOT_FOUND" }, 404);
+          }
+          field.rev = rev;
+          if (body.label !== undefined) field.label = body.label;
+          if (body.value !== undefined) field.value = body.value;
+        } else if (body.action === "forget") {
+          states.profile.fields = states.profile.fields.filter(
+            (item) => item.fieldId !== body.fieldId,
+          );
+        } else {
+          return jsonResponse({ ok: false, error: "画像操作无效", code: "PROFILE_INVALID" }, 400);
+        }
+        const outcome =
+          body.action === "ingest"
+            ? "ingested"
+            : body.action === "correct"
+              ? "corrected"
+              : "forgotten";
+        return jsonResponse({
+          ok: true,
+          outcome,
+          fieldId,
+          rev,
+          status: body.action === "forget" ? "forgotten" : "active",
+        });
+      }
       if (profileUnavailable) {
         return jsonResponse({ ok: false, error: "画像服务不可用", code: "PROFILE_UNAVAILABLE" }, 503);
       }
@@ -502,6 +605,23 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   };
   const lastRequest = (predicate) => [...requests].reverse().find(predicate);
   const listText = (selector) => flattenText(nodes.get(selector));
+  const profilePostCount = () =>
+    requests.filter(
+      (entry) => entry.url === "/api/console/profiles" && entry.method === "POST",
+    ).length;
+  const submitProfileForm = async () => {
+    const handler = nodes.get("#profileWriteForm")?.listeners.get("submit")?.[0];
+    assert.ok(handler, "#profileWriteForm must have a submit handler");
+    handler({ preventDefault() {} });
+    await tick();
+  };
+  const setProfileAction = async (value) => {
+    nodes.get("#profileAction").value = value;
+    const handler = nodes.get("#profileAction")?.listeners.get("change")?.[0];
+    assert.ok(handler, "#profileAction must have a change handler");
+    handler();
+    await tick();
+  };
   const walk = (node, visit) => {
     visit(node);
     for (const child of node.children ?? []) walk(child, visit);
@@ -554,6 +674,8 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   assert.equal(profileRequest.url, "/api/console/profiles?subjectKey=user%3A42");
   assert.match(flattenText(nodes.get("#profileList")), /称呼/);
   assert.match(flattenText(nodes.get("#profileList")), /测试对象/);
+  assert.match(flattenText(nodes.get("#profileList")), /fieldId：profile-1/);
+  assert.match(flattenText(nodes.get("#profileList")), /rev：3/);
   assert.match(flattenText(nodes.get("#profileRendered")), /称呼：测试对象/);
   assert.match(nodes.get("#profileReason").textContent, /失效来源字段 1 条/);
   assert.equal(nodes.get("#profileError").hidden, true, "profile empty error must stay hidden");
@@ -565,6 +687,284 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   assert.equal(flattenText(nodes.get("#profileRendered")).trim(), "");
   assert.match(flattenText(nodes.get("#profileList")), /无法读取用户画像/);
   profileUnavailable = false;
+
+  // 3a) Profile write UI: action-dependent fields, explicit expectedRev validation, no request on invalid input.
+  assert.ok(nodes.get("#profileWriteForm").listeners.get("submit")?.length, "profile write form must bind submit");
+  assert.equal(nodes.get("#profileIngestFields").hidden, false);
+  assert.equal(nodes.get("#profileTargetFields").hidden, true);
+  assert.equal(nodes.get("#profileContentFields").hidden, false);
+  assert.equal(nodes.get("#profileIntentField").hidden, true);
+  await setProfileAction("correct");
+  assert.equal(nodes.get("#profileIngestFields").hidden, true);
+  assert.equal(nodes.get("#profileTargetFields").hidden, false);
+  assert.equal(nodes.get("#profileContentFields").hidden, false);
+  assert.equal(nodes.get("#profileIntentField").hidden, false);
+  await setProfileAction("forget");
+  assert.equal(nodes.get("#profileIngestFields").hidden, true);
+  assert.equal(nodes.get("#profileTargetFields").hidden, false);
+  assert.equal(nodes.get("#profileContentFields").hidden, true);
+  assert.equal(nodes.get("#profileIntentField").hidden, true);
+  await setProfileAction("ingest");
+  assert.equal(nodes.get("#profileIngestFields").hidden, false);
+  assert.equal(nodes.get("#profileTargetFields").hidden, true);
+  assert.equal(nodes.get("#profileContentFields").hidden, false);
+  assert.equal(nodes.get("#profileIntentField").hidden, true);
+
+  nodes.get("#profileKind").value = "personal";
+  nodes.get("#profileCategory").value = "self_report";
+  nodes.get("#profileFieldKey").value = "";
+  let postsBefore = profilePostCount();
+  await submitProfileForm();
+  assert.equal(profilePostCount(), postsBefore, "missing fieldKey must not POST");
+  assert.match(nodes.get("#profileWriteError").textContent, /fieldKey/);
+  assert.equal(nodes.get("#profileWriteError").hidden, false);
+
+  await setProfileAction("correct");
+  nodes.get("#profileFieldId").value = "";
+  nodes.get("#profileExpectedRev").value = "3";
+  nodes.get("#profileIntent").value = "change";
+  await submitProfileForm();
+  assert.equal(profilePostCount(), postsBefore, "missing fieldId must not POST");
+  assert.match(nodes.get("#profileWriteError").textContent, /fieldId/);
+  nodes.get("#profileFieldId").value = "profile-1";
+  for (const invalidRev of ["", "0", "-1", "abc", "1.5"]) {
+    nodes.get("#profileExpectedRev").value = invalidRev;
+    await submitProfileForm();
+    assert.equal(profilePostCount(), postsBefore, `invalid expectedRev ${invalidRev} must not POST`);
+    assert.match(nodes.get("#profileWriteError").textContent, /expectedRev 必须是正整数/);
+    assert.equal(nodes.get("#profileExpectedRev").value, invalidRev, "invalid rev must stay for correction");
+  }
+  assert.equal(confirmCalls.length, 0, "validation failures must not ask for confirmation");
+
+  // 3b) Ingest: busy disables submit, duplicate submit is ignored, success refreshes the current subject.
+  await setProfileAction("ingest");
+  nodes.get("#profileKind").value = "personal";
+  nodes.get("#profileCategory").value = "self_report";
+  nodes.get("#profileFieldKey").value = "preferred_language";
+  nodes.get("#profileLabel").value = "常驻语言";
+  nodes.get("#profileValue").value = "中文";
+  nodes.get("#profileWriteReason").value = "用户自述";
+  let releaseProfileGate;
+  profileWriteGate = new Promise((resolve) => {
+    releaseProfileGate = resolve;
+  });
+  const ingestPostsBefore = profilePostCount();
+  await submitProfileForm();
+  assert.equal(profilePostCount(), ingestPostsBefore + 1, "ingest must POST once");
+  assert.equal(nodes.get("#profileWriteSubmit").disabled, true, "submit must be disabled while busy");
+  await submitProfileForm();
+  assert.equal(
+    profilePostCount(),
+    ingestPostsBefore + 1,
+    "a duplicate submit while busy must not send another request",
+  );
+  releaseProfileGate();
+  profileWriteGate = null;
+  await tick(80);
+  assert.equal(nodes.get("#profileWriteSubmit").disabled, false, "submit must re-enable after completion");
+  const ingestPost = lastRequest(
+    (entry) => entry.url === "/api/console/profiles" && entry.method === "POST",
+  );
+  assert.ok(ingestPost, "ingest must use the existing profile endpoint");
+  assert.deepEqual(JSON.parse(ingestPost.body), {
+    action: "ingest",
+    kind: "personal",
+    subjectKey: "user:42",
+    fieldKey: "preferred_language",
+    category: "self_report",
+    label: "常驻语言",
+    value: "中文",
+    reason: "用户自述",
+  });
+  assert.ok(!Object.hasOwn(JSON.parse(ingestPost.body), "access"), "write body must not carry access");
+  assert.match(nodes.get("#profileWriteResult").textContent, /outcome=ingested/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /fieldId=profile-2/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /rev=1/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /status=active/);
+  assert.equal(nodes.get("#profileWriteResult").hidden, false);
+  assert.equal(nodes.get("#profileWriteError").hidden, true);
+  const ingestIndex = requests.lastIndexOf(ingestPost);
+  assert.ok(
+    requests.findIndex(
+      (entry, index) =>
+        index > ingestIndex &&
+        entry.method === "GET" &&
+        entry.url === "/api/console/profiles?subjectKey=user%3A42",
+    ) > ingestIndex,
+    "successful write must refresh the current subject via the read flow",
+  );
+  assert.match(listText("#profileList"), /fieldId：profile-2/);
+  assert.match(listText("#profileList"), /rev：1/);
+  assert.match(listText("#profileList"), /常驻语言/);
+
+  // 3c) Correct with explicit rev, readable success, then refresh shows the new rev.
+  await setProfileAction("correct");
+  nodes.get("#profileFieldId").value = "profile-1";
+  nodes.get("#profileExpectedRev").value = "3";
+  nodes.get("#profileIntent").value = "change";
+  nodes.get("#profileLabel").value = "称呼";
+  nodes.get("#profileValue").value = "新称呼";
+  nodes.get("#profileWriteReason").value = "用户更正";
+  const correctPostsBefore = profilePostCount();
+  await submitProfileForm();
+  assert.equal(profilePostCount(), correctPostsBefore + 1, "correct must POST once");
+  const correctPost = lastRequest(
+    (entry) => entry.url === "/api/console/profiles" && entry.method === "POST",
+  );
+  assert.deepEqual(JSON.parse(correctPost.body), {
+    action: "correct",
+    fieldId: "profile-1",
+    expectedRev: 3,
+    intent: "change",
+    label: "称呼",
+    value: "新称呼",
+    reason: "用户更正",
+  });
+  const correctBody = JSON.parse(correctPost.body);
+  assert.ok(!Object.hasOwn(correctBody, "access"));
+  assert.ok(!Object.hasOwn(correctBody, "subjectKey"));
+  assert.match(nodes.get("#profileWriteResult").textContent, /outcome=corrected/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /fieldId=profile-1/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /rev=4/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /status=active/);
+  const correctIndex = requests.lastIndexOf(correctPost);
+  assert.ok(
+    requests.findIndex(
+      (entry, index) =>
+        index > correctIndex &&
+        entry.method === "GET" &&
+        entry.url === "/api/console/profiles?subjectKey=user%3A42",
+    ) > correctIndex,
+    "successful correct must refresh the current subject",
+  );
+  assert.match(listText("#profileList"), /fieldId：profile-1/);
+  assert.match(listText("#profileList"), /rev：4/);
+  assert.match(listText("#profileList"), /新称呼/);
+
+  // 3d) Retract intent asks for confirmation; cancel sends nothing and keeps inputs.
+  nodes.get("#profileIntent").value = "retract";
+  confirmResult = false;
+  const retractConfirmBefore = confirmCalls.length;
+  const retractPostsBefore = profilePostCount();
+  await submitProfileForm();
+  assert.equal(confirmCalls.length, retractConfirmBefore + 1, "retract intent must confirm");
+  assert.match(confirmCalls.at(-1), /撤回/);
+  assert.match(confirmCalls.at(-1), /profile-1/);
+  assert.equal(profilePostCount(), retractPostsBefore, "canceled retract must not POST");
+  assert.match(nodes.get("#profileWriteResult").textContent, /已取消提交/);
+  assert.equal(nodes.get("#profileFieldId").value, "profile-1");
+  assert.equal(nodes.get("#profileExpectedRev").value, "3");
+  assert.equal(nodes.get("#profileIntent").value, "retract");
+  confirmResult = true;
+
+  // 3e) Forget requires confirmation; cancel sends nothing, confirm sends forget and refreshes.
+  await setProfileAction("forget");
+  nodes.get("#profileFieldId").value = "profile-1";
+  nodes.get("#profileExpectedRev").value = "4";
+  nodes.get("#profileWriteReason").value = "不再需要";
+  confirmResult = false;
+  const forgetConfirmBefore = confirmCalls.length;
+  const forgetPostsBefore = profilePostCount();
+  await submitProfileForm();
+  assert.equal(confirmCalls.length, forgetConfirmBefore + 1, "forget must confirm");
+  assert.match(confirmCalls.at(-1), /遗忘画像字段/);
+  assert.match(confirmCalls.at(-1), /profile-1/);
+  assert.match(confirmCalls.at(-1), /4/);
+  assert.equal(profilePostCount(), forgetPostsBefore, "canceled forget must not POST");
+  assert.match(nodes.get("#profileWriteResult").textContent, /已取消提交/);
+  assert.equal(nodes.get("#profileFieldId").value, "profile-1");
+  assert.equal(nodes.get("#profileExpectedRev").value, "4");
+  confirmResult = true;
+  await submitProfileForm();
+  assert.equal(profilePostCount(), forgetPostsBefore + 1, "confirmed forget must POST once");
+  const forgetPost = lastRequest(
+    (entry) => entry.url === "/api/console/profiles" && entry.method === "POST",
+  );
+  assert.deepEqual(JSON.parse(forgetPost.body), {
+    action: "forget",
+    fieldId: "profile-1",
+    expectedRev: 4,
+    reason: "不再需要",
+  });
+  const forgetBody = JSON.parse(forgetPost.body);
+  assert.ok(!Object.hasOwn(forgetBody, "access"));
+  assert.ok(!Object.hasOwn(forgetBody, "subjectKey"));
+  assert.ok(!Object.hasOwn(forgetBody, "intent"));
+  assert.match(nodes.get("#profileWriteResult").textContent, /outcome=forgotten/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /fieldId=profile-1/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /rev=5/);
+  assert.match(nodes.get("#profileWriteResult").textContent, /status=forgotten/);
+  const forgetIndex = requests.lastIndexOf(forgetPost);
+  assert.ok(
+    requests.findIndex(
+      (entry, index) =>
+        index > forgetIndex &&
+        entry.method === "GET" &&
+        entry.url === "/api/console/profiles?subjectKey=user%3A42",
+    ) > forgetIndex,
+    "successful forget must refresh the current subject",
+  );
+  assert.doesNotMatch(listText("#profileList"), /fieldId：profile-1/);
+
+  // 3f) 400/409/503 failures show readable errors, retain inputs, and do not refresh or resend.
+  await setProfileAction("correct");
+  nodes.get("#profileFieldId").value = "profile-2";
+  nodes.get("#profileExpectedRev").value = "1";
+  nodes.get("#profileIntent").value = "change";
+  nodes.get("#profileLabel").value = "常驻语言";
+  nodes.get("#profileValue").value = "英文";
+  nodes.get("#profileWriteReason").value = "服务失败保留";
+  const failures = [
+    {
+      status: 400,
+      payload: { ok: false, error: "画像操作无效", code: "PROFILE_INVALID" },
+      expected: /画像操作无效/,
+    },
+    {
+      status: 409,
+      payload: { ok: false, error: "画像版本冲突", code: "REVISION_MISMATCH" },
+      expected: /画像版本冲突/,
+    },
+    {
+      status: 503,
+      payload: { ok: false, error: "画像服务不可用", code: "PROFILE_UNAVAILABLE" },
+      expected: /画像服务不可用/,
+    },
+  ];
+  for (const failure of failures) {
+    profileWriteFailure = failure;
+    const requestStart = requests.length;
+    await submitProfileForm();
+    const issued = requests.slice(requestStart);
+    assert.ok(
+      issued.some(
+        (entry) => entry.url === "/api/console/profiles" && entry.method === "POST",
+      ),
+      `${failure.status} test must issue one profile POST`,
+    );
+    assert.ok(
+      !issued.some(
+        (entry) =>
+          entry.method === "GET" &&
+          entry.url.startsWith("/api/console/profiles?"),
+      ),
+      "failed write must not refresh the profile",
+    );
+    assert.match(nodes.get("#profileWriteError").textContent, failure.expected);
+    assert.equal(nodes.get("#profileWriteError").hidden, false);
+    if (failure.status === 409) {
+      assert.match(nodes.get("#profileWriteError").textContent, /重新读取/);
+    }
+    assert.equal(nodes.get("#profileWriteResult").hidden, true);
+    assert.equal(nodes.get("#profileWriteSubmit").disabled, false);
+    assert.equal(nodes.get("#profileFieldId").value, "profile-2");
+    assert.equal(nodes.get("#profileExpectedRev").value, "1");
+    assert.equal(nodes.get("#profileIntent").value, "change");
+    assert.equal(nodes.get("#profileLabel").value, "常驻语言");
+    assert.equal(nodes.get("#profileValue").value, "英文");
+    assert.equal(nodes.get("#profileWriteReason").value, "服务失败保留");
+  }
+  profileWriteFailure = null;
 
   // 4) Candidate tasks route: read-only producers/candidates with allowed + reason, no action buttons.
   await fireRoute("#/maintenance");
@@ -791,4 +1191,43 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   assert.equal(clear.url, "/api/console/memory?key=scope-1");
   await tick();
   assert.ok(!requests.some((entry) => entry.url.startsWith("/api/memories")), "no legacy memory calls");
+
+  // 7) A 403 profile write surfaces the readable token message and retains inputs.
+  // This runs last because requestResponse clears the console token on 401/403.
+  await fireRoute("#/robot/persona");
+  nodes.get("#profileSubjectKey").value = "user:42";
+  await click("#profileReadButton");
+  assert.match(flattenText(nodes.get("#profileList")), /fieldId：profile-2/);
+  profileWriteFailure = {
+    status: 403,
+    payload: { ok: false, error: "forbidden", code: "FORBIDDEN" },
+  };
+  const forbiddenPostsBefore = profilePostCount();
+  await submitProfileForm();
+  assert.equal(profilePostCount(), forbiddenPostsBefore + 1, "403 test must issue a profile POST");
+  assert.match(
+    nodes.get("#profileWriteError").textContent,
+    /token 已过期或无效/,
+    "403 must show the readable token error",
+  );
+  assert.equal(nodes.get("#profileWriteError").hidden, false);
+  assert.equal(nodes.get("#profileFieldId").value, "profile-2");
+  assert.equal(nodes.get("#profileExpectedRev").value, "1");
+  assert.equal(nodes.get("#profileIntent").value, "change");
+  assert.equal(nodes.get("#profileLabel").value, "常驻语言");
+  assert.equal(nodes.get("#profileValue").value, "英文");
+  assert.equal(nodes.get("#profileWriteReason").value, "服务失败保留");
+  assert.equal(nodes.get("#profileWriteSubmit").disabled, false);
+  assert.ok(
+    requests
+      .filter(
+        (entry) =>
+          entry.url.startsWith("/api/console/profiles") && entry.method !== "GET",
+      )
+      .every(
+        (entry) =>
+          entry.url === "/api/console/profiles" && entry.method === "POST",
+      ),
+    "profile writes must use only POST /api/console/profiles",
+  );
 });

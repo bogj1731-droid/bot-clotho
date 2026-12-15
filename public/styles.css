@@ -7549,3 +7549,55 @@ table {
     padding: 14px 16px;
   }
 }
+
+/* Profile write form */
+.profile-write-details {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.profile-write-details > summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.profile-write-details[open] > summary {
+  margin-bottom: 8px;
+}
+
+.profile-write-form {
+  display: grid;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.profile-write-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.profile-write-form textarea {
+  min-height: 64px;
+  resize: vertical;
+}
+
+.profile-write-result {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+  color: var(--ink-soft);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.profile-field-identity {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}

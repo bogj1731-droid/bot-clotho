@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18 / T19）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18 / T19 / T20）
 
 本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
@@ -44,7 +44,7 @@
 - 记忆：`public/app.js` 的读取、新增、删除、清空均改走 `/api/console/memory`（删除为 `/api/console/memory/:id`）；保留原有确认弹窗、忙碌态、错误就地显示、scope 选择与对象/会话返回路径。`public/app.js` 中不再出现 `/api/memories`。
 - 人格：生效快照改走 `/api/console/persona`，不再调用 `/api/console/persona/effective`；旧 `/api/console/persona/effective` 后端兼容路由保留不动。
 - 扩展：列表改走 `/api/console/extensions`，按服务端真实字段展示 `enabled/available/status/reason/cost/degrade/message`（含费用未知不按 0 计）；失败保留上次成功列表并显示错误，503 `EXTENSION_UNAVAILABLE` 显示“扩展能力视图不可用”。表情库/贴纸控件未移除。
-- 用户画像：在现有人格用途页新增只读面板（`#profilePanel`），输入 `subjectKey` 点击“读取画像”调用 `GET /api/console/profiles?subjectKey=...`；字段、`rendered` 与失效字段计数均以纯文本渲染，错误可读，清空旧内容；没有写入、发布或删除按钮，未新增路由。
+- 用户画像：在现有人格用途页新增只读面板（`#profilePanel`），输入 `subjectKey` 点击“读取画像”调用 `GET /api/console/profiles?subjectKey=...`；字段、`rendered` 与失效字段计数均以纯文本渲染，错误可读，清空旧内容；T14 当时没有写入、发布或删除按钮，未新增路由。T20 已在该面板内补上最小写入表单（见“T20”节），原读取控件与读取行为保持不变。
 - 候选任务：在现有维护任务目录页新增只读面板（`#candidateTasksPanel`），调用 `GET /api/console/tasks`，展示每个 producer 的 `producerId/capability/produced`、读取错误与每个 candidate 的 `allowed`/`reason`/`code`；没有执行、发送或取消按钮，503 `CANDIDATE_UNAVAILABLE` 可读，失败保留上次成功视图；未新增路由。
 - 任务架构：仍是 4 根 16 页（run / objects / robot / maintenance）；`public/task-routes.js` 未改，未新增页面。
 - 测试：新增 `test/console-ui-migration.test.js`（静态接口断言 + 假 DOM 冒烟，覆盖统一端点、只读渲染、503 保留旧列表、记忆读写清空）；`test/stage8-ui.test.js` 仅把假记忆响应路径从 `/api/memories` 更新为 `/api/console/memory`，未削弱原断言。子代理因宿主 bash access guard 未运行验证；父在 T14 补跑：`node --check public/app.js`、`node --check test/console-ui-migration.test.js` 通过，新增测试 3/3 通过（exit 0）、`stage8-ui` 14/14 通过（exit 0）。父只修正了新测试夹具中假记忆响应的 `items` 与真实 API `memories` 字段不一致，未改生产代码。
@@ -69,7 +69,7 @@
 - 输出/错误：服务返回成功结果（如 `created/changed/updated/confirmed/pending_confirmation/forgotten`）时 200 `{ ok:true, ...result }`；`not_found` → 404（`code` 用服务 `reason` 或稳定 code `FIELD_NOT_FOUND`）、`forbidden` → 403、`invalid` → 400、`conflict`/`blocked` → 409，失败响应保留 `reason`、`fieldId`、`rev`、`outcome`（原值含 null 一并保留）。`blocked` 的 `SOURCE_ROUTE_DENIED`/`SOURCE_RETRACTED`/`SOURCE_NOT_CURRENT` 一律 409，不冒充成功。服务抛 `TypeError` 转 400 `VALIDATION_ERROR`；其它异常走既有安全 500 `INTERNAL_ERROR`，不泄露堆栈/密钥；服务返回非对象按内部错误 500。未装配 `profileService` 或缺少对应方法时 503 `PROFILE_UNAVAILABLE`。
 - 测试：新增 `test/console-profile-write.test.js`（10 项）：缺 `profile:write` scope 的 POST 403 且不调用服务（GET 仍可读）；ingest 去 action 透传、query/body access 不影响访问上下文、200 保留结果；三类 blocked → 409；correct 的 409/404/403/400 映射与缺省/非法 expectedRev 400 不调用；forget 成功/冲突与显式 expectedRev；未知 action 与非对象 body 400；TypeError→400、其它异常/非对象→500 不泄露；缺服务 POST/GET 503；GET 只读、PUT 405、无 Bearer 401；真实 ProfileService 临时 SQLite 合成用例完成 ingest→correct→forget、陈旧 expectedRev 409 不写入且历史 3 版。
 - 验证：`node --check src/server.js`、`node --check test/console-profile-write.test.js` 通过（exit 0）；`node --test test/console-profile-write.test.js test/console-permissions.test.js test/server.test.js` 共 34 项通过（34 pass / 0 fail / 0 skip，exit 0，临时回环端口与合成数据）。未运行 `npm test`/全量。
-- 边界：未新增前端画像写 UI/按钮，未改 `public/`；未实现人格草稿/修改/批准/审批列表、账号绑定/导入等子路由；未实现任务取消或扩展管理写子路由；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges` 保留未退役；未开启 `httpRestoreEnabled`，未执行真实备份/恢复/切换，未访问真实数据/网络/账号、未重启正式服务、未 Git 提交/推送。
+- 边界：T16 当轮未新增前端画像写 UI/按钮，未改 `public/`（T20 已补齐写入前端，见下节）；未实现人格草稿/修改/批准/审批列表、账号绑定/导入等子路由；未实现任务取消或扩展管理写子路由；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges` 保留未退役；未开启 `httpRestoreEnabled`，未执行真实备份/恢复/切换，未访问真实数据/网络/账号、未重启正式服务、未 Git 提交/推送。
 
 ## T17：人格草稿控制台 API 切片
 
@@ -102,10 +102,20 @@
 - 测试：扩展 `test/console-ui-migration.test.js`：静态断言仅四个 ID 集合、PATCH 形状/版本字段/拒绝分支与无 `innerHTML`；假 DOM 加入 `vector` 已知扩展，断言仅已知行有按钮、未知贴纸行只读；覆盖点击启用发送当前 `expectedVersion` 的 PATCH、成功后先刷新设置再刷新扩展并切换为“停用”、debug 锁错误保留旧行、`VERSION_CONFLICT` 刷新后重试使用新版本并成功停用。`node --check public/app.js` 通过；`node --test test/console-ui-migration.test.js test/stage8-ui.test.js` 17 项通过（17 pass / 0 fail / 0 skip，exit 0）。未运行全量测试或真实浏览器。
 - 边界：子代理改 `public/app.js`、对应测试与本文档；父代理另修正 `public/index.html` 的扩展页静态说明，使其不再声称全部扩展只读。未新增路由/页面/管理器、未实现安装/卸载/执行、未开启/重启真实服务、未访问真实账号/网络/数据根；真实浏览器与运行时切换验收仍未完成。
 
+## T20：画像写入前端切片
+
+- 入口：在既有 `#profilePanel`（`robot/persona` 页）内新增可折叠的原生表单（`#profileWriteForm`，位于 `<details>` 中），面板标题与说明改为“读取与写入”；保留 `profileSubjectKey`/读取按钮/`profileError`/`profileReason`/`profileRendered`/`profileList` 等原 id 与读取行为。仍是 4 个任务根、16 个路由，未新增页面、路由或导航项。
+- 表单：`action` 支持 `ingest`/`correct`/`forget`，字段随 action 显示/隐藏；含原生带 label 的 `kind`、`fieldKey`、`category`、`label`、`value`、`fieldId`、`expectedRev`、`intent`、`reason` 控件，ingest 的 `subjectKey` 取上方读取区当前输入。`expectedRev` 为空输入框、没有预填值，必须按列表中的 `rev` 手动填写；`intent` 仅提供服务端允许的 `confirm`/`correct`/`change`/`wrong`/`retract`/`forget`/`misattributed`/`ambiguous`。
+- 请求与校验：只调用现有 `POST /api/console/profiles`，不传 `access`；UI 在发请求前校验 action、ingest 必填项与正整数 `expectedRev`（拒绝空、0、负数、小数、非数字），不合法时就地显示可读错误且不发请求。correct 不带 `subjectKey`，forget 不带 `intent`/内容字段，空的可选字段不发送；未修改服务端 scope 或路由。
+- 确认与状态：`forget` 以及 `correct` 的 `retract`/`forget` 意图提交前调用确认；取消时不发请求并保留输入。提交中禁用提交按钮并忽略重复提交；失败保留全部输入，用现有 `getErrorMessage` 展示服务端可读错误，409 额外提示重新读取核对最新 rev。成功在面板显示 `outcome`/`fieldId`/`rev`/`status`（纯文本），随后复用现有 `loadProfile()` 读取流程刷新当前 subject。
+- 元信息与样式：画像列表在原有字段渲染旁增加只读 `fieldId`/`rev` 纯文本行（`safeServerText` 处理），不改变读取接口或 JSON；`public/styles.css` 仅追加写入表单/结果所需最小样式类。
+- 测试：扩展 `test/console-ui-migration.test.js`（仍为 3 个顶层测试，原静态/假 DOM 断言未删除或削弱）：覆盖表单与 label/action 选项存在、`expectedRev` 无预填、字段随 action 显示隐藏、ingest/correct/forget 请求体与不传 access、缺失 fieldId/fieldKey 与非法 expectedRev 不发请求、confirm 取消/确认、繁忙禁用防重复、400/409/403/503 可读错误与输入保留、成功显示结果并刷新当前 subject。验证：`node --check public/app.js` 通过（exit 0）；`node --test test/console-ui-migration.test.js test/stage8-ui.test.js` 共 17 项通过（17 pass / 0 fail / 0 skip，exit 0）。
+- 边界：仅改 `public/index.html`、`public/app.js`、`public/styles.css`、`test/console-ui-migration.test.js` 与本文档；未改 `src/`、服务端、权限 scope 或其它页面。测试只在假 DOM/假 fetch 与本机 Node 内进行，未运行真实浏览器、真实后端/服务、真实账号/网络/数据根，未运行全量测试，未 Git 提交/推送；真实浏览器交互、可访问性实操与运行时行为仍未验证。
+
 ## 边界与未覆盖
 
-- T14 已修改 `public/` 前端页面与客户端操作，T19 已增加四个已知扩展的启停按钮（见上节）；T16 仅新增画像写入 API，T17 仅新增人格草稿 API，T18 仅新增扩展启停 API，均未新增对应前端 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
-- 仍未实现人格草稿的审批列表/版本回滚/历史/导出/复制与前端草稿 UI（T17 仅提供草稿 HTTP 路由）、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18/T19 范围内。
+- T14 已修改 `public/` 前端页面与客户端操作，T19 已增加四个已知扩展的启停按钮，T20 已补画像写入表单（见上节）；T17 仅新增人格草稿 API、T18 仅新增扩展启停 API，未新增对应前端 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
+- 仍未实现人格草稿的审批列表/版本回滚/历史/导出/复制与前端草稿 UI（T17 仅提供草稿 HTTP 路由）、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18/T19/T20 范围内。
 - 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门（`/api/pause` 已要求 `expectedVersion` CAS），尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
 - T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。

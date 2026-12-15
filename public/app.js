@@ -446,6 +446,24 @@ const taskElements = {
   profileReason: document.querySelector("#profileReason"),
   profileRendered: document.querySelector("#profileRendered"),
   profileList: document.querySelector("#profileList"),
+  profileWriteForm: document.querySelector("#profileWriteForm"),
+  profileAction: document.querySelector("#profileAction"),
+  profileIngestFields: document.querySelector("#profileIngestFields"),
+  profileKind: document.querySelector("#profileKind"),
+  profileFieldKey: document.querySelector("#profileFieldKey"),
+  profileCategory: document.querySelector("#profileCategory"),
+  profileTargetFields: document.querySelector("#profileTargetFields"),
+  profileFieldId: document.querySelector("#profileFieldId"),
+  profileExpectedRev: document.querySelector("#profileExpectedRev"),
+  profileIntentField: document.querySelector("#profileIntentField"),
+  profileIntent: document.querySelector("#profileIntent"),
+  profileContentFields: document.querySelector("#profileContentFields"),
+  profileLabel: document.querySelector("#profileLabel"),
+  profileValue: document.querySelector("#profileValue"),
+  profileWriteReason: document.querySelector("#profileWriteReason"),
+  profileWriteError: document.querySelector("#profileWriteError"),
+  profileWriteResult: document.querySelector("#profileWriteResult"),
+  profileWriteSubmit: document.querySelector("#profileWriteSubmit"),
   candidateTasksPanel: document.querySelector("#candidateTasksPanel"),
   refreshCandidateTasksButton: document.querySelector("#refreshCandidateTasksButton"),
   candidateTasksError: document.querySelector("#candidateTasksError"),
@@ -627,6 +645,7 @@ const taskState = {
   activityReturn: null,
   personaEffective: { loading: false, seq: 0, payload: null, error: "" },
   profile: { loading: false, seq: 0, payload: null, error: "", subjectKey: "" },
+  profileWrite: { busy: false, error: "", notice: "", action: "ingest" },
   candidateTasks: { loading: false, seq: 0, payload: null, error: "" },
   extensions: {
     loading: false,
@@ -6685,7 +6704,7 @@ function renderProfile() {
     listNode.append(
       createEmptyState(
         "尚未读取用户画像",
-        "输入主体键并点击“读取画像”；此面板只读取，不写入。",
+        "输入主体键并点击“读取画像”；写入请展开下方写入区并显式填写 rev。",
       ),
     );
     return;
@@ -6700,7 +6719,7 @@ function renderProfile() {
     typeof payload.rendered === "string" ? payload.rendered.trim() : "";
   setNodeText(
     taskElements.profileReason,
-    `主体键：${snapshot.subjectKey} · 字段 ${fields.length} 条${stale.length ? ` · 失效来源字段 ${stale.length} 条` : ""}。仅只读展示。`,
+    `主体键：${snapshot.subjectKey} · 字段 ${fields.length} 条${stale.length ? ` · 失效来源字段 ${stale.length} 条` : ""}。下方写入区可提交变更，写入需显式填写 rev。`,
   );
   if (rendered && renderedHost) {
     const block = document.createElement("pre");
@@ -6732,6 +6751,10 @@ function renderProfile() {
     meta.className = "memory-badge";
     meta.textContent = `${safeServerText(field.kind ?? "未返回", "未返回")} · ${safeServerText(field.validity ?? "未返回", "未返回")}`;
     entry.append(meta);
+    const identity = document.createElement("p");
+    identity.className = "field-note profile-field-identity";
+    identity.textContent = `fieldId：${safeServerText(field.fieldId ?? "未返回", "未返回")} · rev：${safeServerText(field.rev ?? "未返回", "未返回")}`;
+    entry.append(identity);
     const value = document.createElement("p");
     value.textContent = safeServerText(field.value ?? "未返回", "未返回");
     entry.append(value);
@@ -6780,6 +6803,192 @@ async function loadProfile() {
       setBusy(taskElements.profileReadButton, false);
       renderProfile();
     }
+  }
+}
+
+const PROFILE_WRITE_ACTION_VALUES = new Set(["ingest", "correct", "forget"]);
+const PROFILE_KIND_VALUES = new Set(["personal", "member", "group", "impression"]);
+const PROFILE_CATEGORY_VALUES = new Set(["self_report", "observation", "impression"]);
+const PROFILE_INTENT_VALUES = new Set([
+  "confirm",
+  "correct",
+  "change",
+  "wrong",
+  "retract",
+  "forget",
+  "misattributed",
+  "ambiguous",
+]);
+const PROFILE_RETRACT_INTENTS = new Set(["retract", "forget"]);
+
+function renderProfileWrite() {
+  const snapshot = taskState.profileWrite;
+  setInlineError(taskElements.profileWriteError, snapshot.error);
+  const resultNode = taskElements.profileWriteResult;
+  if (resultNode) {
+    resultNode.textContent = snapshot.notice;
+    resultNode.hidden = !snapshot.notice;
+  }
+  const domAction = String(taskElements.profileAction?.value ?? "").trim();
+  const action = PROFILE_WRITE_ACTION_VALUES.has(domAction)
+    ? domAction
+    : PROFILE_WRITE_ACTION_VALUES.has(snapshot.action)
+      ? snapshot.action
+      : "ingest";
+  if (taskElements.profileIngestFields) {
+    taskElements.profileIngestFields.hidden = action !== "ingest";
+  }
+  if (taskElements.profileTargetFields) {
+    taskElements.profileTargetFields.hidden = action === "ingest";
+  }
+  if (taskElements.profileContentFields) {
+    taskElements.profileContentFields.hidden = action === "forget";
+  }
+  if (taskElements.profileIntentField) {
+    taskElements.profileIntentField.hidden = action !== "correct";
+  }
+  setBusy(taskElements.profileWriteSubmit, snapshot.busy);
+  setBusy(taskElements.profileAction, snapshot.busy);
+}
+
+function buildProfileWritePayload() {
+  const action = String(taskElements.profileAction?.value ?? "").trim();
+  if (!PROFILE_WRITE_ACTION_VALUES.has(action)) {
+    return { error: "请选择画像操作（ingest、correct 或 forget）。" };
+  }
+  const reason = String(taskElements.profileWriteReason?.value ?? "").trim();
+  const label = String(taskElements.profileLabel?.value ?? "").trim();
+  const value = String(taskElements.profileValue?.value ?? "").trim();
+  if (action === "ingest") {
+    const subjectKey = String(taskElements.profileSubjectKey?.value ?? "").trim();
+    if (!subjectKey) {
+      return { error: "请先在上方读取区填写主体键（例如 user:123）。" };
+    }
+    const kind = String(taskElements.profileKind?.value ?? "").trim();
+    if (!PROFILE_KIND_VALUES.has(kind)) {
+      return { error: "请选择有效的 kind。" };
+    }
+    const fieldKey = String(taskElements.profileFieldKey?.value ?? "").trim();
+    if (!fieldKey) {
+      return { error: "请填写 fieldKey。" };
+    }
+    const category = String(taskElements.profileCategory?.value ?? "").trim();
+    if (!PROFILE_CATEGORY_VALUES.has(category)) {
+      return { error: "请选择有效的 category。" };
+    }
+    const payload = { action, kind, subjectKey, fieldKey, category };
+    if (label) payload.label = label;
+    if (value) payload.value = value;
+    if (reason) payload.reason = reason;
+    return { payload };
+  }
+  const fieldId = String(taskElements.profileFieldId?.value ?? "").trim();
+  if (!fieldId) {
+    return { error: "请填写 fieldId（见画像列表中的 fieldId）。" };
+  }
+  const expectedRevRaw = String(taskElements.profileExpectedRev?.value ?? "").trim();
+  const expectedRev = Number(expectedRevRaw);
+  if (
+    !/^\d+$/.test(expectedRevRaw) ||
+    !Number.isSafeInteger(expectedRev) ||
+    expectedRev < 1
+  ) {
+    return {
+      error: "expectedRev 必须是正整数；请先读取画像，再按列表中的 rev 手动填写。",
+    };
+  }
+  if (action === "forget") {
+    const payload = { action, fieldId, expectedRev };
+    if (reason) payload.reason = reason;
+    return { payload };
+  }
+  const intent = String(taskElements.profileIntent?.value ?? "").trim();
+  if (!PROFILE_INTENT_VALUES.has(intent)) {
+    return { error: "请选择有效的 intent。" };
+  }
+  const payload = { action, fieldId, expectedRev, intent };
+  if (label) payload.label = label;
+  if (value) payload.value = value;
+  if (reason) payload.reason = reason;
+  return { payload };
+}
+
+function profileWriteConfirmation(payload) {
+  if (payload.action === "forget") {
+    return `确认遗忘画像字段？fieldId=${payload.fieldId} · expectedRev=${payload.expectedRev}。该操作会写入服务端画像。`;
+  }
+  if (
+    payload.action === "correct" &&
+    PROFILE_RETRACT_INTENTS.has(payload.intent)
+  ) {
+    return `确认撤回画像字段？fieldId=${payload.fieldId} · expectedRev=${payload.expectedRev} · intent=${payload.intent}。该操作会写入服务端画像。`;
+  }
+  return "";
+}
+
+function profileWriteResultText(payload) {
+  const parts = ["outcome", "fieldId", "rev", "status"].map((key) => {
+    const value = payload[key];
+    const text =
+      value === null || value === undefined || value === ""
+        ? "未返回"
+        : safeServerText(value, "未返回");
+    return `${key}=${text}`;
+  });
+  return `写入结果：${parts.join(" · ")}。`;
+}
+
+async function submitProfileWrite() {
+  const snapshot = taskState.profileWrite;
+  if (snapshot.busy) return;
+  const built = buildProfileWritePayload();
+  if (built.error) {
+    snapshot.error = built.error;
+    snapshot.notice = "";
+    renderProfileWrite();
+    return;
+  }
+  const payload = built.payload;
+  snapshot.action = payload.action;
+  const confirmation = profileWriteConfirmation(payload);
+  if (confirmation) {
+    if (typeof window.confirm !== "function") {
+      snapshot.error = "当前环境无法显示确认对话框，未提交画像变更。";
+      snapshot.notice = "";
+      renderProfileWrite();
+      return;
+    }
+    if (!window.confirm(confirmation)) {
+      snapshot.error = "";
+      snapshot.notice = "已取消提交，未发送画像变更。";
+      renderProfileWrite();
+      return;
+    }
+  }
+  snapshot.busy = true;
+  snapshot.error = "";
+  snapshot.notice = "";
+  renderProfileWrite();
+  try {
+    const response = await requestJson("/api/console/profiles", {
+      method: "POST",
+      body: payload,
+    });
+    if (!isPlainObject(response)) {
+      throw new ApiError("画像写入返回格式无效。", 502, "BAD_PAYLOAD");
+    }
+    snapshot.notice = profileWriteResultText(response);
+    await loadProfile();
+  } catch (error) {
+    snapshot.notice = "";
+    let message = getErrorMessage(error);
+    if (error instanceof ApiError && error.status === 409) {
+      message = `${message}（表单已保留；请重新读取画像核对最新 rev 后再提交。）`;
+    }
+    snapshot.error = message;
+  } finally {
+    snapshot.busy = false;
+    renderProfileWrite();
   }
 }
 
@@ -7558,7 +7767,10 @@ function renderPurposePage(purpose) {
   }
   if (taskElements.profilePanel) {
     taskElements.profilePanel.hidden = safePurpose !== "persona";
-    if (safePurpose === "persona") renderProfile();
+    if (safePurpose === "persona") {
+      renderProfile();
+      renderProfileWrite();
+    }
   }
   renderPurposeDraftBanner();
 }
@@ -8115,6 +8327,26 @@ function bindEvents() {
         event.preventDefault();
         loadProfile();
       }
+    });
+  }
+  if (taskElements.profileAction) {
+    taskElements.profileAction.addEventListener("change", () => {
+      const snapshot = taskState.profileWrite;
+      if (snapshot.busy) {
+        taskElements.profileAction.value = snapshot.action;
+        return;
+      }
+      const action = String(taskElements.profileAction.value ?? "").trim();
+      if (PROFILE_WRITE_ACTION_VALUES.has(action)) snapshot.action = action;
+      snapshot.error = "";
+      snapshot.notice = "";
+      renderProfileWrite();
+    });
+  }
+  if (taskElements.profileWriteForm) {
+    taskElements.profileWriteForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitProfileWrite();
     });
   }
 
