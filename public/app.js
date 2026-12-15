@@ -628,7 +628,15 @@ const taskState = {
   personaEffective: { loading: false, seq: 0, payload: null, error: "" },
   profile: { loading: false, seq: 0, payload: null, error: "", subjectKey: "" },
   candidateTasks: { loading: false, seq: 0, payload: null, error: "" },
-  extensions: { loading: false, seq: 0, payload: null, items: [], error: "" },
+  extensions: {
+    loading: false,
+    seq: 0,
+    payload: null,
+    items: [],
+    error: "",
+    actionError: "",
+    busyExtensionId: "",
+  },
   reviewConflict: null,
   reviewChoices: {},
   reviewFocusPath: "",
@@ -3247,6 +3255,13 @@ const EXTENSION_STATUS_LABELS = {
   off: "已关闭",
 };
 
+const EXTENSION_TOGGLE_IDS = new Set([
+  "vector",
+  "qzone-space",
+  "media-input",
+  "media-generation",
+]);
+
 function extensionCostText(cost) {
   if (!isPlainObject(cost)) return "费用未返回";
   if (cost.paid === false) {
@@ -3269,8 +3284,11 @@ function renderExtensions() {
   if (!listNode) return;
   const snapshot = taskState.extensions;
   const detailNode = elements.extensionsConsoleDetail;
-  setNodeText(detailNode, "来自统一 API /api/console/extensions 的只读能力清单；费用与降级只按服务端返回原样展示。");
-  setInlineError(elements.extensionsConsoleError, snapshot.error);
+  setNodeText(
+    detailNode,
+    "来自统一 API /api/console/extensions 的扩展能力清单；只有 vector、qzone-space、media-input、media-generation 四个已知扩展可以启用或停用（保存既有配置开关，不代表扩展运行时已启动），其余条目保持只读；费用与降级只按服务端返回原样展示。",
+  );
+  setInlineError(elements.extensionsConsoleError, snapshot.actionError || snapshot.error);
   setNodeText(
     elements.extensionsConsoleReason,
     snapshot.error && !snapshot.payload
@@ -3328,7 +3346,147 @@ function renderExtensions() {
       paragraph.textContent = line;
       entry.append(paragraph);
     }
+    if (typeof item.id === "string" && EXTENSION_TOGGLE_IDS.has(item.id)) {
+      const actionLabel = item.enabled === true ? "停用" : "启用";
+      const isBusy = snapshot.busyExtensionId === item.id;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "small-button";
+      button.textContent = isBusy ? "处理中…" : actionLabel;
+      button.disabled = Boolean(snapshot.busyExtensionId);
+      button.setAttribute(
+        "aria-label",
+        isBusy ? `正在${actionLabel}扩展 ${item.id}` : `${actionLabel}扩展 ${item.id}`,
+      );
+      button.setAttribute("aria-busy", isBusy ? "true" : "false");
+      button.title = isBusy
+        ? `正在${actionLabel}扩展 ${item.id}`
+        : `${actionLabel}扩展 ${item.id}`;
+      button.addEventListener("click", () => {
+        toggleExtension(item);
+      });
+      entry.append(button);
+    }
     listNode.append(entry);
+  }
+}
+
+function extensionToggleRefusal() {
+  if (state.settingsDirty) {
+    return "有未保存的设置草稿，已拒绝扩展启停；请先保存或放弃设置修改。";
+  }
+  if (state.settingsLocked) {
+    return "配置当前被 debug 会话锁定，已拒绝扩展启停；请先停止 debug。";
+  }
+  if (taskState.reviewConflict?.entries?.length) {
+    return "还有未解决的配置冲突，已拒绝扩展启停；请先在核对页逐字段选择后再试。";
+  }
+  return "";
+}
+
+async function toggleExtension(item) {
+  const snapshot = taskState.extensions;
+  if (
+    !isPlainObject(item) ||
+    typeof item.id !== "string" ||
+    !EXTENSION_TOGGLE_IDS.has(item.id)
+  ) {
+    return;
+  }
+  if (snapshot.busyExtensionId) {
+    showToast("正在处理另一个扩展切换，请稍候。", "error");
+    return;
+  }
+  const refusal = extensionToggleRefusal();
+  if (refusal) {
+    snapshot.actionError = refusal;
+    renderExtensions();
+    showToast(refusal, "error");
+    return;
+  }
+  const extensionId = item.id;
+  const enabled = !item.enabled;
+  const actionLabel = item.enabled === true ? "停用" : "启用";
+  snapshot.actionError = "";
+  snapshot.busyExtensionId = extensionId;
+  renderExtensions();
+  try {
+    if (state.settingsVersion === null) {
+      await loadSettings();
+      const nextRefusal = extensionToggleRefusal();
+      if (nextRefusal) {
+        snapshot.actionError = nextRefusal;
+        showToast(nextRefusal, "error");
+        return;
+      }
+      if (state.settingsVersion === null) {
+        const message = "无法读取当前配置版本，已取消扩展启停。";
+        snapshot.actionError = message;
+        showToast(message, "error");
+        return;
+      }
+    }
+    const payload = await requestJson("/api/console/extensions", {
+      method: "PATCH",
+      body: {
+        expectedVersion: state.settingsVersion,
+        extensionId,
+        enabled,
+      },
+    });
+    if (typeof payload?.version !== "number" || !Number.isFinite(payload.version)) {
+      const message =
+        "扩展启停配置已提交，但服务未返回有效版本；已重新读取设置与扩展列表。";
+      await loadSettings();
+      await loadExtensions();
+      snapshot.actionError = message;
+      showToast(message, "error");
+      return;
+    }
+    state.settingsVersion = payload.version;
+    await loadSettings();
+    await loadExtensions();
+    snapshot.actionError = "";
+    showToast(`已保存扩展 ${extensionId} 的${actionLabel}配置。`);
+  } catch (error) {
+    const code = error instanceof ApiError ? error.code : "";
+    const status = error instanceof ApiError ? error.status : 0;
+    let message;
+    if (code === "VERSION_CONFLICT") {
+      const draftRemains =
+        state.settingsDirty || Boolean(taskState.reviewConflict?.entries?.length);
+      let refreshed = false;
+      if (!draftRemains) {
+        refreshed = await loadSettings();
+        await loadExtensions();
+      }
+      message = draftRemains
+        ? "配置版本已过期（VERSION_CONFLICT）：扩展启停未应用。未保存的设置草稿已保留，请先处理草稿后重试。"
+        : refreshed
+          ? "配置版本已过期（VERSION_CONFLICT）：扩展启停未应用；已刷新设置版本与扩展列表，请确认后重试。"
+          : "配置版本已过期（VERSION_CONFLICT）：扩展启停未应用；刷新设置失败，请稍后重试。";
+    } else if (
+      code === "DEBUG_CONFIG_LOCKED" ||
+      code === "VALIDATION_ERROR" ||
+      status === 400
+    ) {
+      message = `扩展启停未提交：${getErrorMessage(error)}`;
+    } else if (
+      status === 503 ||
+      code === "EXTENSION_UNAVAILABLE" ||
+      code === "NETWORK_ERROR" ||
+      status === 0
+    ) {
+      message = `扩展启停失败，已保留当前列表，可稍后重试：${getErrorMessage(error)}`;
+    } else {
+      message = `扩展启停失败，已保留当前列表：${getErrorMessage(error)}`;
+    }
+    snapshot.actionError = message;
+    renderExtensions();
+    showToast(message, "error");
+  } finally {
+    snapshot.busyExtensionId = "";
+    renderExtensions();
   }
 }
 
@@ -3339,6 +3497,7 @@ async function loadExtensions({ notify = false } = {}) {
   const seq = snapshot.seq;
   snapshot.loading = true;
   snapshot.error = "";
+  snapshot.actionError = "";
   renderExtensions();
   try {
     const payload = await requestJson("/api/console/extensions", {

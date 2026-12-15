@@ -45,6 +45,49 @@ test("console UI uses unified memory, persona, extension, profile and task endpo
   assert.match(app, /EXTENSION_UNAVAILABLE/, "extensions must handle 503 EXTENSION_UNAVAILABLE");
   assert.match(app, /CANDIDATE_UNAVAILABLE/, "candidate tasks must handle 503 CANDIDATE_UNAVAILABLE");
   assert.ok(!app.includes("innerHTML"), "server text must stay rendered with textContent");
+  const toggleIdsBlock = app.match(
+    /const EXTENSION_TOGGLE_IDS = new Set\(\[([\s\S]*?)\]\);/,
+  );
+  assert.ok(toggleIdsBlock, "app.js must declare the known extension toggle IDs");
+  assert.deepEqual(
+    [...toggleIdsBlock[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]),
+    ["vector", "qzone-space", "media-input", "media-generation"],
+    "only the four known extension IDs may be toggled",
+  );
+  const toggleSource = sliceBetween(
+    app,
+    "async function toggleExtension(item)",
+    "async function loadExtensions",
+  );
+  assert.match(toggleSource, /method: "PATCH"/, "extension toggle must PATCH the extensions endpoint");
+  assert.match(
+    toggleSource,
+    /expectedVersion: state\.settingsVersion/,
+    "extension toggle must send the current settings version",
+  );
+  assert.match(toggleSource, /extensionId,/, "extension toggle must send extensionId");
+  assert.match(
+    toggleSource,
+    /const enabled = !item\.enabled/,
+    "extension toggle must invert the displayed enabled flag",
+  );
+  assert.match(toggleSource, /VERSION_CONFLICT/, "extension toggle must handle stale versions");
+  assert.match(toggleSource, /DEBUG_CONFIG_LOCKED/, "extension toggle must surface debug locks");
+  assert.match(toggleSource, /state\.settingsDirty/, "extension toggle must refuse unsaved drafts");
+  assert.match(toggleSource, /extensionToggleRefusal\(\)/, "extension toggle must check drafts and locks before PATCH");
+  const refusalSource = sliceBetween(
+    app,
+    "function extensionToggleRefusal()",
+    "async function toggleExtension",
+  );
+  assert.match(refusalSource, /state\.settingsDirty/, "refusal must cover unsaved drafts");
+  assert.match(refusalSource, /state\.settingsLocked/, "refusal must cover debug locks");
+  assert.match(
+    refusalSource,
+    /taskState\.reviewConflict\?\.entries\?\.length/,
+    "refusal must cover unresolved review conflicts",
+  );
+  assert.ok(!toggleSource.includes("innerHTML"), "extension toggle must not use innerHTML");
 });
 
 test("new read-only panels live in existing robot and maintenance pages", () => {
@@ -92,8 +135,10 @@ test("new read-only panels live in existing robot and maintenance pages", () => 
 
 function makeStubNode() {
   const listeners = new Map();
+  const attributes = new Map();
   return {
     listeners,
+    attributes,
     addEventListener(type, handler) {
       const list = listeners.get(type) || [];
       list.push(handler);
@@ -108,10 +153,14 @@ function makeStubNode() {
         return false;
       },
     },
-    setAttribute() {},
-    removeAttribute() {},
-    getAttribute() {
-      return null;
+    setAttribute(name, value) {
+      attributes.set(name, String(value));
+    },
+    removeAttribute(name) {
+      attributes.delete(name);
+    },
+    getAttribute(name) {
+      return attributes.has(name) ? attributes.get(name) : null;
     },
     append(...items) {
       this.children.push(...items);
@@ -153,6 +202,7 @@ function makeStubNode() {
     checked: false,
     disabled: false,
     hidden: false,
+    tagName: "",
     className: "",
     title: "",
     src: "",
@@ -187,6 +237,7 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   const hashHandlers = [];
   let tasksUnavailable = false;
   let extensionsUnavailable = false;
+  let extensionLocked = false;
   let profileUnavailable = false;
   let memoryItems = [
     { id: "memory-1", text: "测试记忆", type: "fact", importance: 8 },
@@ -232,6 +283,17 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     },
     extensions: {
       extensions: [
+        {
+          id: "vector",
+          kind: "vector",
+          enabled: false,
+          available: true,
+          status: "off",
+          reason: "未启用",
+          cost: { paid: false, known: true },
+          degrade: "无",
+          message: "合成向量扩展",
+        },
         {
           id: "sticker-pack",
           kind: "sticker",
@@ -292,8 +354,10 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     getElementById(id) {
       return nodeFor(`#${id}`);
     },
-    createElement() {
-      return makeStubNode();
+    createElement(tag) {
+      const node = makeStubNode();
+      node.tagName = tag ? String(tag).toUpperCase() : "";
+      return node;
     },
     createDocumentFragment() {
       return makeStubNode();
@@ -369,6 +433,44 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
       return jsonResponse({ ok: true, ...states.tasks });
     }
     if (target === "/api/console/extensions") {
+      if (method === "PATCH") {
+        const body = JSON.parse(init.body);
+        if (extensionLocked) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "DEBUG_CONFIG_LOCKED",
+              message: "debug 会话期间正常配置只读；请先停止 debug",
+            },
+            409,
+          );
+        }
+        if (body.expectedVersion !== states.settings.version) {
+          return jsonResponse(
+            { ok: false, code: "VERSION_CONFLICT", message: "配置版本已过期，请刷新后重试" },
+            409,
+          );
+        }
+        const item = states.extensions.extensions.find((entry) => entry.id === body.extensionId);
+        if (!item) {
+          return jsonResponse(
+            { ok: false, code: "VALIDATION_ERROR", message: "extensionId 必须是已知扩展" },
+            400,
+          );
+        }
+        item.enabled = body.enabled;
+        item.status = body.enabled ? "ready" : "off";
+        item.reason = body.enabled ? "已启用（合成）" : "未启用（合成）";
+        states.settings = { ...states.settings, version: states.settings.version + 1 };
+        return jsonResponse({
+          ok: true,
+          extensionId: body.extensionId,
+          enabled: body.enabled,
+          version: states.settings.version,
+          config: {},
+          effectiveAt: "2026-12-15T12:00:00.000Z",
+        });
+      }
       if (extensionsUnavailable) {
         return jsonResponse({ ok: false, error: "扩展能力服务不可用", code: "EXTENSION_UNAVAILABLE" }, 503);
       }
@@ -400,6 +502,33 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   };
   const lastRequest = (predicate) => [...requests].reverse().find(predicate);
   const listText = (selector) => flattenText(nodes.get(selector));
+  const walk = (node, visit) => {
+    visit(node);
+    for (const child of node.children ?? []) walk(child, visit);
+  };
+  const findExtensionButton = (label) => {
+    let found = null;
+    walk(nodes.get("#extensionsConsoleList"), (node) => {
+      if (!found && node.tagName === "BUTTON" && node.getAttribute("aria-label") === label) {
+        found = node;
+      }
+    });
+    return found;
+  };
+  const extensionButtons = () => {
+    const buttons = [];
+    walk(nodes.get("#extensionsConsoleList"), (node) => {
+      if (node.tagName === "BUTTON") buttons.push(node);
+    });
+    return buttons;
+  };
+  const extensionRow = (needle) => {
+    let found = null;
+    walk(nodes.get("#extensionsConsoleList"), (node) => {
+      if (!found && node.tagName === "ARTICLE" && flattenText(node).includes(needle)) found = node;
+    });
+    return found;
+  };
 
   // 1) Persona route loads the unified persona snapshot and shows the empty read-only profile panel.
   assert.ok(
@@ -469,11 +598,170 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   assert.match(extensionText, /已装配/);
   assert.match(extensionText, /免费/);
   assert.match(extensionText, /无/);
+  assert.match(extensionText, /vector/);
+  assert.match(extensionText, /已关闭/);
+  const stickerRow = extensionRow("sticker-pack");
+  assert.ok(stickerRow, "sticker-pack row must render");
+  assert.ok(
+    !stickerRow.children.some((child) => child.tagName === "BUTTON"),
+    "unknown extension rows must stay read-only",
+  );
+  assert.ok(
+    !flattenText(stickerRow).includes("扩展 sticker-pack"),
+    "unknown extension rows must not expose a toggle label",
+  );
+  assert.equal(
+    extensionButtons().length,
+    1,
+    "only the known vector row may render a toggle button",
+  );
+  const enableVector = findExtensionButton("启用扩展 vector");
+  assert.ok(enableVector, "known disabled extension must render an enable button");
+  assert.equal(enableVector.type, "button");
+  assert.equal(enableVector.textContent, "启用");
+  assert.equal(enableVector.getAttribute("aria-busy"), "false");
+  const patchCount = () =>
+    requests.filter(
+      (entry) => entry.url === "/api/console/extensions" && entry.method === "PATCH",
+    ).length;
+
+  // 5a) An unsaved settings draft refuses the toggle before any PATCH is sent.
+  const configInputListener = nodes.get("#configForm").listeners.get("input")?.[0];
+  assert.ok(configInputListener, "settings form must have its dirty listener");
+  configInputListener();
+  const draftPatchCount = patchCount();
+  const draftTarget = findExtensionButton("启用扩展 vector");
+  assert.ok(draftTarget, "draft refusal must leave the toggle available for a later retry");
+  draftTarget.listeners.get("click")?.[0]?.();
+  await tick();
+  assert.equal(patchCount(), draftPatchCount, "draft refusal must not send a PATCH");
+  assert.match(
+    nodes.get("#extensionsConsoleError").textContent,
+    /未保存的设置草稿/,
+  );
+  assert.match(
+    listText("#extensionsConsoleList"),
+    /启用：否/,
+    "draft refusal must not invent an extension state",
+  );
+  await click("#discardConfigButton");
   extensionsUnavailable = true;
   await click("#refreshExtensionsButton");
   assert.match(nodes.get("#extensionsConsoleError").textContent, /扩展能力视图不可用/);
   assert.match(listText("#extensionsConsoleList"), /sticker-pack/, "failed refresh must keep prior extension rows");
   extensionsUnavailable = false;
+
+  // 5b) Enable sends PATCH {expectedVersion, extensionId, enabled} and reloads settings then extensions.
+  const initialVersion = states.settings.version;
+  const beforeToggle = requests.length;
+  const enableAfterRefresh = findExtensionButton("启用扩展 vector");
+  assert.ok(enableAfterRefresh, "failed refresh must keep the known toggle button available");
+  enableAfterRefresh.listeners.get("click")?.[0]?.();
+  await tick(120);
+  const patchRequest = lastRequest(
+    (entry) => entry.url === "/api/console/extensions" && entry.method === "PATCH",
+  );
+  assert.ok(patchRequest, "extension toggle must PATCH /api/console/extensions");
+  assert.deepEqual(JSON.parse(patchRequest.body), {
+    expectedVersion: initialVersion,
+    extensionId: "vector",
+    enabled: true,
+  });
+  const patchIndex = requests.lastIndexOf(patchRequest);
+  assert.ok(patchIndex >= beforeToggle, "toggle must issue a fresh PATCH request");
+  const settingsReloadIndex = requests.findIndex(
+    (entry, index) =>
+      index > patchIndex && entry.url.startsWith("/api/settings") && entry.method === "GET",
+  );
+  const extensionsReloadIndex = requests.findIndex(
+    (entry, index) =>
+      index > patchIndex &&
+      entry.url === "/api/console/extensions" &&
+      entry.method === "GET",
+  );
+  assert.ok(settingsReloadIndex > patchIndex, "successful toggle must reload the settings baseline");
+  assert.ok(
+    extensionsReloadIndex > settingsReloadIndex,
+    "successful toggle must reload extensions after settings",
+  );
+  assert.match(listText("#extensionsConsoleList"), /启用：是/, "refreshed list must show the new state");
+  assert.ok(
+    findExtensionButton("停用扩展 vector"),
+    "enabled known extension must offer 停用",
+  );
+  assert.equal(
+    nodes.get("#extensionsConsoleError").hidden,
+    true,
+    "successful toggle must clear the action error",
+  );
+
+  // 5c) A server-side debug lock keeps the previous rows and surfaces the server message.
+  extensionLocked = true;
+  const lockTarget = findExtensionButton("停用扩展 vector");
+  assert.ok(lockTarget, "enabled extension must remain toggleable before the lock error");
+  lockTarget.listeners.get("click")?.[0]?.();
+  await tick(120);
+  assert.match(
+    nodes.get("#extensionsConsoleError").textContent,
+    /debug 会话期间正常配置只读/,
+  );
+  assert.match(
+    listText("#extensionsConsoleList"),
+    /启用：是/,
+    "server lock must keep the previous extension state",
+  );
+  assert.ok(
+    findExtensionButton("停用扩展 vector"),
+    "server lock must leave a retryable toggle",
+  );
+  extensionLocked = false;
+
+  // 5d) VERSION_CONFLICT refreshes settings and extensions, and a retry uses the refreshed version.
+  states.settings = { ...states.settings, version: states.settings.version + 3 };
+  const staleServerVersion = states.settings.version;
+  const conflictTarget = findExtensionButton("停用扩展 vector");
+  assert.ok(conflictTarget);
+  conflictTarget.listeners.get("click")?.[0]?.();
+  await tick(160);
+  assert.match(nodes.get("#extensionsConsoleError").textContent, /VERSION_CONFLICT/);
+  assert.match(nodes.get("#extensionsConsoleError").textContent, /配置版本已过期/);
+  assert.match(
+    listText("#extensionsConsoleList"),
+    /启用：是/,
+    "version conflict must keep the previous extension rows",
+  );
+  const patchesBeforeRetry = requests.filter(
+    (entry) => entry.url === "/api/console/extensions" && entry.method === "PATCH",
+  ).length;
+  const retryTarget = findExtensionButton("停用扩展 vector");
+  assert.ok(retryTarget, "version conflict must leave a retryable toggle");
+  retryTarget.listeners.get("click")?.[0]?.();
+  await tick(160);
+  const retryPatch = lastRequest(
+    (entry) => entry.url === "/api/console/extensions" && entry.method === "PATCH",
+  );
+  assert.equal(
+    requests.filter(
+      (entry) => entry.url === "/api/console/extensions" && entry.method === "PATCH",
+    ).length,
+    patchesBeforeRetry + 1,
+    "retry must send a new PATCH request",
+  );
+  assert.deepEqual(JSON.parse(retryPatch.body), {
+    expectedVersion: staleServerVersion,
+    extensionId: "vector",
+    enabled: false,
+  });
+  assert.match(listText("#extensionsConsoleList"), /启用：否/);
+  assert.ok(
+    findExtensionButton("启用扩展 vector"),
+    "disabled known extension must offer 启用 again",
+  );
+  assert.equal(
+    nodes.get("#extensionsConsoleError").hidden,
+    true,
+    "successful retry must clear the action error",
+  );
 
   // 6) Memory read/create/clear use /api/console/memory and keep scope + confirm behavior.
   await click("#refreshMemoriesButton");

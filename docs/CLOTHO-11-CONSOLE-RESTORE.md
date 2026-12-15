@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18 / T19）
 
 本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
@@ -93,10 +93,19 @@
 - 验证：`node --check` 通过 `src/server.js`、`test/console-extension-manage.test.js`、`test/console-permissions.test.js`（exit 0）；`node --test test/console-extension-manage.test.js test/console-permissions.test.js test/server.test.js` 共 31 项通过（31 pass / 0 fail / 0 skip，exit 0；临时回环端口、合成配置与假服务）。未运行 `npm test`/全量，不构成全量或上线证明。
 - 边界：未改 `public/` 前端或新增扩展管理 UI；未实现安装/卸载/执行等更广扩展管理、未另建扩展管理器或直接启动扩展运行时；未访问真实数据/账号/网络、未重启正式服务、未 Git 提交/推送。
 
+## T19：扩展启停前端切片
+
+- 入口：在既有 `#extensionsConsoleList` 的每行末尾渲染启用/停用按钮，仅 `vector`、`qzone-space`、`media-input`、`media-generation` 四个 ID 显示按钮；未知 ID（如贴纸库）保持只读，未新增路由/页面/管理器。`#extensionsConsoleDetail` 同步说明只有四个已知扩展可切换、保存配置开关不代表运行时启动；费用/降级/状态仍按 GET 原样展示。
+- 交互：按钮为原生 `button`（`type="button"`），带 `aria-label`（如 `启用扩展 vector`/`停用扩展 vector`）与 `aria-busy`；忙碌时显示“处理中…”并禁用所有切换按钮，避免并发重复提交；按钮文本按服务端 `enabled` 显示“启用”或“停用”。
+- CAS/刷新：点击不以本地旧版本冒充服务端版本；`state.settingsVersion === null` 时先 `loadSettings()`，仍无版本则取消且不发 PATCH。PATCH `/api/console/extensions` 只发送 `{expectedVersion: state.settingsVersion, extensionId, enabled: !item.enabled}`；成功后用响应中的数值 `version` 更新 `state.settingsVersion`，再依次 `loadSettings()`、`loadExtensions()` 刷新，并只提示“已保存扩展…的启用/停用配置”，不声称扩展运行时已启动。响应缺少有效版本时提示并重新读取，不假装成功。
+- 拒绝与错误：发送前若 `state.settingsDirty`、`state.settingsLocked` 或存在未解决的 `taskState.reviewConflict.entries`，直接显示可读错误与 toast 且不发 PATCH。`VERSION_CONFLICT` 显示已过期说明；无草稿/锁/冲突时刷新设置版本与扩展列表后允许重试，草稿存在时保留草稿不清空；`DEBUG_CONFIG_LOCKED`/400 校验错误显示服务端消息；503/网络错误保留上次列表与按钮以便重试；任何失败不凭本地推断状态。
+- 测试：扩展 `test/console-ui-migration.test.js`：静态断言仅四个 ID 集合、PATCH 形状/版本字段/拒绝分支与无 `innerHTML`；假 DOM 加入 `vector` 已知扩展，断言仅已知行有按钮、未知贴纸行只读；覆盖点击启用发送当前 `expectedVersion` 的 PATCH、成功后先刷新设置再刷新扩展并切换为“停用”、debug 锁错误保留旧行、`VERSION_CONFLICT` 刷新后重试使用新版本并成功停用。`node --check public/app.js` 通过；`node --test test/console-ui-migration.test.js test/stage8-ui.test.js` 17 项通过（17 pass / 0 fail / 0 skip，exit 0）。未运行全量测试或真实浏览器。
+- 边界：子代理改 `public/app.js`、对应测试与本文档；父代理另修正 `public/index.html` 的扩展页静态说明，使其不再声称全部扩展只读。未新增路由/页面/管理器、未实现安装/卸载/执行、未开启/重启真实服务、未访问真实账号/网络/数据根；真实浏览器与运行时切换验收仍未完成。
+
 ## 边界与未覆盖
 
-- T14 已修改 `public/` 前端页面与客户端操作（见上节）；T16 仅新增画像写入 API，T17 仅新增人格草稿 API，T18 仅新增扩展启停 API，均未新增对应前端 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
-- 仍未实现人格草稿的审批列表/版本回滚/历史/导出/复制与前端草稿 UI（T17 仅提供草稿 HTTP 路由）、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18 范围内。
+- T14 已修改 `public/` 前端页面与客户端操作，T19 已增加四个已知扩展的启停按钮（见上节）；T16 仅新增画像写入 API，T17 仅新增人格草稿 API，T18 仅新增扩展启停 API，均未新增对应前端 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
+- 仍未实现人格草稿的审批列表/版本回滚/历史/导出/复制与前端草稿 UI（T17 仅提供草稿 HTTP 路由）、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18/T19 范围内。
 - 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门（`/api/pause` 已要求 `expectedVersion` CAS），尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
 - T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。
