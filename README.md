@@ -28,6 +28,7 @@ bot-clotho 把对话、来源授权、持久记忆、动作预算、媒体与控
 - [架构](docs/ARCHITECTURE.md) · [排障](docs/TROUBLESHOOTING.md)
 - [开发历史](docs/DEVELOPMENT-HISTORY.md)：阶段记录和实际验证边界
 - [Clotho Development v1.0 实施手册](docs/CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)：00–12 模块边界、验证与接线状态
+- [Clotho Development v2 实施记录](docs/CLOTHO-DEVELOPMENT-V2-IMPLEMENTATION.md)：阶段 00–12 落地、验证摘要与未完成边界
 - [Bridge 模块化开发方案](docs/BRIDGE-DEVELOPMENT.md)：保留 NapCat，分阶段接入 LuckyLilliaBot / Lagrange；[公共客户端与 NapCat 基线](docs/BRIDGE-IMPLEMENTATION.md)、[两后端标准 profile](docs/BRIDGE-IMPLEMENTATION-P2-P3.md)及[账号与切换](docs/BRIDGE-IMPLEMENTATION-P4.md)、[管理接线](docs/BRIDGE-IMPLEMENTATION-P5.md)已完成代码与约定合成验收；模式转换需手动重启，真实后端/P6未验证
 - [许可](docs/LICENSING.md) · [源码发布](docs/PUBLISHING.md)
 
