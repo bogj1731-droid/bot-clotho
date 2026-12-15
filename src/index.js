@@ -30,7 +30,7 @@ import {
   deliveryCapabilities,
   planReplySegments as legacyPlanReplySegments,
   segmentReply,
-} from "./compat/delivery.js";
+} from "./gateway/delivery.js";
 import { createConversationCoordinator } from "./conversation/coordinator.js";
 import { prepareCoordinatorTurn } from "./compat/conversation.js";
 import { maxUnitsFor } from "./gateway/expression-plan.js";
@@ -148,7 +148,7 @@ import { cleanupDeletedSources } from "./security/derived-cleanup.js";
 import { SourceService } from "./sources/service.js";
 import { DeliveryRepository } from "./storage/delivery.js";
 import { SqliteStorage } from "./storage/sqlite.js";
-import { TypingIndicator } from "./compat/typing.js";
+import { TypingIndicator } from "./gateway/typing.js";
 import { UserUnderstanding } from "./user-understanding.js";
 import { WebSearchClient } from "./web-search.js";
 import { fetchNanjingWeather } from "./weather.js";
@@ -1012,6 +1012,14 @@ function createLateStage3(state, logger = console) {
   };
 }
 
+// 12-Cutover：迁移预览复用 MemoryStore 的只读旧记忆迁移统计；接口缺失时
+// 返回 null，让 CutoverService 保持 MIGRATION_PREVIEW_UNAVAILABLE，不伪造结果。
+export function createMigrationPreviewProvider(memoryService) {
+  const store = memoryService?.store;
+  if (typeof store?.previewLegacyMigration !== "function") return null;
+  return (input = {}) => store.previewLegacyMigration(input);
+}
+
 async function main() {
   const logger = console;
   const clothoStateRoot = process.env.CLOTHO_STATE_ROOT;
@@ -1048,27 +1056,6 @@ async function main() {
   } catch (error) {
     if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
     safeLog(logger, "error", "备份 manager 模块尚未落地，/api/backups 暂不可用", error);
-  }
-  // Clotho v2 恢复/切换入口：只有备份 manager 可用时装配，HTTP 恢复默认关闭；
-  // flag 从当前生效配置读取，缺省/非 true 均按关闭处理，避免旧配置被意外开启。
-  let cutoverService = null;
-  if (backupManager) {
-    try {
-      cutoverService = new CutoverService({
-        root: stateRoot,
-        backupManager,
-        providers: {
-          get httpRestoreEnabled() {
-            return getConfig()?.backup?.httpRestoreEnabled === true;
-          },
-        },
-      });
-    } catch (error) {
-      cutoverService = null;
-      safeLog(logger, "error", "CutoverService 构造失败，/api/cutover 暂不可用", error);
-    }
-  } else {
-    safeLog(logger, "error", "备份 manager 不可用，/api/cutover 暂不可用");
   }
   // 增量学习仓库复用主 SQLite；legacy JSON 仅在恢复治理完成后一次性导入。
   const learning = new LearningRepository(storage);
@@ -1243,6 +1230,31 @@ async function main() {
     readGate,
     logger,
   });
+  // Clotho v2 恢复/切换入口：只有备份 manager 可用时装配，HTTP 恢复默认关闭；
+  // flag 从当前生效配置读取，缺省/非 true 均按关闭处理，避免旧配置被意外开启。
+  // 迁移预览直接复用 MemoryStore 的只读统计；接口缺失时保持
+  // MIGRATION_PREVIEW_UNAVAILABLE，不伪造预览结果。
+  const migrationPreview = createMigrationPreviewProvider(memoryService);
+  let cutoverService = null;
+  if (backupManager) {
+    try {
+      cutoverService = new CutoverService({
+        root: stateRoot,
+        backupManager,
+        providers: {
+          get httpRestoreEnabled() {
+            return getConfig()?.backup?.httpRestoreEnabled === true;
+          },
+          ...(migrationPreview ? { previewMigration: migrationPreview } : {}),
+        },
+      });
+    } catch (error) {
+      cutoverService = null;
+      safeLog(logger, "error", "CutoverService 构造失败，/api/cutover 暂不可用", error);
+    }
+  } else {
+    safeLog(logger, "error", "备份 manager 不可用，/api/cutover 暂不可用");
+  }
   const profileService = new ProfileService(storage, {
     sources,
     learning,
