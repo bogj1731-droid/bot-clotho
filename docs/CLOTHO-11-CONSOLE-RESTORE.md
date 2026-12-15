@@ -1,12 +1,12 @@
 # Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14）
 
-本文件记录 `11-ConsoleRestore` 已落盘的后端切片，不代表 11 阶段全量完成。
+本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
 ## 已实现
 
 - 配置：`backup.httpRestoreEnabled` 默认 `false`；`validateBackup` 只接受布尔值；旧配置缺少该字段时经默认配置合并按 `false` 读取。公开配置不新增秘密字段。
 - 装配：`src/index.js` 仅在 `backupManager` 可用时构造真实 `CutoverService`，传入 `root: stateRoot`、`backupManager` 与 `providers`。`controlDir` 未显式传入，沿用服务默认 `<stateRoot>/.cutover-control`。构造失败或备份 manager 不可用时不创建假服务，记录真实状态，`/api/cutover/*` 返回 503。
-- 配置映射：`providers.httpRestoreEnabled` 为 getter，读取当前生效配置的 `backup.httpRestoreEnabled === true`；缺省或非 `true` 一律关闭。`previewMigration` 未接入，保留 `MIGRATION_PREVIEW_UNAVAILABLE` 的如实返回。
+- 配置映射：`providers.httpRestoreEnabled` 为 getter，读取当前生效配置的 `backup.httpRestoreEnabled === true`；缺省或非 `true` 一律关闭。`previewMigration` 已由 T12 接入（见[12-Cutover](CLOTHO-12-CUTOVER-V2.md)）；接口缺失时仍如实返回 `MIGRATION_PREVIEW_UNAVAILABLE`。
 - 路由：`createWebServer` 接受可选 `cutoverService`，存在时用现有 `assertRequestBoundary` + `requireBearer` 作为 `authorize(req)`，复用现有 JSON 读取/大小限制与脱敏 `sendJson`，在 `/api/cutover` 前缀上先于其它 API 匹配调用 `createCutoverRoutes`。无服务时返回 `503` JSON（`CUTOVER_UNAVAILABLE`）。
 - 安全默认值：`POST /api/cutover/restore` 在 `httpRestoreEnabled` 非 `true` 时由路由返回 `403 RESTORE_HTTP_DISABLED`，不会执行恢复。未修改 `src/server/cutover-routes.js`，未放宽 `authorize`、恢复门或切根门。
 - 兼容性：`/api/backups`、`/api/backup*`、`/api/restore/validate`、旧内联 `/api/bridges`、`/api/memories`、`/api/pause` 以及 `bridgeModuleManager` 路由逻辑保持可用；T13 起这些入口统一经过控制台 scope 门，`/api/memories` 与 `/api/console/memory` 复用同一组 memory helper（默认 `createLegacyStoreMemoryService` 适配时才落到旧 Store 方法）。
