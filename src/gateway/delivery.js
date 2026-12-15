@@ -11,6 +11,14 @@ import {
   UNIT_KINDS,
   buildExpressionPlan,
 } from "./expression-plan.js";
+import { resolveOperationIdentity } from "./operations.js";
+import {
+  buildDeliveryResult,
+  classifySendFailure,
+  receiptMessageId,
+} from "./result.js";
+
+export { classifySendFailure, receiptMessageId };
 
 function deliveryCancelledError(message = "消息已被更新的输入取消") {
   const error = new Error(message);
@@ -235,49 +243,6 @@ export function calculateSegmentGap(
 
 export function conversationDeliveryKey(event) {
   return deliveryKeyFor(event);
-}
-
-/**
- * 发送失败是否已确认未执行。
- * 网络/协议/超时等无法确认的结果一律按 unknown 处理，绝不自动补发。
- */
-const NOT_EXECUTED_CATEGORIES = new Set([
-  "validation",
-  "policy",
-  "unsupported",
-  "auth",
-  "permission",
-  "rate-limit",
-  "state",
-  "control",
-]);
-
-export function classifySendFailure(error) {
-  if (error?.confirmedNotExecuted === true) return true;
-  if (error?.dispatched === true) return false;
-  const category = String(error?.category ?? "");
-  // 调用 send 后抛出的普通错误无法证明请求未执行，必须按 unknown 处理。
-  if (!category) return false;
-  if (NOT_EXECUTED_CATEGORIES.has(category)) return true;
-  if (category === "api") {
-    const status = Number(error?.status);
-    return Number.isFinite(status) && status >= 400 && status < 500;
-  }
-  return false;
-}
-
-export function receiptMessageId(receipt) {
-  if (receipt === null || receipt === undefined) return null;
-  if (typeof receipt === "string") return receipt || null;
-  if (typeof receipt === "number" && Number.isFinite(receipt)) return String(receipt);
-  if (typeof receipt !== "object") return null;
-  for (const key of ["message_id", "msg_id", "id"]) {
-    const value = receipt[key];
-    if (typeof value === "string" && value) return value;
-    if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  }
-  if (receipt.data !== undefined) return receiptMessageId(receipt.data);
-  return null;
 }
 
 export class ConversationDeliveryQueue {
@@ -575,6 +540,7 @@ async function deliverUnitPlan({
   verifyResource = null,
   hydrateResource = null,
   extraResult = () => ({}),
+  requirePlatformMessageId = true,
 }) {
   if (!queue || typeof queue.enqueue !== "function") {
     throw new TypeError("queue 必须提供 enqueue");
@@ -605,6 +571,32 @@ async function deliverUnitPlan({
       const sentSegments = [];
       const sentUnits = [];
       const recordedUnits = [];
+      const unitResults = units.map((unit) => ({
+        unitId: null,
+        ordinal: unit.index,
+        kind: unit.kind,
+        status: "pending",
+        platformMessageId: null,
+        text: unit.kind === "text" ? String(unit.payload?.text ?? "") : null,
+        error: null,
+        operation: null,
+      }));
+      const settleRemaining = () => {
+        for (const item of unitResults) {
+          if (item.status === "pending" || item.status === "sending") {
+            item.status = "cancelled";
+          }
+        }
+      };
+      const deliveryResultFor = (error = null) => {
+        settleRemaining();
+        return buildDeliveryResult({
+          planId: plan?.planId ?? planId ?? null,
+          routeId: planRouteId ?? null,
+          units: unitResults,
+          error,
+        });
+      };
       const aborted = () => signal?.aborted === true || runSignal?.aborted === true;
       const cancelPendingUnits = async () => {
         if (!journal || !plan || lastStartedIndex >= units.length - 1) return;
@@ -640,6 +632,7 @@ async function deliverUnitPlan({
         sentUnits,
         suppressedAtSegment: index,
         reason,
+        deliveryResult: deliveryResultFor(null),
         ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
         ...extraResult(),
       });
@@ -675,6 +668,14 @@ async function deliverUnitPlan({
           if (preflight) {
             const blocked = preflight(unit, index);
             if (blocked) {
+              const blockedKind =
+                blocked.confirmedNotExecuted === false ? "unknown" : "failed";
+              const blockedError = {
+                code: blocked.reason,
+                confirmedNotExecuted: blockedKind === "failed",
+              };
+              unitResults[index].status = blockedKind;
+              unitResults[index].error = blockedError;
               notify("failed", { failedAtSegment: index, sentSegments, reason: blocked.reason });
               await cancelPendingUnits();
               return {
@@ -683,7 +684,8 @@ async function deliverUnitPlan({
                 sentSegments,
                 sentUnits,
                 reason: blocked.reason,
-                failureKind: blocked.confirmedNotExecuted === false ? "unknown" : "failed",
+                failureKind: blockedKind,
+                deliveryResult: deliveryResultFor(blockedError),
                 ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
                 ...extraResult(),
               };
@@ -699,6 +701,12 @@ async function deliverUnitPlan({
               resourceAllowed = false;
             }
             if (!resourceAllowed) {
+              const mediaError = {
+                code: "untrusted_media",
+                confirmedNotExecuted: true,
+              };
+              unitResults[index].status = "failed";
+              unitResults[index].error = mediaError;
               notify("failed", {
                 failedAtSegment: index,
                 sentSegments,
@@ -712,6 +720,7 @@ async function deliverUnitPlan({
                 sentUnits,
                 reason: "untrusted_media",
                 failureKind: "failed",
+                deliveryResult: deliveryResultFor(mediaError),
                 ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
                 ...extraResult(),
               };
@@ -744,6 +753,12 @@ async function deliverUnitPlan({
               typeof hydrated.dataUrl !== "string" ||
               !hydrated.dataUrl.startsWith(expectedPrefix)
             ) {
+              const hydrateError = {
+                code: "untrusted_media",
+                confirmedNotExecuted: true,
+              };
+              unitResults[index].status = "failed";
+              unitResults[index].error = hydrateError;
               notify("failed", {
                 failedAtSegment: index,
                 sentSegments,
@@ -757,6 +772,7 @@ async function deliverUnitPlan({
                 sentUnits,
                 reason: "untrusted_media",
                 failureKind: "failed",
+                deliveryResult: deliveryResultFor(hydrateError),
                 ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
                 ...extraResult(),
               };
@@ -768,6 +784,7 @@ async function deliverUnitPlan({
             notify("sending");
           }
           let unitId = null;
+          let attemptId = null;
           if (journal) {
             try {
               await ensurePlan();
@@ -776,8 +793,15 @@ async function deliverUnitPlan({
               if (!begun || begun.ok !== true) {
                 throw new Error("投递单元无法进入发送状态");
               }
+              attemptId =
+                typeof begun.value?.attemptId === "string" && begun.value.attemptId
+                  ? begun.value.attemptId
+                  : null;
               lastStartedIndex = index;
             } catch (error) {
+              unitResults[index].unitId = unitId;
+              unitResults[index].status = "failed";
+              unitResults[index].error = error;
               notify("failed", { failedAtSegment: index, sentSegments, error });
               return {
                 status: sentSegments.length ? "partial" : "failed",
@@ -785,18 +809,41 @@ async function deliverUnitPlan({
                 sentSegments,
                 sentUnits,
                 error,
+                deliveryResult: deliveryResultFor(error),
                 ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
                 ...extraResult(),
               };
             }
           }
+          const operationIdentity = resolveOperationIdentity({ unitId, attemptId });
+          unitResults[index].unitId = unitId;
+          unitResults[index].status = "sending";
+          unitResults[index].operation = {
+            requestId: operationIdentity.requestId,
+            attemptId: operationIdentity.attemptId,
+          };
           let receipt = null;
           try {
             // 这里必须 await 平台真实 settle；期间 abort 不改变在途事实。
             // hydrated 只借用本次 adapter 调用，不进入 journal/plan。
-            receipt = await sendUnit(unit, index, { hydrated });
+            receipt = await sendUnit(unit, index, {
+              hydrated,
+              operation: operationIdentity,
+            });
           } catch (error) {
             const confirmedNotExecuted = classifySendFailure(error);
+            unitResults[index].status = confirmedNotExecuted ? "failed" : "unknown";
+            unitResults[index].error = {
+              code:
+                typeof error?.code === "string" && error.code
+                  ? error.code
+                  : "SEND_FAILED",
+              category:
+                typeof error?.category === "string" ? error.category : null,
+              confirmedNotExecuted,
+              message:
+                typeof error?.message === "string" ? error.message.slice(0, 300) : null,
+            };
             if (journal && unitId) {
               try {
                 await journal.recordFailure(unitId, {
@@ -828,6 +875,7 @@ async function deliverUnitPlan({
               sentUnits,
               error,
               failureKind: confirmedNotExecuted ? "failed" : "unknown",
+              deliveryResult: deliveryResultFor(error),
               ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
               ...extraResult(),
             };
@@ -839,6 +887,63 @@ async function deliverUnitPlan({
             String(receiptId).trim() === ""
               ? null
               : String(receiptId);
+          const interactionLike =
+            unit.kind === "poke" ||
+            unit.kind === "reaction" ||
+            unit.kind === "typing" ||
+            unit.kind === "recall";
+          if (
+            requirePlatformMessageId &&
+            !interactionLike &&
+            platformMessageId === null
+          ) {
+            const missingError = Object.assign(
+              new Error("平台回执缺少消息 ID，无法确认投递结果"),
+              {
+                code: "PLATFORM_MESSAGE_ID_MISSING",
+                confirmedNotExecuted: false,
+              },
+            );
+            unitResults[index].status = "unknown";
+            unitResults[index].platformMessageId = null;
+            unitResults[index].error = {
+              code: "PLATFORM_MESSAGE_ID_MISSING",
+              category: null,
+              confirmedNotExecuted: false,
+              message: missingError.message,
+            };
+            if (journal && unitId) {
+              try {
+                await journal.recordFailure(unitId, {
+                  code: "PLATFORM_MESSAGE_ID_MISSING",
+                  confirmedNotExecuted: false,
+                  message: missingError.message,
+                });
+              } catch (recordError) {
+                notify("failed", {
+                  failedAtSegment: index,
+                  sentSegments,
+                  error: recordError,
+                });
+              }
+            }
+            notify("failed", {
+              failedAtSegment: index,
+              sentSegments,
+              error: missingError,
+            });
+            return {
+              status: "unknown",
+              failedAtSegment: index,
+              sentSegments,
+              sentUnits,
+              error: missingError,
+              failureKind: "unknown",
+              deliveryResult: deliveryResultFor(missingError),
+              ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
+              ...extraResult(),
+            };
+          }
           if (journal && unitId) {
             try {
               const recorded = await journal.recordSent(unitId, {
@@ -848,6 +953,9 @@ async function deliverUnitPlan({
                 throw new Error("投递回执保存失败");
               }
             } catch (error) {
+              unitResults[index].status = "unknown";
+              unitResults[index].platformMessageId = platformMessageId;
+              unitResults[index].error = error;
               notify("failed", {
                 failedAtSegment: index,
                 sentSegments,
@@ -860,6 +968,7 @@ async function deliverUnitPlan({
                 sentUnits,
                 error,
                 failureKind: "unknown",
+                deliveryResult: deliveryResultFor(error),
                 ...(plan ? { planId: plan.planId, unitIds: plan.unitIds } : {}),
                 ...extraResult(),
               };
@@ -881,6 +990,10 @@ async function deliverUnitPlan({
             platformMessageId,
             text: unit.kind === "text" ? String(unit.payload.text ?? "") : null,
           };
+          unitResults[index].status = "sent";
+          unitResults[index].platformMessageId = platformMessageId;
+          unitResults[index].text = sentUnit.text;
+          unitResults[index].error = null;
           sentUnits.push(sentUnit);
           sentSegments.push(unit.segment ?? unit);
           await afterUnitSent?.(unit, {
@@ -898,6 +1011,7 @@ async function deliverUnitPlan({
           status: "sent",
           sentSegments,
           sentUnits,
+          deliveryResult: deliveryResultFor(null),
           ...(plan
             ? {
                 planId: plan.planId,
@@ -909,7 +1023,10 @@ async function deliverUnitPlan({
           ...extraResult(),
         };
       } finally {
-        if (!completed) await cancelPendingUnits();
+        if (!completed) {
+          settleRemaining();
+          await cancelPendingUnits();
+        }
       }
     },
   });
@@ -969,6 +1086,7 @@ export async function deliverPlannedReply({
     planId,
     unitDescriptor: DEFAULT_UNIT_DESCRIPTOR,
     preflight,
+    requirePlatformMessageId: false,
   });
 }
 
@@ -1004,6 +1122,7 @@ export async function deliverExpressionPlan({
   unitDescriptor = null,
   verifyResource = null,
   hydrateResource = null,
+  requirePlatformMessageId = true,
 }) {
   const validated = validateExpressionPlan(plan, { event, capabilities });
   if (!validated.ok) {
@@ -1013,6 +1132,11 @@ export async function deliverExpressionPlan({
       sentUnits: [],
       reason: validated.reason,
       skippedUnits: validated.skipped ?? [],
+      deliveryResult: buildDeliveryResult({
+        planId: plan?.planId ?? null,
+        routeId: routeId ?? plan?.routeId ?? null,
+        units: [],
+      }),
     };
   }
   const units = normalizePlanUnits(validated.units);
@@ -1023,6 +1147,11 @@ export async function deliverExpressionPlan({
       sentUnits: [],
       reason: "no_supported_units",
       skippedUnits: validated.skipped ?? [],
+      deliveryResult: buildDeliveryResult({
+        planId: plan?.planId ?? null,
+        routeId: routeId ?? plan?.routeId ?? null,
+        units: [],
+      }),
     };
   }
   const outcome = await deliverUnitPlan({
@@ -1034,7 +1163,11 @@ export async function deliverExpressionPlan({
     delayMs,
     signal,
     sendUnit: (unit, _index, extra) =>
-      send(event, replyForUnit(reply, unit.planUnit, extra?.hydrated)),
+      send(
+        event,
+        replyForUnit(reply, unit.planUnit, extra?.hydrated),
+        extra?.operation ?? null,
+      ),
     isAllowed,
     verifyAllowed,
     pauseBetween,
@@ -1084,6 +1217,7 @@ export async function deliverExpressionPlan({
     },
     verifyResource,
     hydrateResource,
+    requirePlatformMessageId,
     extraResult: () => ({
       expressionPlanId: plan.planId,
       skippedUnits: validated.skipped ?? [],

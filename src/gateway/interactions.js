@@ -18,7 +18,12 @@ import {
 } from "../core/conversation.js";
 import { canInteractEvent } from "../hub/runtime-policy.js";
 import { capabilityAllows } from "../adapters/interaction-capabilities.js";
-import { classifySendFailure } from "./delivery.js";
+import {
+  gatewayInteractionOperation,
+  gatewayOperationError,
+  resolveOperationIdentity,
+} from "./operations.js";
+import { buildDeliveryResult, classifySendFailure } from "./result.js";
 
 export const REACTION_COOLDOWN_MS = 10 * 60 * 1_000;
 export const POKE_COOLDOWN_MS = 60 * 1_000;
@@ -182,25 +187,66 @@ export function createLocalInteractionService({
         return { status: "skipped", reason: "source_not_current" };
       }
 
+      const deliveryResultFor = (unitStatus, error = null, platformMessageId = null) =>
+        buildDeliveryResult({
+          planId: created.value.planId,
+          routeId,
+          units: [
+            {
+              unitId,
+              ordinal: unit.index ?? 0,
+              kind: unit.kind,
+              status: unitStatus,
+              platformMessageId,
+              error,
+            },
+          ],
+          error,
+        });
+      const operation = resolveOperationIdentity({
+        unitId,
+        attemptId:
+          typeof begun.value?.attemptId === "string" ? begun.value.attemptId : null,
+      });
       try {
-        await invoke(signal);
+        const execution = await invoke({ signal, operation });
+        if (execution?.result && execution.result.status !== "sent") {
+          throw gatewayOperationError(execution.result);
+        }
         const recorded = await journal.recordSent(unitId, { platformMessageId: null });
         if (!recorded.ok) {
-          return { status: "unknown", unitId, planId: created.value.planId, code: recorded.code };
+          return {
+            status: "unknown",
+            unitId,
+            planId: created.value.planId,
+            code: recorded.code,
+            deliveryResult: deliveryResultFor("unknown", {
+              code: recorded.code ?? "RECEIPT_SAVE_FAILED",
+              confirmedNotExecuted: false,
+            }),
+          };
         }
-        return { status: "sent", unitId, planId: created.value.planId };
+        const platformMessageId = execution?.result?.platformId ?? null;
+        return {
+          status: "sent",
+          unitId,
+          planId: created.value.planId,
+          deliveryResult: deliveryResultFor("sent", null, platformMessageId),
+        };
       } catch (error) {
         const confirmedNotExecuted = classifySendFailure(error);
         const recorded = await journal.recordFailure(unitId, {
           code: error?.code ?? "INTERACTION_FAILED",
           confirmedNotExecuted,
         });
+        const unitStatus = confirmedNotExecuted ? "failed" : "unknown";
         return {
-          status: confirmedNotExecuted ? "failed" : "unknown",
+          status: unitStatus,
           unitId,
           planId: created.value.planId,
           code: error?.code ?? null,
           recorded: recorded.ok === true,
+          deliveryResult: deliveryResultFor(unitStatus, error),
         };
       }
     };
@@ -314,7 +360,14 @@ export function createLocalInteractionService({
       planId: `local_poke_${hashId(`${routeId}:${eventId}`)}`,
       unit,
       dedupeKey: `interaction:poke:${eventId}`,
-      invoke: async () => adapter.poke(event, senderId),
+      invoke: ({ operation }) =>
+        gatewayInteractionOperation({
+          adapter,
+          event,
+          op: "poke.send",
+          payload: { userId: senderId },
+          identity: operation,
+        }),
     });
   }
 
@@ -374,7 +427,14 @@ export function createLocalInteractionService({
       planId: `local_reaction_${hashId(`${routeId}:${messageId}:${emojiId}`)}`,
       unit,
       dedupeKey: `interaction:reaction:${eventId}`,
-      invoke: async () => adapter.react(event, messageId, emojiId),
+      invoke: ({ operation }) =>
+        gatewayInteractionOperation({
+          adapter,
+          event,
+          op: "reaction.send",
+          payload: { messageId, emojiId },
+          identity: operation,
+        }),
     });
   }
 

@@ -32,6 +32,7 @@ import { maxUnitsFor } from "./gateway/expression-plan.js";
 import { createCorrectionCoordinator } from "./gateway/correction.js";
 import { appendDeliveredCorrection } from "./gateway/commit.js";
 import { createLocalInteractionService } from "./gateway/interactions.js";
+import { sendGatewayReply } from "./gateway/operations.js";
 import {
   createMessageSentHandler,
   createSentMessageRegistry,
@@ -425,8 +426,13 @@ export function createLegacyReplyFlow({
         sourceEventIds: journal ? eventSourceIds(event) : null,
         inputVersion,
         accessVersion,
-        send: (target, segmentReplyPayload) =>
-          adapter.send(target, segmentReplyPayload),
+        send: (target, segmentReplyPayload, operation = {}) =>
+          sendGatewayReply({
+            adapter,
+            event,
+            reply: segmentReplyPayload,
+            identity: operation,
+          }),
         isAllowed: checkAllowed,
         verifyAllowed: (index) => verifyAllowedForUnit(index, null),
         pauseBetween: (segmentIndex) =>
@@ -472,7 +478,13 @@ export function createLegacyReplyFlow({
         sourceEventIds: journal ? eventSourceIds(event) : null,
         inputVersion,
         accessVersion,
-        send: (target, unitReply) => adapter.send(target, unitReply),
+        send: (target, unitReply, operation = {}) =>
+          sendGatewayReply({
+            adapter,
+            event,
+            reply: unitReply,
+            identity: operation,
+          }),
         isAllowed: checkAllowed,
         verifyAllowed: (index, unit) => verifyAllowedForUnit(index, unit),
         pauseBetween: (index, unit) => sleep(delayForUnit(unit), signal),
@@ -650,7 +662,13 @@ export function createLegacyReplyFlow({
       capabilities,
       delayMs,
       signal,
-      send: (target, unitReply) => adapter.send(target, unitReply),
+      send: (target, unitReply, operation = {}) =>
+        sendGatewayReply({
+          adapter,
+          event,
+          reply: unitReply,
+          identity: operation,
+        }),
       isAllowed: checkAllowed,
       verifyAllowed,
       pauseBetween: async (index, unit) => {

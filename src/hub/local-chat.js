@@ -204,6 +204,7 @@ export class LocalChatService {
         plan,
         capabilities: deliveryCapabilities("local"),
         delayMs: 0,
+        requirePlatformMessageId: false,
         send: async (target, unitReply) => {
           const wire = { text: unitReply.text };
           if (Array.isArray(unitReply.faces) && unitReply.faces.length) {

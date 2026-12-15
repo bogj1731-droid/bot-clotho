@@ -19,7 +19,12 @@ import { sourceKey } from "../sources/keys.js";
 import {
   buildExpressionPlan,
 } from "./expression-plan.js";
-import { classifySendFailure } from "./delivery.js";
+import {
+  gatewayInteractionOperation,
+  gatewayOperationError,
+  resolveOperationIdentity,
+} from "./operations.js";
+import { classifySendFailure } from "./result.js";
 import { revertTypo } from "./typo.js";
 
 function isRecord(value) {
@@ -244,14 +249,24 @@ export class CorrectionCoordinator {
       // 真实撤回可能比任何本地预算都慢：这里只等 adapter transport 自己
       // 的 settle/超时，不用外层 Promise.race 提前把“仍在途”伪称 unknown，
       // 也绝不因本地计时先删 pending 而丢掉晚到的真实回执。
-      try {
-        await adapter.recall(event, sentUnit.platformMessageId);
+      const execution = await gatewayInteractionOperation({
+        adapter,
+        event,
+        op: "message.recall",
+        payload: { messageId: sentUnit.platformMessageId },
+        identity: resolveOperationIdentity({
+          unitId: sentUnit.unitId,
+          attemptId: `recall_${entryId}`,
+        }),
+      });
+      if (execution.result.status === "sent") {
         recallStatus = "recall_succeeded";
-      } catch (error) {
+      } else {
+        const error = gatewayOperationError(execution.result);
         recallStatus = classifySendFailure(error) === true
           ? "recall_failed"
           : "recall_unknown";
-        recallCode = error?.code ?? "RECALL_FAILED";
+        recallCode = error.code ?? "RECALL_FAILED";
       }
     } finally {
       this.#pending.delete(entryId);

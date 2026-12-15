@@ -246,7 +246,7 @@ test("route 未登记时绑定先幂等登记最小 route 并落脱敏计划", a
     const adapter = {
       async send(event, reply) {
         sent.push(reply.text);
-        return { status: "sent" };
+        return { status: "sent", message_id: "binding-3-msg" };
       },
     };
     const router = new BindingCommandRouter({

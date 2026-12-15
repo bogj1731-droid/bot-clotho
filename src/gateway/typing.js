@@ -1,4 +1,5 @@
 import { conversationDeliveryKey } from "./delivery.js";
+import { setGatewayTyping } from "./operations.js";
 
 const DEFAULT_REFRESH_MS = 3_000;
 const DEFAULT_BACKOFF_MS = 60_000;
@@ -28,8 +29,8 @@ export class TypingIndicator {
     now = Date.now,
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
-    if (!adapter || typeof adapter.setInputStatus !== "function") {
-      throw new TypeError("adapter.setInputStatus 必须是函数");
+    if (!adapter || typeof adapter !== "object") {
+      throw new TypeError("adapter 必须是对象");
     }
     if (typeof timers.setInterval !== "function" || typeof timers.clearInterval !== "function") {
       throw new TypeError("timers 必须提供 setInterval/clearInterval");
@@ -107,18 +108,24 @@ export class TypingIndicator {
     const now = this.now();
     if (entry.retryAt > now) return;
     Promise.resolve()
-      .then(() => this.adapter.setInputStatus(entry.event))
+      .then(() => setGatewayTyping({ adapter: this.adapter, event: entry.event }))
+      .then((execution) => {
+        const result = execution?.result;
+        if (!result || result.status === "sent") return;
+        this._backoff(entry, result.reason ?? result.status);
+      })
       .catch((error) => {
-        entry.retryAt = this.now() + this.backoffMs;
-        try {
-          this.logger?.debug?.(
-            "typing indicator failed",
-            String(error?.message ?? error),
-          );
-        } catch {
-          // Logging must not affect delivery.
-        }
+        this._backoff(entry, error?.message ?? error);
       });
+  }
+
+  _backoff(entry, reason) {
+    entry.retryAt = this.now() + this.backoffMs;
+    try {
+      this.logger?.debug?.("typing indicator failed", String(reason));
+    } catch {
+      // Logging must not affect delivery.
+    }
   }
 
   _stop(key, entry) {
