@@ -18,6 +18,7 @@ import {
   configPresets,
 } from "./console/settings.js";
 import { createConsoleView } from "./console/view.js";
+import { normalizeConsoleScopes, requiredScopeForRoute } from "./console/permissions.js";
 import { listBridgeModules } from "./bridges/registry.js";
 import { BRIDGE_API_PREFIX, createBridgeRoutes } from "./server/bridge-routes.js";
 import {
@@ -605,6 +606,12 @@ export function createWebServer({
   profileService = null,
   memoryCompat = null,
   profileCompat = null,
+  // 11-ConsoleRestore：受限控制台 scope 注入；缺省（undefined/null）默认全部 scope。
+  consoleScopes = undefined,
+  // 11-ConsoleRestore：只读任务候选视图来源（CandidateService）；缺省时新路由诚实 503。
+  candidateService = null,
+  // 11-ConsoleRestore：扩展能力/降级只读视图来源；缺省时新路由诚实 503。
+  extensionCapabilities = null,
   // Clotho v2：仅当 bridges.controlPlane === "modules" 时挂载新模块管理路由。
   bridgeModuleManager = null,
   // Clotho v2：CutoverService 由 index 在备份 manager 可用后装配；缺省返回 503。
@@ -620,6 +627,7 @@ export function createWebServer({
   if (typeof saveConfig !== "function") throw new TypeError("saveConfig is required");
   if (!store) throw new TypeError("store is required");
   if (!engine || typeof engine.handle !== "function") throw new TypeError("engine is required");
+  const allowedConsoleScopes = normalizeConsoleScopes(consoleScopes);
   // 旧测试/注入式 store 没有 SqliteStorage 时使用显式兼容适配；生产由 index 注入 MemoryService。
   const memoryOps = memoryService ?? createLegacyStoreMemoryService(store);
   if (
@@ -990,6 +998,193 @@ export function createWebServer({
     }
   };
 
+  const requireMemoryOperation = (name) => {
+    if (!memoryOps || typeof memoryOps[name] !== "function") {
+      throw new RequestError(503, "记忆服务不可用", "MEMORY_UNAVAILABLE");
+    }
+  };
+
+  const memoryKeyFromQuery = (
+    requestUrl,
+    config,
+    { allowScopeKey = false, fallbackOwner = true } = {},
+  ) => {
+    const raw =
+      requestUrl.searchParams.get("key") ??
+      (allowScopeKey ? requestUrl.searchParams.get("scopeKey") : null);
+    if (raw === null || raw === "") {
+      if (fallbackOwner) return ownerMemoryKey(config);
+      throw new RequestError(400, "记忆范围无效", "VALIDATION_ERROR");
+    }
+    return parseMemoryKey(raw, config);
+  };
+
+  const memoryReadPayload = async (
+    requestUrl,
+    { allowScopeKey = false, allowLimit = false } = {},
+  ) => {
+    const config = await getConfig();
+    const key = memoryKeyFromQuery(requestUrl, config, { allowScopeKey });
+    const storedScopes =
+      typeof store.memoryScopes === "function" ? await store.memoryScopes() : [];
+    if (key !== ownerMemoryKey(config) && !storedScopes.includes(key)) {
+      throw new RequestError(404, "记忆范围不存在", "MEMORY_SCOPE_NOT_FOUND");
+    }
+    let limit = null;
+    if (allowLimit) {
+      const raw = requestUrl.searchParams.get("limit");
+      if (raw !== null && raw !== "") {
+        if (!/^\d+$/.test(raw)) {
+          throw new RequestError(400, "limit 必须是正整数", "VALIDATION_ERROR");
+        }
+        limit = Number(raw);
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+          throw new RequestError(400, "limit 必须是 1..1000 的整数", "VALIDATION_ERROR");
+        }
+      }
+    }
+    requireMemoryOperation("read");
+    const access = consoleMemoryAccess();
+    const [listed, scopes] = await Promise.all([
+      memoryOps.read(access, { keys: [key], limit, includeCandidate: true }),
+      memoryScopesWithMeta(store, memoryOps, access, config),
+    ]);
+    const memories = Array.isArray(listed.items) ? listed.items : [];
+    const scope = parseMemoryScopeKey(key);
+    return {
+      memories,
+      owner: OWNER_ID,
+      key,
+      scope: { ...scope, label: memoryScopeLabel(scope) },
+      scopes,
+      count: memories.length,
+      enabled: config.memory?.enabled !== false,
+      autoExtract: config.memory?.autoExtract !== false,
+      minImportance: config.memory?.minImportance ?? 7,
+      maxPerKey: config.memory?.maxPerKey ?? 50,
+      maxInjected: config.memory?.maxInjected ?? 10,
+    };
+  };
+
+  const memoryWritePayload = async (req) => {
+    const body = await readJsonBody(req);
+    if (!plainObject(body)) {
+      throw new RequestError(400, "记忆格式错误", "VALIDATION_ERROR");
+    }
+    const config = await getConfig();
+    const key = parseMemoryKey(body.key, config);
+    const text = requiredText(body.text, "记忆", 2000);
+    const type = body.type ?? "fact";
+    if (typeof type !== "string" || !MEMORY_TYPE_SET.has(type)) {
+      throw new RequestError(400, "记忆类型无效", "VALIDATION_ERROR");
+    }
+    const importance = body.importance ?? 8;
+    if (!Number.isInteger(importance) || importance < 1 || importance > 10) {
+      throw new RequestError(400, "记忆重要度必须是 1..10 的整数", "VALIDATION_ERROR");
+    }
+    requireMemoryOperation("apply");
+    const access = consoleMemoryAccess();
+    const result = await memoryOps.apply(access, {
+      opId:
+        typeof body.opId === "string" && body.opId
+          ? body.opId
+          : `console:memory:${randomUUID()}`,
+      key,
+      memory: { content: text, type, importance, source: "manual" },
+      maxPerScope: config.memory?.maxPerKey ?? 50,
+    });
+    if (result.status !== "applied" && result.status !== "candidate") {
+      throw new RequestError(
+        result.status === "conflict" ? 409 : 400,
+        "记忆写入被拒绝",
+        "MEMORY_WRITE_REJECTED",
+      );
+    }
+    const memory = {
+      id: result.memoryId,
+      memoryId: result.memoryId,
+      key,
+      text,
+      type,
+      importance,
+      source: "manual",
+      status: result.status === "applied" ? "confirmed" : "candidate",
+      revision: result.revision ?? null,
+      version: result.revision ?? null,
+    };
+    return { key, memory };
+  };
+
+  const memoryClearPayload = async (
+    requestUrl,
+    { allowScopeKey = false } = {},
+  ) => {
+    const config = await getConfig();
+    const key = memoryKeyFromQuery(requestUrl, config, { allowScopeKey });
+    if (!memoryOps || typeof memoryOps.clear !== "function") {
+      throw new RequestError(503, "记忆清空功能不可用", "MEMORY_UNAVAILABLE");
+    }
+    const access = consoleMemoryAccess();
+    const cleared = await memoryOps.clear(access, {
+      opId: `console:clear:${randomUUID()}`,
+      key,
+      reason: "clear",
+    });
+    if (cleared.status !== "applied") {
+      throw new RequestError(
+        cleared.status === "conflict" ? 409 : 400,
+        "记忆清空被拒绝",
+        "MEMORY_CLEAR_REJECTED",
+      );
+    }
+    const removed = Number(cleared.removedCount) || 0;
+    const scope = parseMemoryScopeKey(key);
+    if (userUnderstanding && typeof userUnderstanding.clearUser === "function") {
+      for (const event of understandingEventsForMemoryScope(scope, config)) {
+        await userUnderstanding.clearUser(event);
+      }
+    }
+    return { key, removed };
+  };
+
+  const memoryForgetPayload = async (
+    id,
+    requestUrl,
+    { allowScopeKey = false } = {},
+  ) => {
+    const config = await getConfig();
+    const key = memoryKeyFromQuery(requestUrl, config, { allowScopeKey });
+    requireMemoryOperation("forget");
+    const access = consoleMemoryAccess();
+    const result = await memoryOps.forget(access, {
+      opId: `console:forget:${randomUUID()}`,
+      memoryId: id,
+      key,
+      reason: "forget",
+    });
+    const removed = result.status === "applied" || result.removed === true;
+    return { removed, key };
+  };
+
+  const requireProfileService = (method) => {
+    if (!profileService || typeof profileService[method] !== "function") {
+      throw new RequestError(
+        503,
+        "画像服务不可用：服务端未装配 ProfileService",
+        "PROFILE_UNAVAILABLE",
+      );
+    }
+    return profileService;
+  };
+
+  const decodeMemoryId = (segment) => {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      throw new RequestError(400, "记忆 ID 无效", "VALIDATION_ERROR");
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
       const requestUrl = new URL(req.url, "http://127.0.0.1");
@@ -1001,6 +1196,14 @@ export function createWebServer({
       assertRequestBoundary(req);
       requireBearer(req, token);
       const route = requestUrl.pathname;
+      const requiredScope = requiredScopeForRoute(req.method, route);
+      if (!allowedConsoleScopes.has(requiredScope)) {
+        throw new RequestError(
+          403,
+          "当前控制台令牌不具备该操作权限",
+          "FORBIDDEN_SCOPE",
+        );
+      }
       if (
         route === CUTOVER_API_PREFIX ||
         route.startsWith(`${CUTOVER_API_PREFIX}/`)
@@ -1540,6 +1743,180 @@ export function createWebServer({
         return;
       }
 
+      if (route === "/api/console/memory") {
+        if (req.method === "GET") {
+          const payload = await memoryReadPayload(requestUrl, {
+            allowScopeKey: true,
+            allowLimit: true,
+          });
+          sendJson(res, 200, payload);
+          return;
+        }
+        if (req.method === "POST") {
+          const payload = await memoryWritePayload(req);
+          sendJson(res, 201, { ok: true, ...payload });
+          return;
+        }
+        if (req.method === "DELETE") {
+          const memoryId =
+            requestUrl.searchParams.get("memoryId") ??
+            requestUrl.searchParams.get("id");
+          if (memoryId !== null && memoryId !== "") {
+            const { removed, key } = await memoryForgetPayload(
+              memoryId,
+              requestUrl,
+              { allowScopeKey: true },
+            );
+            sendJson(
+              res,
+              removed ? 200 : 404,
+              removed
+                ? { ok: true, key }
+                : { error: "记忆不存在", code: "MEMORY_NOT_FOUND" },
+            );
+            return;
+          }
+          const payload = await memoryClearPayload(requestUrl, {
+            allowScopeKey: true,
+          });
+          sendJson(res, 200, { ok: true, ...payload });
+          return;
+        }
+        requireMethod(req, "GET");
+      }
+
+      const consoleMemoryMatch = /^\/api\/console\/memory\/([^/]+)$/.exec(route);
+      if (consoleMemoryMatch) {
+        requireMethod(req, "DELETE");
+        const id = decodePathSegment(consoleMemoryMatch[1]);
+        const { removed, key } = await memoryForgetPayload(id, requestUrl, {
+          allowScopeKey: true,
+        });
+        sendJson(
+          res,
+          removed ? 200 : 404,
+          removed
+            ? { ok: true, key }
+            : { error: "记忆不存在", code: "MEMORY_NOT_FOUND" },
+        );
+        return;
+      }
+
+      if (route === "/api/console/profiles") {
+        requireMethod(req, "GET");
+        const service = requireProfileService("view");
+        const subjectKey = (
+          requestUrl.searchParams.get("subjectKey") ?? ""
+        ).trim();
+        if (!subjectKey) {
+          throw new RequestError(
+            400,
+            "subjectKey 不能为空",
+            "VALIDATION_ERROR",
+          );
+        }
+        const input = { subjectKey };
+        for (const name of ["scenario", "query", "personaId"]) {
+          const value = requestUrl.searchParams.get(name);
+          if (value !== null) input[name] = value;
+        }
+        for (const name of ["charBudget", "limit"]) {
+          const raw = requestUrl.searchParams.get(name);
+          if (raw === null || raw === "") continue;
+          if (!/^\d+$/.test(raw)) {
+            throw new RequestError(
+              400,
+              `${name} 必须是正整数`,
+              "VALIDATION_ERROR",
+            );
+          }
+          const number = Number(raw);
+          if (!Number.isSafeInteger(number) || number < 1) {
+            throw new RequestError(
+              400,
+              `${name} 必须是正整数`,
+              "VALIDATION_ERROR",
+            );
+          }
+          input[name] = number;
+        }
+        const kinds = requestUrl.searchParams
+          .getAll("kinds")
+          .flatMap((value) => value.split(","))
+          .map((value) => value.trim())
+          .filter(Boolean);
+        if (kinds.length) input.kinds = kinds;
+        const access = consoleMemoryAccess();
+        const view = await service.view(access, input);
+        sendJson(res, 200, { ok: true, ...view });
+        return;
+      }
+
+      const consoleProfileMatch =
+        /^\/api\/console\/profiles\/([^/]+)\/(history|explain)$/.exec(route);
+      if (consoleProfileMatch) {
+        requireMethod(req, "GET");
+        const fieldId = decodePathSegment(consoleProfileMatch[1]);
+        const action = consoleProfileMatch[2];
+        const service = requireProfileService(action);
+        const access = consoleMemoryAccess();
+        const result = await service[action](access, { fieldId });
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      if (route === "/api/console/persona") {
+        requireMethod(req, "GET");
+        try {
+          sendJson(res, 200, await consoleView.effectivePersona());
+        } catch (error) {
+          throw toRequestError(error);
+        }
+        return;
+      }
+
+      if (route === "/api/console/tasks") {
+        requireMethod(req, "GET");
+        if (!candidateService || typeof candidateService.viewAll !== "function") {
+          throw new RequestError(
+            503,
+            "任务只读视图不可用：服务端未装配 CandidateService",
+            "CANDIDATE_UNAVAILABLE",
+          );
+        }
+        const view = await candidateService.viewAll();
+        sendJson(
+          res,
+          200,
+          plainObject(view) ? { ok: true, ...view } : { ok: true, value: view },
+        );
+        return;
+      }
+
+      if (route === "/api/console/extensions") {
+        requireMethod(req, "GET");
+        if (
+          !extensionCapabilities ||
+          typeof extensionCapabilities.list !== "function"
+        ) {
+          throw new RequestError(
+            503,
+            "扩展能力视图不可用：服务端未装配 ExtensionCapabilities",
+            "EXTENSION_UNAVAILABLE",
+          );
+        }
+        const extensions = await extensionCapabilities.list();
+        if (!Array.isArray(extensions)) {
+          throw new RequestError(
+            503,
+            "扩展能力服务返回结果无效",
+            "EXTENSION_UNAVAILABLE",
+          );
+        }
+        sendJson(res, 200, { ok: true, extensions });
+        return;
+      }
+
       if (route === "/api/console" && req.method === "GET") {
         sendJson(res, 200, { ok: true, sections: await consoleView.sections() });
         return;
@@ -1703,131 +2080,27 @@ export function createWebServer({
       }
 
       if (route === "/api/memories" && req.method === "GET") {
-        const config = await getConfig();
-        const requested = requestUrl.searchParams.get("key");
-        const key = requested ? parseMemoryKey(requested, config) : ownerMemoryKey(config);
-        const storedScopes =
-          typeof store.memoryScopes === "function" ? await store.memoryScopes() : [];
-        if (key !== ownerMemoryKey(config) && !storedScopes.includes(key)) {
-          throw new RequestError(404, "记忆范围不存在", "MEMORY_SCOPE_NOT_FOUND");
-        }
-        const access = consoleMemoryAccess();
-        const [listed, scopes] = await Promise.all([
-          memoryOps.read(access, { keys: [key], limit: null, includeCandidate: true }),
-          memoryScopesWithMeta(store, memoryOps, access, config),
-        ]);
-        const memories = Array.isArray(listed.items) ? listed.items : [];
-        const scope = parseMemoryScopeKey(key);
-        sendJson(res, 200, {
-          memories,
-          owner: OWNER_ID,
-          key,
-          scope: { ...scope, label: memoryScopeLabel(scope) },
-          scopes,
-          count: memories.length,
-          enabled: config.memory?.enabled !== false,
-          autoExtract: config.memory?.autoExtract !== false,
-          minImportance: config.memory?.minImportance ?? 7,
-          maxPerKey: config.memory?.maxPerKey ?? 50,
-          maxInjected: config.memory?.maxInjected ?? 10,
-        });
+        sendJson(res, 200, await memoryReadPayload(requestUrl));
         return;
       }
 
       if (route === "/api/memories" && req.method === "POST") {
-        const body = await readJsonBody(req);
-        if (!plainObject(body)) {
-          throw new RequestError(400, "记忆格式错误", "VALIDATION_ERROR");
-        }
-        const config = await getConfig();
-        const key = parseMemoryKey(body.key, config);
-        const text = requiredText(body.text, "记忆", 2000);
-        const type = body.type ?? "fact";
-        if (typeof type !== "string" || !MEMORY_TYPE_SET.has(type)) {
-          throw new RequestError(400, "记忆类型无效", "VALIDATION_ERROR");
-        }
-        const importance = body.importance ?? 8;
-        if (!Number.isInteger(importance) || importance < 1 || importance > 10) {
-          throw new RequestError(400, "记忆重要度必须是 1..10 的整数", "VALIDATION_ERROR");
-        }
-        const access = consoleMemoryAccess();
-        const result = await memoryOps.apply(access, {
-          opId: typeof body.opId === "string" && body.opId ? body.opId : `console:memory:${randomUUID()}`,
-          key,
-          memory: { content: text, type, importance, source: "manual" },
-          maxPerScope: config.memory?.maxPerKey ?? 50,
-        });
-        if (result.status !== "applied" && result.status !== "candidate") {
-          throw new RequestError(
-            result.status === "conflict" ? 409 : 400,
-            "记忆写入被拒绝",
-            "MEMORY_WRITE_REJECTED",
-          );
-        }
-        const memory = {
-          id: result.memoryId,
-          memoryId: result.memoryId,
-          key,
-          text,
-          type,
-          importance,
-          source: "manual",
-          status: result.status === "applied" ? "confirmed" : "candidate",
-          revision: result.revision ?? null,
-          version: result.revision ?? null,
-        };
-        sendJson(res, 201, { ok: true, key, memory });
+        sendJson(res, 201, { ok: true, ...(await memoryWritePayload(req)) });
         return;
       }
 
       if (route === "/api/memories" && req.method === "DELETE") {
-        const config = await getConfig();
-        const key = parseMemoryKey(requestUrl.searchParams.get("key"), config);
-        if (!memoryOps || typeof memoryOps.clear !== "function") {
-          throw new RequestError(503, "记忆清空功能不可用", "MEMORY_UNAVAILABLE");
-        }
-        const access = consoleMemoryAccess();
-        const cleared = await memoryOps.clear(access, {
-          opId: `console:clear:${randomUUID()}`,
-          key,
-          reason: "clear",
+        sendJson(res, 200, {
+          ok: true,
+          ...(await memoryClearPayload(requestUrl)),
         });
-        if (cleared.status !== "applied") {
-          throw new RequestError(
-            cleared.status === "conflict" ? 409 : 400,
-            "记忆清空被拒绝",
-            "MEMORY_CLEAR_REJECTED",
-          );
-        }
-        const removed = Number(cleared.removedCount) || 0;
-        const scope = parseMemoryScopeKey(key);
-        if (userUnderstanding && typeof userUnderstanding.clearUser === "function") {
-          for (const event of understandingEventsForMemoryScope(scope, config)) {
-            await userUnderstanding.clearUser(event);
-          }
-        }
-        sendJson(res, 200, { ok: true, key, removed });
         return;
       }
 
       const memoryMatch = /^\/api\/memories\/([^/]+)$/.exec(route);
       if (memoryMatch && req.method === "DELETE") {
-        let id;
-        try {
-          id = decodeURIComponent(memoryMatch[1]);
-        } catch {
-          throw new RequestError(400, "记忆 ID 无效", "VALIDATION_ERROR");
-        }
-        const config = await getConfig();
-        const key = parseMemoryKey(requestUrl.searchParams.get("key"), config);
-        const access = consoleMemoryAccess();
-        const result = await memoryOps.forget(access, {
-          opId: `console:forget:${randomUUID()}`,
-          memoryId: id,
-          key,
-          reason: "forget",
-        });
-        const removed = result.status === "applied" || result.removed === true;
+        const id = decodeMemoryId(memoryMatch[1]);
+        const { removed, key } = await memoryForgetPayload(id, requestUrl);
         sendJson(
           res,
           removed ? 200 : 404,

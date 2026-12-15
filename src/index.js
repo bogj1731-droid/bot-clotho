@@ -3983,6 +3983,8 @@ async function main() {
       profileService,
       memoryCompat,
       profileCompat,
+      candidateService,
+      extensionCapabilities,
       reconnect,
       configChanged: onConfigChanged,
       governance: { hub, identity, lists, binding, friendRequests, sources, gate },

@@ -1,6 +1,6 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2）
 
-本次只完成 `11-ConsoleRestore` 的最小安全集成切片，不代表 11 阶段全量完成。
+本文件记录 `11-ConsoleRestore` 已落盘的后端切片，不代表 11 阶段全量完成。
 
 ## 已实现
 
@@ -9,15 +9,44 @@
 - 配置映射：`providers.httpRestoreEnabled` 为 getter，读取当前生效配置的 `backup.httpRestoreEnabled === true`；缺省或非 `true` 一律关闭。`previewMigration` 未接入，保留 `MIGRATION_PREVIEW_UNAVAILABLE` 的如实返回。
 - 路由：`createWebServer` 接受可选 `cutoverService`，存在时用现有 `assertRequestBoundary` + `requireBearer` 作为 `authorize(req)`，复用现有 JSON 读取/大小限制与脱敏 `sendJson`，在 `/api/cutover` 前缀上先于其它 API 匹配调用 `createCutoverRoutes`。无服务时返回 `503` JSON（`CUTOVER_UNAVAILABLE`）。
 - 安全默认值：`POST /api/cutover/restore` 在 `httpRestoreEnabled` 非 `true` 时由路由返回 `403 RESTORE_HTTP_DISABLED`，不会执行恢复。未修改 `src/server/cutover-routes.js`，未放宽 `authorize`、恢复门或切根门。
-- 兼容性：`/api/backups`、`/api/backup*`、`/api/restore/validate`、旧内联 `/api/bridges`、`/api/memories`、`/api/pause` 以及 `bridgeModuleManager` 路由逻辑均未改动。
+- 兼容性：`/api/backups`、`/api/backup*`、`/api/restore/validate`、旧内联 `/api/bridges`、`/api/memories`、`/api/pause` 以及 `bridgeModuleManager` 路由逻辑保持可用；T13 起这些入口统一经过控制台 scope 门，`/api/memories` 与 `/api/console/memory` 复用同一组 memory helper（默认 `createLegacyStoreMemoryService` 适配时才落到旧 Store 方法）。
+
+## T13 / T13-R2：统一控制台权限层与受控端点
+
+### 权限层
+
+- 新文件 `src/console/permissions.js` 定义控制台 scope：`config:read/write`、`console:read`、`ledger:read`、`memory:read/write`、`profile:read/write`、`persona:read/publish`、`bridge:read/manage`、`task:read/cancel`、`extension:read/manage`、`debug:manage`、`backup:read/create/upload`、`restore:validate/execute`、`cutover:read/write`，以及既有可能的 `governance:read/write`、`sticker:read/manage`、`qzone:read/manage`、`reconnect:manage`。
+- `normalizeConsoleScopes(value)`：未注入 `consoleScopes` 时默认全部 scope（兼容旧单令牌部署）；显式数组/Set 只授权列出的已知 scope，未知名称抛 `TypeError` 拒绝启动，避免拼写错误静默提权。
+- `createWebServer` 在 `/api` 请求中先执行 Host/Origin 边界校验与 Bearer 校验（失败 `401 UNAUTHORIZED` / `403 BAD_HOST` / `403 BAD_ORIGIN`），再调用 `requiredScopeForRoute(method, pathname)`，在任何正文读取、服务调用与 Store 访问之前检查 scope；缺失时返回 `403 { ok: false, error: "当前控制台令牌不具备该操作权限", code: "FORBIDDEN_SCOPE" }`，不泄露资源是否存在。未映射的 `/api` 路由按 `console:read` 保守处理。
+
+### 新增/统一端点与 scope
+
+- 记忆：`GET/POST/DELETE /api/console/memory`、`DELETE /api/console/memory/:id`；读取 `memory:read`，写入/删除 `memory:write`。经 `memoryOps`（注入的 `memoryService`，否则 `createLegacyStoreMemoryService(store)`）调用 `read/apply/clear/forget`，新路由不直接读写 Store；错误码：`MEMORY_UNAVAILABLE`(503)、`MEMORY_WRITE_REJECTED`(409 冲突/400 无效)、`MEMORY_CLEAR_REJECTED`(409/400)、`MEMORY_SCOPE_NOT_FOUND`(404)、`MEMORY_NOT_FOUND`(404)。
+- 画像：`GET /api/console/profiles` 与 `GET /api/console/profiles/:fieldId/(history|explain)`，`profile:read`。只读调用 `profileService.view/history/explain`；缺服务 `PROFILE_UNAVAILABLE`(503)；`subjectKey` 缺失/空白、`limit`/`charBudget` 非正整数返回 400 `VALIDATION_ERROR`；`kinds` 支持逗号与重复参数。
+- 人格：`GET /api/console/persona`（`persona:read`，复用 `consoleView.effectivePersona()`）；原 `/api/console/persona/effective` 保持 `console:read`。
+- 任务：`GET /api/console/tasks`（`task:read`），只调用 `candidateService.viewAll()`，不暴露执行/取消写操作；缺服务 `CANDIDATE_UNAVAILABLE`(503)。
+- 扩展：`GET /api/console/extensions`（`extension:read`），只调用 `extensionCapabilities.list()`；缺服务或返回非数组 `EXTENSION_UNAVAILABLE`(503)。
+- 配置/备份/校验：`GET/PATCH /api/settings`（`config:read/write`；PATCH 保留 `expectedVersion` CAS 与 `DEBUG_CONFIG_LOCKED` / `RESERVED_FIELD` / `VERSION_CONFLICT` / `VALIDATION_ERROR`）、`GET /api/backups`（`backup:read`）、`POST /api/backup`（`backup:create`）、`POST /api/backup/uploads`（`backup:upload`）、`POST /api/restore/validate`（`restore:validate`，仅校验不恢复）。
+- 切换/恢复：`/api/cutover/status` `cutover:read`；`/api/cutover/backup` GET `backup:read` / POST `backup:create`；`/api/cutover/backup/validate` `restore:validate`；`/api/cutover/restore` `restore:execute`，默认 `httpRestoreEnabled=false` 时仍返回 `403 RESTORE_HTTP_DISABLED`（且不调用 `restoreToNewTarget`）；`preview-migration`/`switch`/`rollback` `cutover:write`。
+- 旧入口兼容：`/api/memories`（`memory:read/write`）、`/api/pause`（`config:write`）、内联 `/api/bridges`（`bridge:read/manage`）继续工作；已退役的 `POST /api/config`、`POST /api/chat`、`GET /api/export`、`POST /api/import` 仍返回 410。`public/` 未改动。
+- 装配：`src/index.js` 向 `createWebServer` 传入既有 `candidateService`、`extensionCapabilities` 等；生产装配未注入受限 `consoleScopes`（默认全 scope），仅在显式注入时收紧。
+
+### 测试结果（T13-R2，本机临时目录/回环端口）
+
+- 新增 `test/console-permissions.test.js`（8 项）：无 Bearer 401；受限 `consoleScopes` 对新增与既有关键路由（memory/profiles/persona/tasks/extensions/settings/bridges/cutover/backups/backup/restore validate/旧 memories/旧 pause/ledger）全部 403 `FORBIDDEN_SCOPE` 且服务、Store、saveConfig 均未被调用；默认全 scope 兼容且旧 `/api/memories` 响应形状保持；memory 读写走 `memoryService` 不调用 Store 直写方法；tasks 仅调用 `viewAll()`；extensions 仅调用 `list()`；缺服务 503 错误码；profile 参数 400；memory 写冲突 409 / 拒绝 400；未知 scope 拒绝启动。
+- 新增 `test/restore-flow.test.js`（5 项）：scope 门先于正文解析与业务调用（无 `restore:execute` 时即使 body 非法也先 403 `FORBIDDEN_SCOPE`）；默认 `httpRestoreEnabled=false` 时 `POST /api/cutover/restore` 返回 403 `RESTORE_HTTP_DISABLED`、`retryable:false` 且不调用任何切换/恢复方法、不修改配置；`/api/cutover/backup/validate` 与 `/api/restore/validate` 只调用校验方法，不触发恢复/切换/回滚；校验缺参 400；测试期间不创建备份/目标/撤权文件；无 Bearer 401。
+- `node --check`：修改/新增的 `src/console/permissions.js`、`src/server.js`、`src/index.js` 及两个新测试文件均通过（exit 0）。
+- 既有六个测试（`test/server.test.js`、`test/stage3-runtime-debug.test.js`、`test/clotho-12-cutover.test.js`、`test/stage8-backups.test.js`、`test/backup-restore.test.js`、`test/restore-governance.test.js`）共 38 项全部通过（38 pass / 0 fail / 0 skip）。
+- 测试使用真实 `createWebServer` + `listenLocal(server, 0)` 的 `127.0.0.1` 临时回环端口、仅合成数据与假服务；未访问外部网络、未使用真实账号/令牌/数据根。未运行 `npm test` 或全量测试。
 
 ## 边界与未覆盖
 
-- 未新增或修改 `public/` 控制台页面、控制台 API 入口、统一视觉导航或客户端操作；11 阶段页面/统一控制台未完成。
-- 未接入 `previewMigration` provider；未执行真实备份、恢复、切换或回滚，也未验证真实备份目录、治理日志、活动根切换。
-- 未启动或重启正式服务，未做真实浏览器、真实账号、网络、真实数据根验收；测试只在临时目录和内存内触发 HTTP handler，不监听真实端口。
+- 未新增或修改 `public/` 控制台页面、控制台 API 入口、统一视觉导航或客户端操作；11 阶段前端页面/统一控制台未完成。
+- 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门，尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
+- 未接入 `previewMigration` provider；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
+- 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。
 - 未改 `src/cutover/service.js`、`src/cutover/management.js` 及备份核心算法；本切片依赖其既有安全语义。
-- 未运行全量测试；阶段 4/input-media 等既有失败未在本任务处理。
+- 未运行全量测试；阶段 4/input-media 等既有失败未在本任务处理。上一轮 T13 因宿主命令访问范围拒绝未完成测试/文档，T13-R2 已补齐上述复核、测试与文档。
 
 ## 配置/运维提示
 
