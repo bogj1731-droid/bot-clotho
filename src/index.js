@@ -58,7 +58,13 @@ import { candidateFromConfirmedProposal } from "./hub/learning-commit.js";
 import { MemoryManager } from "./memory.js";
 import { createMemoryService } from "./memory/service.js";
 import { ProfileService } from "./memory/profile-service.js";
-import { RecallService } from "./recall/service.js";
+import {
+  RecallService,
+  createMemoryRecallFacts,
+  createRecallVectorRuntime,
+} from "./recall/service.js";
+import { createExtensionCapabilities } from "./extensions/capabilities.js";
+import { QzoneSpaceService } from "./qzone/space-service.js";
 import { ContextBuilder } from "./context-builder/index.js";
 import { createMemoryCompat } from "./compat/memory.js";
 import { createProfileCompat } from "./compat/profile.js";
@@ -1259,12 +1265,27 @@ async function main() {
     canImport: canImportLegacy,
   });
   await conversationState.init();
+  // 10-Extensions：向量默认关闭；只有显式启用且配置/派生库就绪时才装配运行时。
+  // 不自动启动索引或重建，任何失败只降级为关键词召回。
+  const vectorRuntime = await createRecallVectorRuntime({
+    config: getConfig(),
+    memory: memoryService,
+    stateRoot,
+    budget,
+    logger,
+  });
   const recallService = new RecallService({
     memoryService,
     gate: readGate,
     config: getConfig,
     platformHistory: null,
     now: () => Date.now(),
+    ...(vectorRuntime.available
+      ? {
+          vectorService: vectorRuntime.service,
+          factsProvider: createMemoryRecallFacts({ memory: memoryService }),
+        }
+      : {}),
   });
   const contextBuilder = new ContextBuilder({
     memoryService,
@@ -2344,6 +2365,45 @@ async function main() {
   const typing = new TypingIndicator({ getConfig, adapter: onebot, logger });
   const qzoneAdapter = bridges.qzoneAdapter();
   const qzoneEdge = createQzoneEdge({ onebot: qzoneAdapter, logger });
+  // 10-Extensions：空间服务层默认关闭；显式启用时才创建，且只包装既有 qzoneEdge，
+  // 不新增 HTTP/协议路径、不启动定时器。初始化失败保持 unavailable。
+  const extensionRuntime = {
+    vector: vectorRuntime,
+    qzoneSpace: { available: false, reason: "disabled" },
+  };
+  if (getConfig()?.qzoneSpace?.enabled === true) {
+    try {
+      const qzoneSpace = new QzoneSpaceService({
+        storage,
+        edge: qzoneEdge,
+        now: () => Date.now(),
+        isAwake: () => gate.isBusinessReadEnabled(),
+      });
+      await qzoneSpace.init();
+      extensionRuntime.qzoneSpace = {
+        available: true,
+        reason: null,
+        service: qzoneSpace,
+      };
+    } catch (error) {
+      extensionRuntime.qzoneSpace = {
+        available: false,
+        reason: "qzone_space_init_failed",
+      };
+      safeLog(
+        logger,
+        "warn",
+        `空间服务层初始化失败，保持不可用：${error?.message ?? error}`,
+      );
+    }
+  }
+  const extensionCapabilities = createExtensionCapabilities({
+    getConfig,
+    edge: qzoneEdge,
+    vectorRuntime,
+    qzoneRuntime: () => extensionRuntime.qzoneSpace,
+    budget,
+  });
   const qzoneComments = new QzoneCommentsManager({
     root: stateRoot,
     getConfig,
@@ -4009,7 +4069,10 @@ async function main() {
       conversationState.flush(),
       userUnderstanding.flush(),
     ]);
-    await store.close();
+    await Promise.allSettled([
+      vectorRuntime.close(),
+      store.close(),
+    ]);
     await Promise.allSettled([
       stickers?.stop?.(),
       resources.cleanupTemporaryFiles(),

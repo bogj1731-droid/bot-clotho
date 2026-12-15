@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { DEFAULT_PERSONA } from "./persona/default-persona.js";
 import { JOB_MODES, JOB_TYPE_LIST, isPlainObject as isPlainJobObject } from "./background/job-envelope.js";
+import { normalizeVectorConfig } from "./vector/config.js";
 
 function deepFreeze(value) {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
@@ -401,6 +402,10 @@ export const defaultConfig = deepFreeze({
     ...followUpDefaults,
     quietHours: { ...followUpDefaults.quietHours },
   },
+  // 10-Extensions：可选能力默认关闭；只有显式配置才构造对应扩展。
+  // vector 存 normalizeVectorConfig 的结果，凭据只保存在 remote.apiKey。
+  vector: normalizeVectorConfig({}),
+  qzoneSpace: { enabled: false },
   firstContact: { ...firstContactDefaults },
   goodnight: { ...goodnightDefaults },
   groupParticipation: {
@@ -1245,6 +1250,17 @@ function validateMediaGeneration(config) {
   return media;
 }
 
+function validateQzoneSpace(space) {
+  if (!isPlainObject(space)) throw new TypeError("qzoneSpace 必须是对象");
+  for (const key of Object.keys(space)) {
+    if (key !== "enabled") throw new TypeError(`qzoneSpace 不支持字段 ${key}`);
+  }
+  if (typeof space.enabled !== "boolean") {
+    throw new TypeError("qzoneSpace.enabled 必须是布尔值");
+  }
+  return space;
+}
+
 function validateBackup(backup) {
   if (!isPlainObject(backup)) throw new TypeError("backup 必须是对象");
   if (typeof backup.enabled !== "boolean") {
@@ -1495,6 +1511,8 @@ function validateConfig(config) {
     "webSearch",
     "inputMedia",
     "mediaGeneration",
+    "vector",
+    "qzoneSpace",
     "followUp",
     "firstContact",
     "goodnight",
@@ -2109,6 +2127,8 @@ function validateConfig(config) {
   validateGenerationAndBudget(config);
   validateInputMedia(config);
   validateMediaGeneration(config);
+  config.vector = normalizeVectorConfig(config.vector);
+  validateQzoneSpace(config.qzoneSpace);
   if (typeof config.demo !== "boolean") {
     throw new TypeError("demo 必须是布尔值");
   }
@@ -2150,6 +2170,14 @@ function preserveBlankSecrets(next, previous) {
   if (!next.mediaGeneration.audio.apiKey.trim()) {
     next.mediaGeneration.audio.apiKey =
       previous.mediaGeneration?.audio?.apiKey ?? "";
+  }
+  // 向量凭据独立保存，绝不复用聊天/消息媒体的 key；空值提交沿用旧值。
+  if (
+    isPlainObject(next.vector?.remote) &&
+    typeof next.vector.remote.apiKey === "string" &&
+    !next.vector.remote.apiKey.trim()
+  ) {
+    next.vector.remote.apiKey = previous.vector?.remote?.apiKey ?? "";
   }
   return next;
 }

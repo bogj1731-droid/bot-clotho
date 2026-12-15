@@ -3,8 +3,14 @@
 // → 可选关系展开 → 排序/limit/字符预算 → 证据版本快照 → 受限模型视图。
 // 读取绝不写 lastAccessedAt/lastConfirmedAt；失败时降级为空结果并标 partial。
 
+import path from "node:path";
 import { canRead } from "../security/access.js";
 import { searchMatchQuality } from "../search.js";
+import { normalizeVectorConfig } from "../vector/config.js";
+import { VectorStore } from "../vector/store.js";
+import { createVectorService } from "../vector/service.js";
+import { createMemoryVectorSource } from "../vector/memory-source.js";
+import { createVectorProvider } from "../extensions/vector-provider.js";
 import { resolveRecallConfig } from "./config.js";
 import { parseRecallIntent } from "./match.js";
 import { expandAssociations, normalizeSupportSet } from "./graph.js";
@@ -572,6 +578,7 @@ export class RecallService {
           ? () => options.now
           : () => Date.now();
     this.factsProvider = options.factsProvider ?? null;
+    this.vectorService = options.vectorService ?? null;
     this.historyProvider = options.historyProvider ?? null;
     this.platformHistory = options.platformHistory ?? null;
     this.charBudget = validateCharBudget(options.charBudget);
@@ -900,6 +907,56 @@ export class RecallService {
           partial = true;
         }
       }
+      // 可选语义召回：仅在 03 已过滤的 allowedIdsAndRevs 内进行，向量层仍会复查
+      // ReadGate/修订号。任何未就绪、失败或非 ok 状态都静默回退到原有关键词召回。
+      if (this.vectorService && factsPrepared && query) {
+        try {
+          const allowedIdsAndRevs = [];
+          for (const node of factsPrepared.nodes.values()) {
+            allowedIdsAndRevs.push({ id: node.object.id, rev: node.rev });
+          }
+          if (allowedIdsAndRevs.length) {
+            const result = await this.vectorService.search(access, {
+              query,
+              allowedIdsAndRevs,
+              limit: 5,
+            });
+            if (result?.status === "ok" && Array.isArray(result.hits)) {
+              const seen = new Set(allCandidates.map((candidate) => candidate.key));
+              for (const hit of result.hits) {
+                if (!hit || typeof hit.id !== "string") continue;
+                const node = factsPrepared.nodes.get(hit.id);
+                if (!node || node.rev !== hit.rev) continue;
+                const similarity =
+                  typeof hit.similarity === "number" && Number.isFinite(hit.similarity)
+                    ? Math.max(0, Math.min(1, hit.similarity))
+                    : 0;
+                const candidate = makeFactCandidate(node.object, {
+                  rev: node.rev,
+                  temporal: node.temporal,
+                  q: similarity,
+                  tier: "vector",
+                  exactReference: false,
+                  lexical: 0,
+                  // 向量命中是对当前查询的直接语义召回，不属于 association 补项，
+                  // 因此不占用 extraItems 名额。
+                  direct: true,
+                  order,
+                  predicate: "semantic",
+                  role: "语义相似",
+                  explain: "向量语义检索",
+                });
+                if (seen.has(candidate.key)) continue;
+                seen.add(candidate.key);
+                allCandidates.push(candidate);
+                order += 1;
+              }
+            }
+          }
+        } catch {
+          // 向量失败只降级，不影响关键词/关联召回，也不追加 partial。
+        }
+      }
       memoryCandidates = allCandidates;
     }
 
@@ -1093,4 +1150,189 @@ export class RecallService {
 
 export function createRecallService(options = {}) {
   return new RecallService(options);
+}
+
+function memoryClaimText(value) {
+  if (!isRecord(value)) return null;
+  const predicate = typeof value.predicate === "string" ? value.predicate.trim() : "";
+  if (!predicate) return null;
+  const typed = value.typedValue;
+  let rendered;
+  if (typeof typed === "string") rendered = typed.trim();
+  else if (typeof typed === "number" && Number.isFinite(typed)) rendered = String(typed);
+  else if (typeof typed === "boolean") rendered = typed ? "true" : "false";
+  else if (isRecord(typed) && typeof typed.text === "string") rendered = typed.text.trim();
+  else return null;
+  if (!rendered) return null;
+  return `${predicate}: ${rendered}`;
+}
+
+/**
+ * 将授权 MemoryStore 的 claim 适配为 Recall factsProvider。只读、不扩权；
+ * 仅在显式启用向量扩展时由装配代码注入，未启用时 Recall 默认行为不变。
+ */
+export function createMemoryRecallFacts({ memory, limit = 500 } = {}) {
+  const store = memory?.eligible && memory?.read ? memory : memory?.store;
+  if (!store || typeof store.eligible !== "function" || typeof store.read !== "function") {
+    throw new TypeError("createMemoryRecallFacts 需要 MemoryService 或 MemoryStore");
+  }
+  const max = Number.isSafeInteger(limit) && limit > 0 ? limit : 500;
+  return {
+    async load(access, context = {}) {
+      const asOf = Number.isFinite(context.asOf) ? context.asOf : null;
+      const metas = await store.eligible(access, { kind: "claim", asOf });
+      const objects = [];
+      for (const meta of Array.isArray(metas) ? metas : []) {
+        if (objects.length >= max) break;
+        if (!meta || typeof meta.id !== "string") continue;
+        const current = await store.read(access, { id: meta.id, asOf });
+        if (!current || current.rev !== meta.rev) continue;
+        const text = memoryClaimText(current.value);
+        if (!text) continue;
+        objects.push({
+          id: current.id,
+          rev: current.rev,
+          kind: "claim",
+          status: current.status,
+          factState: current.factState,
+          importance: current.importance,
+          text,
+          predicate: current.value?.predicate ?? "direct",
+          value: current.value,
+          audience: current.supportSet?.audience ?? null,
+          supportSet: [current.supportSet?.setId].filter(Boolean),
+          sourceSnapshot: current.sourceSnapshot ?? null,
+        });
+      }
+      return { objects, edges: [] };
+    },
+  };
+}
+
+/**
+ * 组装可选的向量召回运行时。只有显式启用且配置/派生库/embedder 均就绪才返回
+ * available=true；不自动启动索引/重建，不替换 Recall 或 Gateway。
+ */
+export async function createRecallVectorRuntime({
+  config,
+  memory,
+  stateRoot = null,
+  budget = null,
+  logger = null,
+  localTransport = undefined,
+  remoteTransport = undefined,
+  filePath = null,
+  loader = undefined,
+} = {}) {
+  let normalized;
+  try {
+    normalized = normalizeVectorConfig(config?.vector ?? config ?? {});
+  } catch {
+    return {
+      available: false,
+      reason: "invalid_config",
+      service: null,
+      store: null,
+      close: async () => {},
+    };
+  }
+  if (normalized.status !== "ready") {
+    return {
+      available: false,
+      reason: normalized.reason ?? normalized.status ?? "disabled",
+      service: null,
+      store: null,
+      close: async () => {},
+    };
+  }
+  let store = null;
+  try {
+    const sourceStore = memory?.eligible && memory?.read ? memory : memory?.store;
+    if (!sourceStore) {
+      return {
+        available: false,
+        reason: "memory_source_unavailable",
+        service: null,
+        store: null,
+        close: async () => {},
+      };
+    }
+    const derivedPath =
+      filePath ??
+      (typeof stateRoot === "string" && stateRoot.trim()
+        ? path.join(stateRoot, "vectors.sqlite")
+        : null);
+    if (!derivedPath) {
+      return {
+        available: false,
+        reason: "state_root_missing",
+        service: null,
+        store: null,
+        close: async () => {},
+      };
+    }
+    store = await VectorStore.open({
+      filePath: derivedPath,
+      ...(loader !== undefined ? { loader } : {}),
+    });
+    if (store.status !== "ready") {
+      const reason = store.reason ?? "vector_store_unavailable";
+      try {
+        store.close();
+      } catch {
+        // ignore
+      }
+      return {
+        available: false,
+        reason,
+        service: null,
+        store: null,
+        close: async () => {},
+      };
+    }
+    const provider = createVectorProvider({
+      config: normalized,
+      ...(budget ? { budget } : {}),
+      ...(localTransport !== undefined ? { localTransport } : {}),
+      ...(remoteTransport !== undefined ? { remoteTransport } : {}),
+    });
+    const source = createMemoryVectorSource({ memory: sourceStore });
+    const service = createVectorService({
+      config: normalized,
+      store,
+      source,
+      embedder: provider,
+    });
+    return {
+      available: true,
+      reason: null,
+      service,
+      store,
+      provider,
+      source,
+      close: async () => {
+        try {
+          store.close();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  } catch (error) {
+    try {
+      store?.close?.();
+    } catch {
+      // ignore
+    }
+    logger?.warn?.("vector runtime unavailable", {
+      message: error?.message ?? String(error),
+    });
+    return {
+      available: false,
+      reason: "vector_runtime_unavailable",
+      service: null,
+      store: null,
+      close: async () => {},
+    };
+  }
 }
