@@ -270,6 +270,11 @@ test("新控制台端点无 Bearer 时返回 401 且不调用服务", async (t) 
     ["POST", "/api/console/persona/drafts/draft-1/approve", { expectedRev: 1 }],
     ["GET", "/api/console/tasks"],
     ["GET", "/api/console/extensions"],
+    [
+      "PATCH",
+      "/api/console/extensions",
+      { expectedVersion: 1, extensionId: "vector", enabled: false },
+    ],
     ["GET", "/api/memories"],
     ["POST", "/api/pause", { paused: true }],
   ];
@@ -304,6 +309,11 @@ test("受限 consoleScopes 在业务调用前返回 403 FORBIDDEN_SCOPE", async 
     ["POST", "/api/console/persona/drafts/draft-1/approve", { expectedRev: 1 }],
     ["GET", "/api/console/tasks"],
     ["GET", "/api/console/extensions"],
+    [
+      "PATCH",
+      "/api/console/extensions",
+      { expectedVersion: 1, extensionId: "vector", enabled: false },
+    ],
     ["GET", "/api/settings"],
     ["PATCH", "/api/settings", { expectedVersion: 1, patch: { policy: { paused: true } } }],
     ["GET", "/api/bridges"],
@@ -631,6 +641,16 @@ test("profile 参数错误与 memory 写拒绝返回稳定错误码", async (t) 
   });
   assert.equal(rejected.status, 400);
   assert.equal(rejected.json.code, "MEMORY_WRITE_REJECTED");
+});
+
+test("扩展管理路由 scope 映射：GET 只读、PATCH 管理，既有映射不变", () => {
+  assert.equal(requiredScopeForRoute("GET", "/api/console/extensions"), "extension:read");
+  assert.equal(requiredScopeForRoute("HEAD", "/api/console/extensions"), "extension:read");
+  assert.equal(requiredScopeForRoute("PATCH", "/api/console/extensions"), "extension:manage");
+  assert.equal(requiredScopeForRoute("POST", "/api/console/extensions"), "extension:manage");
+  assert.equal(requiredScopeForRoute("DELETE", "/api/console/extensions"), "extension:manage");
+  assert.equal(requiredScopeForRoute("GET", "/api/settings"), "config:read");
+  assert.equal(requiredScopeForRoute("PATCH", "/api/settings"), "config:write");
 });
 
 test("人格草稿路由 scope 映射：GET 只读、非 GET 发布，既有映射不变", () => {

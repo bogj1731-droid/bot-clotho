@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18）
 
 本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
@@ -25,7 +25,7 @@
 - 画像：`GET /api/console/profiles` 与 `GET /api/console/profiles/:fieldId/(history|explain)`，`profile:read`。只读调用 `profileService.view/history/explain`；缺服务 `PROFILE_UNAVAILABLE`(503)；`subjectKey` 缺失/空白、`limit`/`charBudget` 非正整数返回 400 `VALIDATION_ERROR`；`kinds` 支持逗号与重复参数。T16 起新增 `POST /api/console/profiles` 写入（见“T16”节）。
 - 人格：`GET /api/console/persona`（`persona:read`，复用 `consoleView.effectivePersona()`）；原 `/api/console/persona/effective` 保持 `console:read`。T17 起新增 `/api/console/persona/drafts*` 草稿路由（见“T17”节）。
 - 任务：`GET /api/console/tasks`（`task:read`），只调用 `candidateService.viewAll()`，不暴露执行/取消写操作；缺服务 `CANDIDATE_UNAVAILABLE`(503)。
-- 扩展：`GET /api/console/extensions`（`extension:read`），只调用 `extensionCapabilities.list()`；缺服务或返回非数组 `EXTENSION_UNAVAILABLE`(503)。
+- 扩展：`GET /api/console/extensions`（`extension:read`），只调用 `extensionCapabilities.list()`；缺服务或返回非数组 `EXTENSION_UNAVAILABLE`(503)。T18 起新增 `PATCH /api/console/extensions`（`extension:manage`），把四个扩展 ID 的启停映射到既有配置键（见“T18”节）。
 - 配置/备份/校验：`GET/PATCH /api/settings`（`config:read/write`；PATCH 保留 `expectedVersion` CAS 与 `DEBUG_CONFIG_LOCKED` / `RESERVED_FIELD` / `VERSION_CONFLICT` / `VALIDATION_ERROR`）、`GET /api/backups`（`backup:read`）、`POST /api/backup`（`backup:create`）、`POST /api/backup/uploads`（`backup:upload`）、`POST /api/restore/validate`（`restore:validate`，仅校验不恢复）。
 - 切换/恢复：`/api/cutover/status` `cutover:read`；`/api/cutover/backup` GET `backup:read` / POST `backup:create`；`/api/cutover/backup/validate` `restore:validate`；`/api/cutover/restore` `restore:execute`，默认 `httpRestoreEnabled=false` 时仍返回 `403 RESTORE_HTTP_DISABLED`（且不调用 `restoreToNewTarget`）；`preview-migration`/`switch`/`rollback` `cutover:write`。
 - 旧入口兼容：`/api/memories`（`memory:read/write`）、`/api/pause`（`config:write`）、内联 `/api/bridges`（`bridge:read/manage`）继续工作；`POST /api/pause` 必须带 `expectedVersion`，版本冲突返回 409 `VERSION_CONFLICT`；已退役的 `POST /api/config`、`POST /api/chat`、`GET /api/export`、`POST /api/import` 仍返回 410。`public/` 未改动。
@@ -82,10 +82,21 @@
 - 验证：`node --check` 通过 `src/server.js`、`src/index.js`、`src/console/permissions.js`、`test/console-persona-drafts.test.js`、`test/console-permissions.test.js`（exit 0）；`node --test test/console-persona-drafts.test.js test/console-permissions.test.js test/console-persona-publish.test.js test/server.test.js` 共 39 项通过（39 pass / 0 fail / 0 skip，exit 0，临时回环端口与合成数据）。未运行 `npm test`/全量，不构成全量或上线证明。
 - 边界：未实现前端草稿 UI/按钮，未改 `public/`；未新增服务、未删除旧路由或旧 `/api/memories`、`/api/pause`、内联 `/api/bridges`；未启用真实恢复/切换、未访问真实数据/账号/网络、未重启正式服务、未 Git 提交/推送。仍未实现审批列表、版本回滚/历史/导出/复制、账号绑定、导入等子路由。
 
+## T18：扩展启停控制台 API 切片
+
+- 路由：在 `src/server.js` 现有 `/api/console/extensions` 分支内新增 `PATCH`；`GET` 路径、`extensionCapabilities.list()` 调用与 503 `EXTENSION_UNAVAILABLE` 语义保持不变，其它方法仍 405 `METHOD_NOT_ALLOWED`。复用既有 Host/Origin + Bearer 校验、scope 门与 `readJsonBody`/`sendJson`/`asSafeError`，未新增服务或第二套管理器。
+- 请求校验：body 必须是普通对象，只允许 `expectedVersion`、`extensionId`、`enabled` 三个字段。未知字段、未知/原型键 `extensionId`、非布尔 `enabled`、缺失/非正整数 `expectedVersion` 返回 400 `VALIDATION_ERROR`；非法 JSON/非 JSON 内容类型沿用 `readJsonBody` 的 400 `BAD_JSON` / 415 `BAD_CONTENT_TYPE`。校验通过后若 debug 会话处于 active/closing，返回 409 `DEBUG_CONFIG_LOCKED`，不调用保存。
+- 配置映射与持久化：`vector` → `{ vector: { enabled } }`、`qzone-space` → `{ qzoneSpace: { enabled } }`、`media-input` → `{ inputMedia: { enabled } }`、`media-generation` → `{ mediaGeneration: { enabled } }`。调用既有 `saveConfig(stateRoot, patch, { expectedVersion })` 走原配置校验/CAS，保存成功后 `await configChanged?.(saved)`；版本冲突映射 409 `VERSION_CONFLICT`，配置校验 `TypeError` 映射 400 `VALIDATION_ERROR`，其它异常走既有安全 500 `INTERNAL_ERROR`（不泄露内部消息）。
+- 响应：200 `{ ok: true, extensionId, enabled, version, config, effectiveAt }`，其中 `config` 为 `publicConfig(saved)`（递归脱敏 `secret`/`apiKey`/`token` 键），`effectiveAt` 为保存后的 ISO 时间戳。只持久化既有配置开关并通知 `configChanged`；不创建新 manager、不直接启停扩展运行时，也不代替真实重启/权限或运行时验收。
+- 权限映射：`src/console/permissions.js` 既有规则已将 `/api/console/extensions` 的 GET/HEAD 映射 `extension:read`、其它方法（含 PATCH）映射 `extension:manage`，本次无需改权限实现；`test/console-permissions.test.js` 追加 PATCH 的 401/403 路由列表与直接 scope 映射断言。
+- 测试：新增 `test/console-extension-manage.test.js`（5 项）：四个扩展 ID 的 200 映射、CAS `expectedVersion` 与 `configChanged` 调用、公开配置无密钥及关闭开关；非法 body 表驱动 400 `VALIDATION_ERROR` 与 400 `BAD_JSON` 且不写配置；409 版本冲突、TypeError→400、其它异常→500 且均不调用 `configChanged`；debug active 409 `DEBUG_CONFIG_LOCKED`；`extension:read` 只可 GET、`extension:manage` 只可 PATCH、无 Bearer 401、POST/PUT/DELETE 405 且不保存配置。
+- 验证：`node --check` 通过 `src/server.js`、`test/console-extension-manage.test.js`、`test/console-permissions.test.js`（exit 0）；`node --test test/console-extension-manage.test.js test/console-permissions.test.js test/server.test.js` 共 31 项通过（31 pass / 0 fail / 0 skip，exit 0；临时回环端口、合成配置与假服务）。未运行 `npm test`/全量，不构成全量或上线证明。
+- 边界：未改 `public/` 前端或新增扩展管理 UI；未实现安装/卸载/执行等更广扩展管理、未另建扩展管理器或直接启动扩展运行时；未访问真实数据/账号/网络、未重启正式服务、未 Git 提交/推送。
+
 ## 边界与未覆盖
 
-- T14 已修改 `public/` 前端页面与客户端操作（见上节）；T16 仅新增画像写入 API，T17 仅新增人格草稿 API，均未新增对应前端 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
-- 仍未实现人格草稿的审批列表/版本回滚/历史/导出/复制与前端草稿 UI（T17 仅提供草稿 HTTP 路由）、账号绑定/导入子路由、任务取消/扩展管理写子路由、旧入口退役与真实恢复；这些不在 T16/T17 范围内。
+- T14 已修改 `public/` 前端页面与客户端操作（见上节）；T16 仅新增画像写入 API，T17 仅新增人格草稿 API，T18 仅新增扩展启停 API，均未新增对应前端 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
+- 仍未实现人格草稿的审批列表/版本回滚/历史/导出/复制与前端草稿 UI（T17 仅提供草稿 HTTP 路由）、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18 范围内。
 - 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门（`/api/pause` 已要求 `expectedVersion` CAS），尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
 - T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。

@@ -615,6 +615,19 @@ function decodePathSegment(value) {
 
 const DRAFT_ID_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/u;
 
+// 11-ExtensionManage：扩展开关只映射到既有持久化配置键，不构造或启动扩展运行时。
+const EXTENSION_CONFIG_PATCH_BUILDERS = new Map([
+  ["vector", (enabled) => ({ vector: { enabled } })],
+  ["qzone-space", (enabled) => ({ qzoneSpace: { enabled } })],
+  ["media-input", (enabled) => ({ inputMedia: { enabled } })],
+  ["media-generation", (enabled) => ({ mediaGeneration: { enabled } })],
+]);
+const EXTENSION_PATCH_BODY_FIELDS = new Set([
+  "expectedVersion",
+  "extensionId",
+  "enabled",
+]);
+
 function decodeDraftIdSegment(segment) {
   const draftId = decodePathSegment(segment);
   if (!DRAFT_ID_SEGMENT_PATTERN.test(draftId)) {
@@ -2157,6 +2170,74 @@ export function createWebServer({
       }
 
       if (route === "/api/console/extensions") {
+        if (req.method === "PATCH") {
+          const body = await readJsonBody(req);
+          if (!plainObject(body)) {
+            throw new RequestError(
+              400,
+              "扩展配置更新请求必须是对象",
+              "VALIDATION_ERROR",
+            );
+          }
+          for (const key of Object.keys(body)) {
+            if (!EXTENSION_PATCH_BODY_FIELDS.has(key)) {
+              throw new RequestError(
+                400,
+                `扩展配置更新不支持字段 ${key}`,
+                "VALIDATION_ERROR",
+              );
+            }
+          }
+          const buildPatch = EXTENSION_CONFIG_PATCH_BUILDERS.get(body.extensionId);
+          if (!buildPatch) {
+            throw new RequestError(
+              400,
+              "extensionId 必须是 vector、qzone-space、media-input 或 media-generation",
+              "VALIDATION_ERROR",
+            );
+          }
+          if (typeof body.enabled !== "boolean") {
+            throw new RequestError(400, "enabled 必须是布尔值", "VALIDATION_ERROR");
+          }
+          if (!Number.isInteger(body.expectedVersion) || body.expectedVersion < 1) {
+            throw new RequestError(
+              400,
+              "expectedVersion 必须是正整数",
+              "VALIDATION_ERROR",
+            );
+          }
+          if (await debugIsActive()) {
+            throw new RequestError(
+              409,
+              "debug 会话期间正常配置只读；请先停止 debug",
+              "DEBUG_CONFIG_LOCKED",
+            );
+          }
+          let saved;
+          try {
+            saved = await saveConfig(stateRoot, buildPatch(body.enabled), {
+              expectedVersion: body.expectedVersion,
+            });
+          } catch (error) {
+            if (error instanceof ConfigVersionConflictError) {
+              throw new RequestError(409, error.message, "VERSION_CONFLICT");
+            }
+            if (error instanceof TypeError) {
+              throw new RequestError(400, error.message, "VALIDATION_ERROR");
+            }
+            throw error;
+          }
+          await configChanged?.(saved);
+          sendJson(res, 200, {
+            ok: true,
+            extensionId: body.extensionId,
+            enabled: body.enabled,
+            version: saved.version,
+            config: publicConfig(saved),
+            effectiveAt: new Date().toISOString(),
+          });
+          return;
+        }
         requireMethod(req, "GET");
         if (
           !extensionCapabilities ||
