@@ -137,7 +137,8 @@ export async function commitTurn(engine, reply, { assistantUnitId = null } = {})
   if (messages.length) {
     await engine.store.append(turn.conversationKey, messages);
     if (learningAllowed) {
-      await engine._recordUnderstanding(
+      // 学习只做本地入队/通知，不得阻塞或回滚已提交历史。
+      engine._recordUnderstanding(
         turn.event,
         messages.map((message) => ({ role: message.role, content: message.content })),
         understandingOptions(engine, turn),
@@ -224,7 +225,7 @@ export async function commitDeliveredTurn(
     if (messages.length) {
       await engine.store.append(turn.conversationKey, messages);
       if (learningAllowed) {
-        await engine._recordUnderstanding(
+        engine._recordUnderstanding(
           turn.event,
           messages.map((message) => ({ role: message.role, content: message.content })),
           understandingOptions(engine, turn),

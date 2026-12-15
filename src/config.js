@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { DEFAULT_PERSONA } from "./persona/default-persona.js";
+import { JOB_MODES, JOB_TYPE_LIST, isPlainObject as isPlainJobObject } from "./background/job-envelope.js";
 
 function deepFreeze(value) {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
@@ -19,6 +20,13 @@ export const memoryDefaults = Object.freeze({
   maxInjected: 10,
   judgeModel: "",
   judgeTimeoutMs: 15000,
+  // 旁听观察默认关闭：只有显式启用且 backgroundLearning 对应子门允许时才观察。
+  listen: Object.freeze({
+    enabled: false,
+    idleSeconds: 45,
+    maxEvents: 8,
+    windowSeconds: 180,
+  }),
 });
 
 export const replyDelayDefaults = Object.freeze({
@@ -161,6 +169,33 @@ export const userUnderstandingDefaults = Object.freeze({
   maxInjectedChars: 1200,
 });
 
+/**
+ * 统一后台学习开关。除 memory/profile 已有默认能力外，其余 Job 默认 off；
+ * 整体 enabled=false 时全部后台学习（含旧 memory/profile）停用，显式工具不受影响。
+ */
+export const backgroundLearningDefaults = Object.freeze({
+  enabled: true,
+  defaultMode: "off",
+  types: Object.freeze({
+    passive_extract: Object.freeze({ mode: "off" }),
+    memory_extract: Object.freeze({ mode: "active" }),
+    profile_daily: Object.freeze({ mode: "active" }),
+    profile_weekly: Object.freeze({ mode: "active" }),
+    self_memory_revision: Object.freeze({ mode: "off" }),
+    evolution_settle: Object.freeze({ mode: "off" }),
+    evolution_proposal: Object.freeze({ mode: "off" }),
+    media_derivation: Object.freeze({ mode: "off" }),
+    proactive_candidate: Object.freeze({ mode: "off" }),
+  }),
+  maxConcurrentJobs: 2,
+  maxAttempts: 3,
+  backoffBaseMs: 60000,
+  backoffMaxMs: 3600000,
+  jitterRatio: 0.2,
+  deadlineMs: 24 * 60 * 60 * 1000,
+  tickMs: 15000,
+});
+
 // 旧版内置默认人格（Alice）指纹：只用于识别“从未自定义过人格”的已存配置。
 // 这是兼容数据，不是当前默认；当前默认见 personas/fallback/xi.json。
 export const LEGACY_DEFAULT_AI_SYSTEM_PROMPT =
@@ -298,6 +333,15 @@ export const defaultConfig = deepFreeze({
     proactiveCooldownMinutes: 5,
   },
   memory: { ...memoryDefaults },
+  backgroundLearning: {
+    ...backgroundLearningDefaults,
+    types: Object.fromEntries(
+      Object.entries(backgroundLearningDefaults.types).map(([key, value]) => [
+        key,
+        { ...value },
+      ]),
+    ),
+  },
   replyDelay: { ...replyDelayDefaults },
   chatExit: { ...chatExitDefaults },
   webSearch: { ...webSearchDefaults },
@@ -1334,6 +1378,81 @@ function validateBridges(bridges) {
   }
 }
 
+function validateBackgroundLearning(section) {
+  if (!isPlainJobObject(section)) {
+    throw new TypeError("backgroundLearning 必须是对象");
+  }
+  const allowed = new Set([
+    "enabled",
+    "defaultMode",
+    "types",
+    "maxConcurrentJobs",
+    "maxAttempts",
+    "backoffBaseMs",
+    "backoffMaxMs",
+    "jitterRatio",
+    "deadlineMs",
+    "tickMs",
+  ]);
+  for (const key of Object.keys(section)) {
+    if (!allowed.has(key)) {
+      throw new TypeError(`backgroundLearning 不支持字段 ${key}`);
+    }
+  }
+  if (typeof section.enabled !== "boolean") {
+    throw new TypeError("backgroundLearning.enabled 必须是布尔值");
+  }
+  if (!JOB_MODES.includes(section.defaultMode)) {
+    throw new TypeError("backgroundLearning.defaultMode 必须是 off/shadow/active");
+  }
+  if (!isPlainJobObject(section.types)) {
+    throw new TypeError("backgroundLearning.types 必须是对象");
+  }
+  for (const [jobType, entry] of Object.entries(section.types)) {
+    if (!JOB_TYPE_LIST.includes(jobType)) {
+      throw new TypeError(`backgroundLearning.types 不支持类型 ${jobType}`);
+    }
+    if (!isPlainJobObject(entry)) {
+      throw new TypeError(`backgroundLearning.types.${jobType} 必须是对象`);
+    }
+    for (const key of Object.keys(entry)) {
+      if (key !== "mode") {
+        throw new TypeError(`backgroundLearning.types.${jobType} 不支持字段 ${key}`);
+      }
+    }
+    if (!JOB_MODES.includes(entry.mode)) {
+      throw new TypeError(`backgroundLearning.types.${jobType}.mode 必须是 off/shadow/active`);
+    }
+  }
+  for (const [key, min, max] of [
+    ["maxConcurrentJobs", 1, 8],
+    ["maxAttempts", 1, 10],
+    ["backoffBaseMs", 1000, 24 * 60 * 60 * 1000],
+    ["backoffMaxMs", 1000, 7 * 24 * 60 * 60 * 1000],
+    ["deadlineMs", 60 * 1000, 30 * 24 * 60 * 60 * 1000],
+    ["tickMs", 1000, 60 * 60 * 1000],
+  ]) {
+    if (
+      !Number.isInteger(section[key]) ||
+      section[key] < min ||
+      section[key] > max
+    ) {
+      throw new TypeError(`backgroundLearning.${key} 必须是 ${min}..${max} 的整数`);
+    }
+  }
+  if (
+    typeof section.jitterRatio !== "number" ||
+    !Number.isFinite(section.jitterRatio) ||
+    section.jitterRatio < 0 ||
+    section.jitterRatio > 0.5
+  ) {
+    throw new TypeError("backgroundLearning.jitterRatio 必须在 0..0.5 之间");
+  }
+  if (section.backoffMaxMs < section.backoffBaseMs) {
+    throw new TypeError("backgroundLearning.backoffMaxMs 不能小于 backoffBaseMs");
+  }
+}
+
 function validateConfig(config) {
   for (const key of [
     "version",
@@ -1353,6 +1472,7 @@ function validateConfig(config) {
     "qzoneComments",
     "stickers",
     "memory",
+    "backgroundLearning",
     "replyDelay",
     "chatExit",
     "webSearch",
@@ -1628,6 +1748,33 @@ function validateConfig(config) {
   ) {
     throw new TypeError("memory.judgeTimeoutMs 必须是 1000..60000 的整数");
   }
+  if (!isPlainObject(memory.listen)) {
+    throw new TypeError("memory.listen 必须是对象");
+  }
+  for (const key of Object.keys(memory.listen)) {
+    if (!["enabled", "idleSeconds", "maxEvents", "windowSeconds"].includes(key)) {
+      throw new TypeError(`memory.listen 不支持字段 ${key}`);
+    }
+  }
+  if (typeof memory.listen.enabled !== "boolean") {
+    throw new TypeError("memory.listen.enabled 必须是布尔值");
+  }
+  for (const [key, min, max] of [
+    ["idleSeconds", 5, 300],
+    ["maxEvents", 2, 32],
+    ["windowSeconds", 5, 900],
+  ]) {
+    if (
+      !Number.isInteger(memory.listen[key]) ||
+      memory.listen[key] < min ||
+      memory.listen[key] > max
+    ) {
+      throw new TypeError(`memory.listen.${key} 必须是 ${min}..${max} 的整数`);
+    }
+  }
+  if (memory.listen.windowSeconds < memory.listen.idleSeconds) {
+    throw new TypeError("memory.listen.windowSeconds 不能小于 idleSeconds");
+  }
   if (!isPlainObject(config.replyDelay)) throw new TypeError("replyDelay 必须是对象");
   const replyDelay = config.replyDelay;
   if (typeof replyDelay.enabled !== "boolean") {
@@ -1846,6 +1993,7 @@ function validateConfig(config) {
   if (!isPlainObject(config.userUnderstanding)) {
     throw new TypeError("userUnderstanding 必须是对象");
   }
+  validateBackgroundLearning(config.backgroundLearning);
   const userUnderstanding = config.userUnderstanding;
   if (typeof userUnderstanding.enabled !== "boolean") {
     throw new TypeError("userUnderstanding.enabled 必须是布尔值");

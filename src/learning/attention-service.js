@@ -545,6 +545,13 @@ export class AttentionService {
     maxProposals = MAX_PROPOSALS,
     allowedFields = null,
     logger = null,
+    deferProcessing = false,
+    onQueued = null,
+    applyService = null,
+    candidateBuilder = null,
+    adapterFor = null,
+    applyMode = "active",
+    resolveApplyMode = null,
   } = {}) {
     if (
       !repository ||
@@ -575,12 +582,54 @@ export class AttentionService {
     this.allowedFields = Array.isArray(allowedFields)
       ? allowedFields.filter((item) => typeof item === "string")
       : null;
+    // 生产接线时由统一 BackgroundJobRunner 驱动 tick/retryPending；deferProcessing
+    // 仅把片段登记为 pending 输入，不在 observe 内直接领取或调用生成。
+    this.deferProcessing = deferProcessing === true;
+    this.onQueued = typeof onQueued === "function" ? onQueued : null;
+    this.applyService =
+      applyService && typeof applyService.applyCandidate === "function" ? applyService : null;
+    this.candidateBuilder = typeof candidateBuilder === "function" ? candidateBuilder : null;
+    this.adapterFor = typeof adapterFor === "function" ? adapterFor : null;
+    this.applyMode = ["off", "shadow", "active"].includes(applyMode) ? applyMode : "active";
+    this.resolveApplyMode =
+      typeof resolveApplyMode === "function" ? resolveApplyMode : null;
     this.window =
       window ??
       new PassiveWindowManager({
         now,
         getConfig: () => this.config(),
       });
+  }
+
+  setApplyMode(mode) {
+    if (["off", "shadow", "active"].includes(mode)) this.applyMode = mode;
+  }
+
+  #currentApplyMode() {
+    if (this.resolveApplyMode) {
+      try {
+        const current = this.resolveApplyMode();
+        if (["off", "shadow", "active"].includes(current)) return current;
+        return "off";
+      } catch {
+        return "off";
+      }
+    }
+    return this.applyMode;
+  }
+
+  #notifyQueued(queued) {
+    if (!this.onQueued) return;
+    try {
+      const pending = this.onQueued(queued);
+      if (pending && typeof pending.catch === "function") {
+        pending.catch((error) => {
+          this.#logger?.warn?.("learning queue notify failed", error?.message);
+        });
+      }
+    } catch (error) {
+      this.#logger?.warn?.("learning queue notify failed", error?.message);
+    }
   }
 
   config() {
@@ -916,6 +965,18 @@ export class AttentionService {
         sliceId: slice.sliceId,
         message: error?.message ?? String(error),
       };
+    }
+    if (this.deferProcessing) {
+      const queued = {
+        status: "queued",
+        reason: "runner_deferred",
+        sliceId: slice.sliceId,
+        scopeKey: slice.scopeKey,
+        members: registered.length,
+        inputIds: registered.filter((item) => item.inserted).map((item) => item.id),
+      };
+      this.#notifyQueued(queued);
+      return queued;
     }
     return this.#claimAndRun(registered, slice, config);
   }
@@ -1355,6 +1416,51 @@ export class AttentionService {
     return { system, prompt, inputCount: inputs.length };
   }
 
+  async #permissionGuard(stage, context) {
+    if (typeof this.authorize !== "function") return false;
+    try {
+      const result = await this.authorize(stage, context);
+      return result !== false && result?.allowed !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Active Apply 的来源复核：必须能从真实 snapshot 复核当前版本；
+   * 无 snapshot、无 verifier 或 verifier 异常一律不放行（fail closed）。
+   */
+  async #sourceGuard(inputs) {
+    let checked = 0;
+    for (const input of inputs ?? []) {
+      const snapshot = input?.payload?.sourceSnapshot;
+      if (!snapshot) continue;
+      checked += 1;
+      if (this.readGate && typeof this.readGate.snapshotIsCurrent === "function") {
+        let current = false;
+        try {
+          current = await this.readGate.snapshotIsCurrent(snapshot);
+        } catch {
+          current = false;
+        }
+        if (current !== true) return false;
+      } else if (this.sources && typeof this.sources.isCurrent === "function") {
+        let current = false;
+        try {
+          const result = await this.sources.isCurrent(snapshot);
+          current =
+            result === true || result?.ok === true || result?.current === true;
+        } catch {
+          current = false;
+        }
+        if (current !== true) return false;
+      } else {
+        return false;
+      }
+    }
+    return checked > 0;
+  }
+
   async #staleReason(job, inputs, slice, stage) {
     const epochKey = slice.scopeKey;
     const expectedEpoch = Number.isSafeInteger(job.epochs?.[epochKey])
@@ -1447,6 +1553,8 @@ export class AttentionService {
   async #processSaved(job, inputs, slice, rawText) {
     const stale = await this.#staleReason(job, inputs, slice, "apply");
     if (stale) return this.#skipClaimed(job, inputs, stale);
+    // 应用阶段再次解析当前模式：生成期间切换 off 时不再写权威，只保留已保存输出。
+    const applyMode = this.#currentApplyMode();
 
     let splitDoc = this.repository.getDocument("learning_split", job.jobKey);
     let split;
@@ -1532,6 +1640,8 @@ export class AttentionService {
     const applyErrors = [];
     let appliedCount = 0;
     const applyFn = this.applyProposal;
+    const unifiedApply =
+      Boolean(this.applyService) && typeof this.candidateBuilder === "function";
     const opSeen = new Set();
     for (const proposal of valid) {
       const opId = hashOf(
@@ -1594,69 +1704,178 @@ export class AttentionService {
         appliedCount += 1;
         continue;
       }
-      if (typeof applyFn !== "function") {
+      if (!unifiedApply && typeof applyFn !== "function") {
         applyErrors.push("apply_adapter_missing");
         break;
       }
-      if (typeof this.authorize === "function") {
-        let allowed = true;
-        try {
-          const auth = await this.authorize("apply", {
-            job,
-            inputs,
-            slice,
-            proposal,
-            opId,
-          });
-          allowed = auth !== false && auth?.allowed !== false;
-        } catch {
-          allowed = false;
-        }
-        if (!allowed) {
-          ops[opId] = {
-            status: "rejected",
-            reason: "permission_denied",
-            action: proposal.action,
-            updatedAt: this.#now(),
+      let result;
+      if (unifiedApply) {
+        const expectedEpoch = Number.isSafeInteger(job.epochs?.[slice.scopeKey])
+          ? job.epochs[slice.scopeKey]
+          : 0;
+        let candidate = null;
+        if (applyMode === "off") {
+          result = {
+            outcome: "skipped",
+            applied: false,
+            reason: "mode_off",
           };
-          rejected.push({ action: proposal.action, key: proposal.key, errors: ["permission_denied"] });
+        } else {
+          try {
+            candidate = this.candidateBuilder(proposal, {
+              job,
+              inputs,
+              slice,
+              opId,
+              epoch: expectedEpoch,
+              expectedVersion: proposal.expectedRev ?? null,
+              sourceKeys,
+              sourceVersions,
+              mode: applyMode,
+              purpose: slice.purpose,
+            });
+          } catch (error) {
+            result = {
+              outcome: "skipped",
+              applied: false,
+              reason: "candidate_build_failed",
+              message: error?.message ?? String(error),
+            };
+          }
+        }
+        if (candidate && !result) {
+          let adapter = null;
+          try {
+            adapter = this.adapterFor ? this.adapterFor(candidate.authority) : null;
+          } catch (error) {
+            result = {
+              outcome: "skipped",
+              applied: false,
+              reason: "apply_adapter_missing",
+              message: error?.message ?? String(error),
+            };
+          }
+          if (!result) {
+            const checks = {
+              epoch: async () => this.repository.getEpoch(slice.scopeKey) === expectedEpoch,
+              source: async () => this.#sourceGuard(inputs),
+              permission: async () =>
+                this.#permissionGuard("apply", {
+                  job,
+                  inputs,
+                  slice,
+                  proposal,
+                  opId,
+                }),
+            };
+            try {
+              result = await this.applyService.applyCandidate(candidate, {
+                mode: applyMode,
+                adapter,
+                checks,
+              });
+            } catch (error) {
+              await this.repository.putDocument("learning_apply", job.jobKey, {
+                ops,
+                updatedAt: this.#now(),
+              });
+              throw error;
+            }
+          }
+        }
+      } else {
+        if (typeof applyFn !== "function") {
+          applyErrors.push("apply_adapter_missing");
+          break;
+        }
+        if (typeof this.authorize === "function") {
+          let allowed = true;
+          try {
+            const auth = await this.authorize("apply", {
+              job,
+              inputs,
+              slice,
+              proposal,
+              opId,
+            });
+            allowed = auth !== false && auth?.allowed !== false;
+          } catch {
+            allowed = false;
+          }
+          if (!allowed) {
+            ops[opId] = {
+              status: "rejected",
+              reason: "permission_denied",
+              action: proposal.action,
+              updatedAt: this.#now(),
+            };
+            rejected.push({
+              action: proposal.action,
+              key: proposal.key,
+              errors: ["permission_denied"],
+            });
+            await this.repository.putDocument("learning_apply", job.jobKey, {
+              ops,
+              updatedAt: this.#now(),
+            });
+            continue;
+          }
+        }
+        try {
+          result = await applyFn(proposal, {
+            opId,
+            scopeKey: slice.scopeKey,
+            personaId: slice.personaId,
+            routeId: slice.routeId,
+            topicRef: slice.topicRef,
+            purpose: slice.purpose,
+            sliceId: slice.sliceId,
+            jobKey: job.jobKey,
+            sourceKeys: proposal.sourceKeys,
+            sourceVersions: proposal.sourceVersions,
+            sliceSourceKeys: sourceKeys,
+            sliceSourceVersions: sourceVersions,
+            proposalIndex: valid.indexOf(proposal),
+          });
+        } catch (error) {
           await this.repository.putDocument("learning_apply", job.jobKey, {
             ops,
             updatedAt: this.#now(),
           });
-          continue;
+          throw error;
         }
-      }
-      let result;
-      try {
-        result = await applyFn(proposal, {
-          opId,
-          scopeKey: slice.scopeKey,
-          personaId: slice.personaId,
-          routeId: slice.routeId,
-          topicRef: slice.topicRef,
-          purpose: slice.purpose,
-          sliceId: slice.sliceId,
-          jobKey: job.jobKey,
-          sourceKeys: proposal.sourceKeys,
-          sourceVersions: proposal.sourceVersions,
-          sliceSourceKeys: sourceKeys,
-          sliceSourceVersions: sourceVersions,
-          proposalIndex: valid.indexOf(proposal),
-        });
-      } catch (error) {
-        await this.repository.putDocument("learning_apply", job.jobKey, {
-          ops,
-          updatedAt: this.#now(),
-        });
-        throw error;
       }
       const didApply =
         result === true ||
         result?.applied === true ||
         result?.ok === true ||
-        result?.committed === true;
-      if (didApply) {
+        result?.committed === true ||
+        result?.outcome === "applied" ||
+        result?.outcome === "duplicate";
+      if (result?.outcome === "shadow") {
+        const shadowKey =
+          typeof result.shadowKey === "string" ? result.shadowKey : null;
+        ops[opId] = {
+          status: "shadow",
+          shadowKey,
+          action: proposal.action,
+          updatedAt: this.#now(),
+        };
+        await this.repository.putDocument("learning_apply", job.jobKey, {
+          ops,
+          updatedAt: this.#now(),
+        });
+        applied.push({
+          opId,
+          action: proposal.action,
+          type: proposal.type,
+          key: proposal.key,
+          target: proposal.target,
+          field: proposal.field,
+          shadow: true,
+          shadowKey,
+        });
+      } else if (didApply) {
         ops[opId] = { status: "applied", updatedAt: this.#now() };
         await this.repository.putDocument("learning_operation", opId, {
           status: "applied",
@@ -1685,8 +1904,17 @@ export class AttentionService {
         appliedCount += 1;
       } else {
         const reason =
-          typeof result?.reason === "string" ? result.reason : "not_applied";
-        ops[opId] = { status: "rejected", reason, updatedAt: this.#now() };
+          typeof result?.reason === "string"
+            ? result.reason
+            : typeof result?.errorCode === "string"
+              ? result.errorCode
+              : "not_applied";
+        ops[opId] = {
+          status: "rejected",
+          reason,
+          ...(typeof result?.outcome === "string" ? { outcome: result.outcome } : {}),
+          updatedAt: this.#now(),
+        };
         await this.repository.putDocument("learning_apply", job.jobKey, {
           ops,
           updatedAt: this.#now(),

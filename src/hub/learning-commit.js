@@ -1,8 +1,14 @@
+import { createHash } from "node:crypto";
+
 import {
   guardLearningReply,
   validateProposal,
   UNVERIFIED_LEARNING_REPLY,
 } from "../learning/attention-service.js";
+import {
+  normalizeCandidate,
+  validateCandidate,
+} from "../background/candidates.js";
 
 /**
  * 02-Learning：gateway 已发送结果 → 学习候选提交的唯一桥接层。
@@ -450,4 +456,116 @@ export class LearningCommitBridge {
 
 export function createLearningCommitBridge(options = {}) {
   return new LearningCommitBridge(options);
+}
+
+/**
+ * 已通过 confirmLearningProposals 校验的提案 → 统一 Candidate 信封。
+ * 本函数只做校验与映射，不写任何权威表；真正的 apply 必须交给
+ * background/apply-service 并附带 epoch/来源/权限复核。
+ */
+export function candidateFromConfirmedProposal({
+  proposal,
+  jobKey,
+  jobType = "passive_extract",
+  scopeKey,
+  authority = "memory",
+  opId = null,
+  epoch = 0,
+  expectedVersion = null,
+  sourceSnapshot = null,
+  visibility = "private",
+  mode = "active",
+} = {}) {
+  if (!isRecord(proposal)) {
+    throw new TypeError("candidateFromConfirmedProposal 需要 proposal 对象");
+  }
+  if (typeof scopeKey !== "string" || !scopeKey.trim()) {
+    throw new TypeError("candidateFromConfirmedProposal 需要 scopeKey");
+  }
+  const expectedRev =
+    expectedVersion ?? proposal.expectedRev ?? null;
+  // 优先使用校验器给出的真实来源引用（sourceRefs/sourceKeys），
+  // 仅对旧的手写 proposal.sources 保留回退映射。
+  let evidenceRefs = [];
+  if (Array.isArray(proposal.sourceRefs) && proposal.sourceRefs.length) {
+    for (const ref of proposal.sourceRefs) {
+      const key = cleanId(ref?.sourceKey);
+      if (!key) continue;
+      const entry = { key };
+      if (ref?.sourceVersion !== undefined && ref?.sourceVersion !== null) {
+        entry.version = ref.sourceVersion;
+      }
+      evidenceRefs.push(entry);
+    }
+  } else if (Array.isArray(proposal.sourceKeys) && proposal.sourceKeys.length) {
+    for (const key of proposal.sourceKeys) {
+      const cleaned = cleanId(key);
+      if (cleaned) evidenceRefs.push({ key: cleaned });
+    }
+  } else if (Array.isArray(proposal.sources)) {
+    for (const item of proposal.sources) {
+      const cleaned = cleanId(item);
+      if (cleaned) evidenceRefs.push({ key: cleaned });
+    }
+  }
+  const snapshot =
+    sourceSnapshot && typeof sourceSnapshot === "object"
+      ? sourceSnapshot
+      : {
+          keys: [...new Set(evidenceRefs.map((entry) => entry.key))],
+        };
+  let effectiveOpId = cleanId(opId);
+  if (!effectiveOpId) {
+    const basis = {
+      scopeKey,
+      action: proposal.action ?? null,
+      type: proposal.type ?? null,
+      key: proposal.key ?? null,
+      target: proposal.target ?? null,
+      expectedRev,
+      field: proposal.field ?? null,
+      value: proposal.value ?? null,
+      content: proposal.content ?? null,
+      sources: evidenceRefs.map((entry) =>
+        entry.version === undefined ? entry.key : `${entry.key}@v${entry.version}`,
+      ),
+    };
+    effectiveOpId = `op_${createHash("sha256")
+      .update(JSON.stringify(basis))
+      .digest("hex")
+      .slice(0, 32)}`;
+  }
+  return normalizeCandidate(
+    {
+      jobKey,
+      jobType,
+      scopeKey,
+      authority,
+      action: proposal.action,
+      payload: {
+        type: proposal.type ?? null,
+        field: proposal.field ?? null,
+        target: proposal.target ?? null,
+        expectedRev,
+        value: proposal.value ?? null,
+        quote: proposal.quote ?? null,
+        confidence: proposal.confidence ?? null,
+        importance: proposal.importance ?? null,
+      },
+      evidenceRefs,
+      sourceSnapshot: snapshot,
+      confidence: proposal.confidence ?? null,
+      visibility,
+      epoch,
+      expectedVersion: expectedRev,
+      opId: effectiveOpId,
+      mode,
+    },
+    { now: Date.now() },
+  );
+}
+
+/** 兼容门面：仅供 Apply 前统一校验，不是第二写入口。 */
+export function validateLearningCandidate(input, options = {}) {
+  return validateCandidate(input, options);
 }

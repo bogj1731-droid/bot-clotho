@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { routeForEvent, routeIdForEvent } from "../core/conversation.js";
+import { bucketForJobType, isKnownJobType } from "../background/job-envelope.js";
 
 // 一次模型/网络调用的可信上下文。只保存 route、action、调试 token 和计费
 // 分类等元数据，绝不保存提示词、消息正文或模型输出。没有上下文的付费调用
@@ -103,6 +104,23 @@ export function createEventRuntimeContext(event, options = {}) {
     inputVersion: options.inputVersion ?? 0,
     accessVersion: options.accessVersion ?? 0,
     now: options.now,
+  });
+}
+
+/**
+ * 后台 Job 的上下文：桶只由 Job 类型目录决定，绝不继承聊天的 passive 默认。
+ * 传错/未知类型直接抛错，避免费用被记进错误预算。
+ */
+export function createBackgroundJobRuntimeContext(jobType, { now } = {}) {
+  if (!isKnownJobType(jobType)) {
+    throw new TypeError(`未知后台 Job 类型：${String(jobType)}`);
+  }
+  const bucket = bucketForJobType(jobType);
+  if (!bucket) throw new TypeError(`Job 类型 ${jobType} 缺少预算桶`);
+  return createRuntimeContext({
+    bucket,
+    source: "background",
+    now: now ?? Date.now(),
   });
 }
 

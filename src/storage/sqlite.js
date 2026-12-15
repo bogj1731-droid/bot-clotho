@@ -74,6 +74,10 @@ import {
   mainSql as profileSchemaMainSql,
   yearSql as profileSchemaYearSql,
 } from "./migrations/019-profile-schema.js";
+import {
+  mainSql as backgroundLearningMainSql,
+  yearSql as backgroundLearningYearSql,
+} from "./migrations/020-background-learning.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -166,6 +170,11 @@ const MIGRATIONS = Object.freeze([
     version: 19,
     mainSql: profileSchemaMainSql,
     yearSql: profileSchemaYearSql,
+  }),
+  Object.freeze({
+    version: 20,
+    mainSql: backgroundLearningMainSql,
+    yearSql: backgroundLearningYearSql,
   }),
 ]);
 

@@ -290,7 +290,7 @@ function assertMainSchema(db) {
     .all();
   assert.deepEqual(
     migrations.map((row) => row.version),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19],
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20],
   );
   for (const migration of migrations) {
     assert.ok(Number.isInteger(migration.applied_at));
@@ -356,7 +356,7 @@ function assertYearSchema(db) {
     .all();
   assert.deepEqual(
     migrations.map((row) => row.version),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19],
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20],
   );
   for (const migration of migrations) {
     assert.ok(Number.isInteger(migration.applied_at));
@@ -420,7 +420,7 @@ test("重复打开迁移幂等且数据保留", async (t) => {
 
   const reopened = await ctx.open();
   assertMainSchema(reopened.main);
-  assert.equal(countRows(reopened.main, "schema_migrations"), 18);
+  assert.equal(countRows(reopened.main, "schema_migrations"), 19);
   assert.equal(countRows(reopened.main, "identities"), 1);
   assert.equal(
     reopened.main.prepare("SELECT id FROM identities").get().id,
@@ -529,7 +529,7 @@ test("年库懒开、已有年库发现与schema幂等", async (t) => {
   assert.equal(
     reopened.year(2026).prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()
       .count,
-    18,
+    19,
   );
   assert.equal(
     reopened.year(2026).prepare("SELECT COUNT(*) AS count FROM events").get().count,

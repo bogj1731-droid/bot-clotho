@@ -13,6 +13,7 @@ import {
   supportFallback,
 } from "./support.js";
 import { runWithRuntimeContext } from "./runtime-context.js";
+import { jobTypeForStage3WorkType } from "../background/job-envelope.js";
 
 /**
  * 阶段3最终组装层：把「一次业务工作」收束为一个统一入口。
@@ -331,6 +332,21 @@ export class Stage3Hub {
 
   static get skipCodes() {
     return [...SKIP_CODES];
+  }
+
+  /**
+   * 学习类工作到统一后台 Job 类型的映射；未登记的学习类型返回 null，
+   * 调用方必须继续使用其既有路径，不能猜测成新 Job 或静默启用。
+   */
+  static jobTypeForWork(workOrType) {
+    const type =
+      typeof workOrType === "string" ? workOrType : workOrType?.type ?? null;
+    if (!type || !LEARNING_TYPES.has(type)) return null;
+    return jobTypeForStage3WorkType(type);
+  }
+
+  jobTypeForWork(workOrType) {
+    return Stage3Hub.jobTypeForWork(workOrType);
   }
 
   currentWork() {

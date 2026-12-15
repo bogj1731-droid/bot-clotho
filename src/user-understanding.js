@@ -505,6 +505,7 @@ export class UserUnderstanding {
     canImport = false,
     profiles = null,
     profileService = null,
+    backgroundScheduler = null,
   } = {}) {
     const profileStore = profileService ?? profiles;
     if (typeof root !== "string" || !root.trim()) {
@@ -570,6 +571,29 @@ export class UserUnderstanding {
     this._userEpochs = new Map();
     // 调度点捕获的 origin 只放内存：JSON 绝不持久化调试归属。
     this._workOrigins = new Map();
+    this.backgroundScheduler = null;
+    this.setBackgroundScheduler(backgroundScheduler);
+  }
+
+  /** 注入统一后台 Job runner；只做非阻塞唤醒，不在此执行学习。 */
+  setBackgroundScheduler(scheduler) {
+    if (scheduler === null || scheduler === undefined) {
+      this.backgroundScheduler = null;
+      return;
+    }
+    if (typeof scheduler.kick !== "function") {
+      throw new TypeError("backgroundScheduler 必须提供 kick");
+    }
+    this.backgroundScheduler = scheduler;
+  }
+
+  _kickBackground(jobType) {
+    if (!this.backgroundScheduler) return;
+    try {
+      this.backgroundScheduler.kick(jobType);
+    } catch {
+      // 调度失败不影响已登记素材，后续 tick 仍可处理。
+    }
   }
 
   _workOriginKey(userKey, day) {
@@ -1138,6 +1162,7 @@ export class UserUnderstanding {
           },
         });
         this._rememberWorkOrigin(userKey, day, origin);
+        this._kickBackground("profile_daily");
         return true;
       } catch {
         this._log("RECORD_WRITE_FAILED");
@@ -1205,6 +1230,7 @@ export class UserUnderstanding {
         this._prune(state, dayAt(this.now(), conf.timezone), config);
       });
       this._rememberWorkOrigin(userKey, day, origin);
+      this._kickBackground("profile_daily");
       return true;
     } catch {
       this._log("RECORD_WRITE_FAILED");
@@ -2501,7 +2527,7 @@ export class UserUnderstanding {
     }
   }
 
-  async _runTick() {
+  async _runTick(only = null) {
     await this.init();
     const config = this.getConfig();
     const conf = settings(config);
@@ -2530,6 +2556,7 @@ export class UserUnderstanding {
     }
 
     const dailyQueue = [];
+    if (only !== "weekly") {
     for (const [userKey, user] of Object.entries(this._state.users)) {
       for (const [day, entry] of Object.entries(user.days ?? {})) {
         const hasNewMaterial = this.learning
@@ -2549,11 +2576,13 @@ export class UserUnderstanding {
         }
       }
     }
+    }
     dailyQueue.sort(
       (left, right) =>
         left.day.localeCompare(right.day) ||
         left.userKey.localeCompare(right.userKey),
     );
+    if (only !== "weekly") {
     for (const item of dailyQueue) {
       if (calls >= MAX_AI_CALLS_PER_TICK) break;
       if (this._stopped || runEpoch !== this._epoch) return;
@@ -2563,8 +2592,10 @@ export class UserUnderstanding {
       calls += 1;
       await this._processDaily(item.userKey, item.day, latestConfig);
     }
+    }
 
     if (calls >= MAX_AI_CALLS_PER_TICK) return;
+    if (only === "daily") return;
     const weeklyQueue = [];
     for (const [userKey, user] of Object.entries(this._state.users)) {
       for (const window of this._windowsForUser(
@@ -2673,8 +2704,35 @@ export class UserUnderstanding {
     return this._tickPromise;
   }
 
+  /**
+   * 由统一 runner 的 profile_daily / profile_weekly 处理器调用。
+   * 仍保留旧 gating（配置开关/时间/画像模式兼容），只处理指定队列。
+   */
+  async processBackground(jobType, { config = null } = {}) {
+    if (jobType !== "profile_daily" && jobType !== "profile_weekly") {
+      throw new TypeError(`未知画像 Job 类型：${String(jobType)}`);
+    }
+    if (config && typeof this.getConfig === "function") {
+      // 调用方通常传入同一 getConfig；这里不覆盖工厂，仅确保初始化。
+    }
+    await this.init();
+    if (this._tickPromise) await this._tickPromise;
+    const only = jobType === "profile_daily" ? "daily" : "weekly";
+    this._tickPromise = this._runTick(only)
+      .catch(() => this._log("TICK_FAILED"))
+      .finally(() => {
+        this._tickPromise = null;
+      });
+    return this._tickPromise;
+  }
+
   async start() {
     await this.init();
+    if (this.backgroundScheduler) {
+      this._stopped = false;
+      this._kickBackground("profile_daily");
+      return;
+    }
     if (this._timer) return;
     this._stopped = false;
     const run = () => void this.tick();

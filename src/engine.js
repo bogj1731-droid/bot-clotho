@@ -175,6 +175,7 @@ export class Engine {
     this.webSearch = services.webSearch ?? null;
     this.qzoneComments = services.qzoneComments ?? null;
     this.understanding = services.userUnderstanding ?? null;
+    this.backgroundObserver = services.backgroundObserver ?? null;
     this.profileCompat =
       services.profileCompat ??
       (this.profileService || this.understanding
@@ -2628,25 +2629,42 @@ export class Engine {
     };
   }
 
-  async _recordUnderstanding(event, messages, options = {}) {
+  _recordUnderstanding(event, messages, options = {}) {
     if (
       !this.profileCompat ||
       typeof this.profileCompat.recordTurn !== "function" ||
       !Array.isArray(messages) ||
       messages.length === 0
     ) {
-      return;
+      return false;
     }
     try {
-      await this.profileCompat.recordTurn({
+      if (this.backgroundObserver?.notify) {
+        // 有界本地入队；观察器异步登记素材，提交路径不等待学习。
+        return this.backgroundObserver.notify("profile_material", {
+          event,
+          messages,
+          options: {
+            access: options.access ?? null,
+            sourceSnapshot: options.sourceSnapshot ?? null,
+            verifySnapshot: options.verifySnapshot ?? null,
+          },
+        });
+      }
+      const task = this.profileCompat.recordTurn({
         event,
         messages,
         access: options.access ?? null,
         sourceSnapshot: options.sourceSnapshot ?? null,
         verifySnapshot: options.verifySnapshot ?? null,
       });
+      if (task && typeof task.catch === "function") {
+        task.catch(() => this._logWarning("记录用户画像素材失败"));
+      }
+      return true;
     } catch {
       this._logWarning("记录用户画像素材失败");
+      return false;
     }
   }
 

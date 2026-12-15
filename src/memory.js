@@ -239,6 +239,7 @@ export class MemoryManager {
     sources = null,
     readGate = null,
     memoryService = null,
+    backgroundScheduler = null,
     now = () => Date.now(),
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
@@ -285,6 +286,20 @@ export class MemoryManager {
     this.now = typeof now === "function" ? now : () => Date.now();
     this._queues = new Map();
     this._pending = new Set();
+    this.backgroundScheduler = null;
+    this.setBackgroundScheduler(backgroundScheduler);
+  }
+
+  /** 注入统一后台 Job runner；只做非阻塞唤醒，不在提交路径执行学习。 */
+  setBackgroundScheduler(scheduler) {
+    if (scheduler === null || scheduler === undefined) {
+      this.backgroundScheduler = null;
+      return;
+    }
+    if (typeof scheduler.kick !== "function") {
+      throw new TypeError("backgroundScheduler 必须提供 kick");
+    }
+    this.backgroundScheduler = scheduler;
   }
 
   _stage3Options(origin, fields = {}) {
@@ -456,6 +471,15 @@ export class MemoryManager {
         return this._saveExplicitLearning(registered.input, { config, memory, readGate, access, audience });
       }
       if (!allowModel) return null;
+      if (this.backgroundScheduler) {
+        // 统一后台 Job 路径：提交后仅登记材料并唤醒 runner，不在本轮等待模型。
+        try {
+          this.backgroundScheduler.kick("memory_extract");
+        } catch {
+          // 调度失败不影响已登记输入，后续 tick 仍可处理。
+        }
+        return null;
+      }
       await this._drainLearning({ memoryKey, config, readGate, access });
       return null;
     }
@@ -726,6 +750,37 @@ export class MemoryManager {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * 由统一 runner 的 memory_extract 处理器调用：消费所有 scope 的 pending
+   * memory 输入；预算 bucket 由调用方 runtime context 固定为 background。
+   */
+  async processBackgroundLearning({ config = null, readGate = null } = {}) {
+    if (!this.learning) return { processed: 0, saved: 0 };
+    const resolvedConfig = config ?? (await this.getConfig());
+    const memory = { ...memoryDefaults, ...(resolvedConfig.memory ?? {}) };
+    if (!memory.enabled || !memory.autoExtract) return { processed: 0, saved: 0 };
+    if (resolvedConfig.demo || !resolvedConfig.ai?.apiKey) {
+      return { processed: 0, saved: 0 };
+    }
+    const effectiveReadGate = readGate ?? this.readGate;
+    const inputs = this.learning.pendingInputs({
+      pipeline: "memory",
+      limit: 10,
+    });
+    let processed = 0;
+    let saved = 0;
+    for (const input of inputs) {
+      const result = await this._processLearningInput(
+        input,
+        resolvedConfig,
+        effectiveReadGate,
+      );
+      processed += 1;
+      if (result) saved += 1;
+    }
+    return { processed, saved };
   }
 
   async _drainLearning({ memoryKey, config, readGate, access }) {

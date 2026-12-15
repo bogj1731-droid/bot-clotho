@@ -44,6 +44,12 @@ import { FollowUpScheduler } from "./follow-up.js";
 import { ScenarioScheduler } from "./hub/scenarios/scenario-scheduler.js";
 import { createQzoneScenarioCoordinator } from "./hub/scenarios/qzone.js";
 import { LearningRepository } from "./learning/repository.js";
+import { AttentionService } from "./learning/attention-service.js";
+import { BackgroundObserver } from "./background/observer.js";
+import { BackgroundJobRunner } from "./background/job-runner.js";
+import { ApplyService } from "./background/apply-service.js";
+import { resolveJobMode } from "./background/job-envelope.js";
+import { candidateFromConfirmedProposal } from "./hub/learning-commit.js";
 import { MemoryManager } from "./memory.js";
 import { createMemoryService } from "./memory/service.js";
 import { ProfileService } from "./memory/profile-service.js";
@@ -1229,6 +1235,108 @@ async function main() {
   await userUnderstanding.init();
   const memoryCompat = createMemoryCompat({ memoryService, profileService });
   const profileCompat = createProfileCompat({ profileService, userUnderstanding });
+  const backgroundObserver = new BackgroundObserver({ logger });
+  const backgroundRunner = new BackgroundJobRunner({
+    repository: learning,
+    getConfig,
+    logger,
+  });
+  const backgroundApply = new ApplyService({ repository: learning, logger });
+  // 旁听/主动学习目前没有已定义的生产权威适配器：ApplyService 在 active 下会
+  // 以 adapter_missing 安全跳过，绝不绕过权威直接写表。
+  const backgroundAdapterFor = () => null;
+  const passiveLegacyAllowed = (config) => {
+    const memoryConfig = config?.memory ?? {};
+    return (
+      memoryConfig.enabled !== false &&
+      memoryConfig.autoExtract === true &&
+      memoryConfig.listen?.enabled === true
+    );
+  };
+  const passiveApplyMode = (config = getConfig()) => {
+    const mode = resolveJobMode("passive_extract", config, {
+      legacyAllowed: passiveLegacyAllowed(config),
+    });
+    return mode === "shadow" || mode === "active" ? mode : "off";
+  };
+  const backgroundAttention = new AttentionService({
+    repository: learning,
+    budget,
+    getConfig,
+    logger,
+    readGate,
+    sources,
+    generate: async ({ system, prompt }) => {
+      const config = getConfig();
+      try {
+        const reply = await capabilityHost.chat({
+          config: { ...config.ai, temperature: 0.2 },
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: prompt },
+          ],
+          thinking: "disabled",
+        });
+        return {
+          text: typeof reply?.content === "string" ? reply.content : "",
+          meta: { usage: reply?.usage ?? null },
+        };
+      } catch (error) {
+        const code = typeof error?.code === "string" ? error.code : null;
+        if (
+          error?.definitelyNotSent === true ||
+          code === "NO_API_KEY" ||
+          code === "NO_FETCH" ||
+          code === "INVALID_INPUT"
+        ) {
+          return {
+            ok: false,
+            code,
+            message: String(error?.message ?? error).slice(0, 300),
+            definitelyNotSent: true,
+          };
+        }
+        throw error;
+      }
+    },
+    authorize: async (stage) => {
+      const config = getConfig();
+      if (!passiveLegacyAllowed(config)) return false;
+      if (stage !== "before_request" && stage !== "apply") return false;
+      return passiveApplyMode(config) !== "off";
+    },
+    deferProcessing: true,
+    onQueued: () => backgroundRunner.kick("passive_extract"),
+    applyService: backgroundApply,
+    candidateBuilder: (proposal, context) =>
+      candidateFromConfirmedProposal({
+        proposal,
+        jobKey: context.job?.jobKey,
+        jobType: "passive_extract",
+        scopeKey: context.slice?.scopeKey,
+        authority: "memory",
+        opId: context.opId,
+        epoch: context.epoch ?? 0,
+        expectedVersion:
+          context.expectedVersion ?? proposal.expectedRev ?? null,
+        sourceSnapshot:
+          context.inputs?.find((input) => input?.payload?.sourceSnapshot)?.payload
+            ?.sourceSnapshot ?? null,
+        visibility: "private",
+        mode: context.mode,
+      }),
+    adapterFor: backgroundAdapterFor,
+    resolveApplyMode: () => passiveApplyMode(),
+  });
+  backgroundObserver.subscribe("profile_material", async ({ event, messages, options }) => {
+    await profileCompat.recordTurn({
+      event,
+      messages,
+      access: options?.access ?? null,
+      sourceSnapshot: options?.sourceSnapshot ?? null,
+      verifySnapshot: options?.verifySnapshot ?? null,
+    });
+  });
   // 投影 hook 必须先于待恢复操作/ready 安装：删除清原文与派生，撤权/撤回
   // 只使旧派生失效；感知已见痕迹不在这里清（TTL/重启清理）。
   hub.registerProjectionHook(
@@ -1862,6 +1970,33 @@ async function main() {
     readGate,
     memoryService,
   });
+  memory.setBackgroundScheduler(backgroundRunner);
+  userUnderstanding.setBackgroundScheduler(backgroundRunner);
+  backgroundRunner.registerLegacyHandler("memory_extract", {
+    run: ({ config }) => memory.processBackgroundLearning({ config, readGate }),
+    legacyAllowed: (config) => {
+      const memoryConfig = config?.memory ?? {};
+      return memoryConfig.enabled !== false && memoryConfig.autoExtract !== false;
+    },
+  });
+  for (const jobType of ["profile_daily", "profile_weekly"]) {
+    backgroundRunner.registerLegacyHandler(jobType, {
+      run: ({ config }) =>
+        userUnderstanding.processBackground(
+          jobType === "profile_daily" ? "profile_daily" : "profile_weekly",
+          { config },
+        ),
+      legacyAllowed: (config) => config?.userUnderstanding?.enabled !== false,
+    });
+  }
+  backgroundRunner.registerLegacyHandler("passive_extract", {
+    run: async () => {
+      await backgroundAttention.tick();
+      await backgroundAttention.retryPending();
+    },
+    legacyAllowed: passiveLegacyAllowed,
+    allowShadow: true,
+  });
   let autonomy = null;
   let idleExit = null;
   let replyFlow = null;
@@ -1936,6 +2071,7 @@ async function main() {
       recallService,
       contextBuilder,
       userUnderstanding,
+      backgroundObserver,
       chatExit,
       conversationState,
       webSearch,
@@ -2760,6 +2896,41 @@ async function main() {
         } catch (error) {
           safeLog(logger, "warn", "group participation observe failed", error);
         }
+        // 旁听学习只消费已成功入账的来源事实；默认 listen.enabled=false
+        // 时这里完全不执行，保持旧行为。观察与后续执行均不阻塞当前互动。
+        const passiveConfig = getConfig();
+        const passiveRouteId = routeIdForEvent(event);
+        const passiveText = typeof event.text === "string" ? event.text.trim() : "";
+        if (
+          passiveRouteId &&
+          passiveText &&
+          event.fact &&
+          !isSelfFact(event.fact) &&
+          passiveLegacyAllowed(passiveConfig) &&
+          passiveApplyMode(passiveConfig) !== "off"
+        ) {
+          void backgroundAttention
+            .observe({
+              personaId: String(
+                passiveConfig.persona?.package ||
+                  passiveConfig.persona?.name ||
+                  "default",
+              ),
+              routeId: passiveRouteId,
+              eventId: ledgerEventId,
+              sourceKey: observed.value.key,
+              sourceVersion: observed.value.version ?? 1,
+              speakerId: event.senderId ?? event.userId ?? null,
+              speakerLinkId: event.senderId ?? event.userId ?? null,
+              platformMessageId:
+                event.fact?.platformEventId ?? event.fact?.messageId ?? null,
+              text: passiveText,
+              metadata: event.metadata ?? {},
+            })
+            .catch((error) => {
+              safeLog(logger, "warn", "passive learning observe failed", error);
+            });
+        }
       }
       const gateConfig = getConfig();
       const restrictedSupport = restrictedLocalSupportDanger(event, gateConfig);
@@ -3126,7 +3297,7 @@ async function main() {
   refreshBotRoute();
   await followUp.start();
   await scenarioScheduler.start();
-  await userUnderstanding.start();
+  await backgroundRunner.start();
 
   let closing = false;
   async function shutdown(signal) {
@@ -3136,6 +3307,9 @@ async function main() {
     gate.setReady(false);
     batcher.stop();
     typing.stopAll();
+    await backgroundObserver.flush().catch(() => {});
+    await backgroundRunner.stop();
+    backgroundObserver.close();
     await userUnderstanding.stop();
     if (server) {
       server.closeIdleConnections?.();

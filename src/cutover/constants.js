@@ -11,7 +11,7 @@ export const GOVERNANCE_LOG_VERSION = 2;
 // T12 读取 MemoryStore v1 与当前迁移上限；未来迁移必须同时更新此上限、
 // 数据类别与授权校验，否则新 schema 备份会被拒绝而不是静默降级。
 export const AUTHORITY_MIN_SCHEMA_VERSION = 17;
-export const AUTHORITY_MAX_READABLE_SCHEMA_VERSION = 19;
+export const AUTHORITY_MAX_READABLE_SCHEMA_VERSION = 20;
 
 export const STORAGE_VERSION_LEGACY = "legacy";
 export const STORAGE_VERSION_MEMORY_V1 = "memory-v1";

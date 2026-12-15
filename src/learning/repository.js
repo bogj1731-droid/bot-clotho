@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
 
+import {
+  ACTIVE_JOB_STATUSES,
+  JOB_STATUSES,
+  TERMINAL_JOB_STATUSES,
+  bucketForJobType,
+  canTransitionJob,
+  defaultModeForJobType,
+  isJobMode,
+  jobTypeForPipeline,
+} from "../background/job-envelope.js";
+
 const INPUT_STATUSES = new Set([
   "pending",
   "processing",
@@ -464,16 +475,24 @@ export class LearningRepository {
       if (Number(updated?.changes) !== ids.length) {
         throw new Error("学习输入领取并发冲突");
       }
+      const claimedJobType = jobTypeForPipeline(pipe);
+      const claimedBucket = bucketForJobType(claimedJobType);
       db.prepare(
         `INSERT INTO learning_jobs
-           (job_key, pipeline, scope_key, epoch_json, input_hash, status, started_at)
-         VALUES (?, ?, ?, ?, ?, 'started', ?)`,
+           (job_key, pipeline, scope_key, epoch_json, input_hash, status,
+            job_type, mode, bucket, attempt_count, started_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'started', ?, ?, ?, ?, ?, ?)`,
       ).run(
         jobKey,
         pipe,
         scope,
         JSON.stringify(epochs ?? {}),
         String(inputHash ?? ""),
+        claimedJobType,
+        defaultModeForJobType(claimedJobType),
+        claimedBucket,
+        nextAttempt,
+        timestamp,
         timestamp,
       );
       db.prepare(
@@ -524,10 +543,23 @@ export class LearningRepository {
       result: parseJson(row.result_json, null),
       startedAt: row.started_at,
       finishedAt: row.finished_at,
+      jobType: row.job_type ?? null,
+      mode: row.mode ?? null,
+      bucket: row.bucket ?? null,
+      nextRunAt: row.next_run_at ?? null,
+      attemptCount: row.attempt_count ?? 0,
+      lastError: row.last_error ?? null,
+      updatedAt: row.updated_at ?? row.started_at ?? null,
     };
   }
 
-  listJobs({ pipeline = null, scopeKey = null, status = null, limit = 100 } = {}) {
+  listJobs({
+    pipeline = null,
+    scopeKey = null,
+    status = null,
+    jobType = null,
+    limit = 100,
+  } = {}) {
     const clauses = [];
     const params = [];
     if (pipeline) {
@@ -542,12 +574,16 @@ export class LearningRepository {
       clauses.push("status = ?");
       params.push(requireString(status, "status"));
     }
+    if (jobType) {
+      clauses.push("job_type = ?");
+      params.push(requireString(jobType, "jobType"));
+    }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const capped =
       Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 2000) : 100;
     return this.#all(
       `SELECT * FROM learning_jobs ${where}
-       ORDER BY started_at, job_key LIMIT ?`,
+       ORDER BY COALESCE(started_at, 0), job_key LIMIT ?`,
       ...params,
       capped,
     ).map((row) => this.#mapJob(row));
@@ -559,45 +595,226 @@ export class LearningRepository {
     scopeKey,
     epochs = {},
     inputHash,
+    jobType = null,
+    mode = null,
+    bucket = null,
   }) {
     const key = requireString(jobKey, "jobKey");
+    const pipe = requireString(pipeline, "pipeline");
+    const resolvedType =
+      jobType ?? jobTypeForPipeline(pipe);
+    if (jobType !== null && jobTypeForPipeline(pipe) !== jobType) {
+      throw new TypeError(`jobType ${jobType} 与 pipeline ${pipe} 不匹配`);
+    }
+    const resolvedMode =
+      mode === null ? defaultModeForJobType(resolvedType) : mode;
+    if (!isJobMode(resolvedMode)) throw new TypeError(`未知 Job 模式：${String(resolvedMode)}`);
+    const resolvedBucket =
+      bucket === null ? bucketForJobType(resolvedType) : bucket;
+    if (resolvedBucket !== null && resolvedBucket !== bucketForJobType(resolvedType)) {
+      throw new TypeError(`Job bucket ${resolvedBucket} 与类型不匹配`);
+    }
+    const stamp = this.now();
     const result = await this.#write((db) =>
       db
         .prepare(
           `INSERT OR IGNORE INTO learning_jobs
-             (job_key, pipeline, scope_key, epoch_json, input_hash, status, started_at)
-           VALUES (?, ?, ?, ?, ?, 'started', ?)`,
+             (job_key, pipeline, scope_key, epoch_json, input_hash, status,
+              job_type, mode, bucket, attempt_count, started_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'started', ?, ?, ?, 1, ?, ?)`,
         )
         .run(
           key,
-          requireString(pipeline, "pipeline"),
+          pipe,
           requireString(scopeKey, "scopeKey"),
           JSON.stringify(epochs ?? {}),
           String(inputHash ?? ""),
-          this.now(),
+          resolvedType,
+          resolvedMode,
+          resolvedBucket,
+          stamp,
+          stamp,
         ),
     );
     return Boolean(result?.changes);
   }
 
-  async finishJob(jobKey, status, result = null) {
-    if (!["committed", "unknown", "skipped"].includes(status)) {
-      throw new TypeError(`未知学习作业状态：${String(status)}`);
+  /**
+   * Runner 生成 pending 作业；真正执行前必须由 claimPendingJob 以 CAS 领取。
+   */
+  async insertPendingJob({
+    jobKey,
+    jobType,
+    pipeline,
+    scopeKey,
+    epochs = {},
+    inputHash = "",
+    mode = "off",
+    nextRunAt = null,
+    attemptCount = 0,
+    now = null,
+  }) {
+    const key = requireString(jobKey, "jobKey");
+    const pipe = requireString(pipeline, "pipeline");
+    const type = requireString(jobType, "jobType");
+    if (jobTypeForPipeline(pipe) !== type) {
+      throw new TypeError(`jobType ${type} 与 pipeline ${pipe} 不匹配`);
     }
+    if (!isJobMode(mode)) throw new TypeError(`未知 Job 模式：${String(mode)}`);
+    if (
+      nextRunAt !== null &&
+      (!Number.isSafeInteger(nextRunAt) || nextRunAt < 0)
+    ) {
+      throw new TypeError("nextRunAt 必须是非负安全整数或 null");
+    }
+    if (!Number.isSafeInteger(attemptCount) || attemptCount < 0) {
+      throw new TypeError("attemptCount 必须是非负安全整数");
+    }
+    const stamp = Number.isSafeInteger(now) ? now : this.now();
+    const result = await this.#write((db) =>
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO learning_jobs
+             (job_key, pipeline, scope_key, epoch_json, input_hash, status,
+              job_type, mode, bucket, next_run_at, attempt_count, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          key,
+          pipe,
+          requireString(scopeKey, "scopeKey"),
+          JSON.stringify(epochs ?? {}),
+          String(inputHash ?? ""),
+          type,
+          mode,
+          bucketForJobType(type),
+          nextRunAt,
+          attemptCount,
+          stamp,
+        ),
+    );
+    return Boolean(result?.changes);
+  }
+
+  /** pending → started 的 CAS 领取；到期时间未到/状态不符返回 claimed:false。 */
+  async claimPendingJob(jobKey, { now = null } = {}) {
+    const key = requireString(jobKey, "jobKey");
+    const stamp = Number.isSafeInteger(now) ? now : this.now();
     const changes = await this.#write((db) =>
       db
         .prepare(
-          `UPDATE learning_jobs SET status = ?, result_json = ?, finished_at = ?
-           WHERE job_key = ? AND status = 'started'`,
+          `UPDATE learning_jobs
+             SET status = 'started', attempt_count = attempt_count + 1,
+                 started_at = ?, updated_at = ?, last_error = NULL
+           WHERE job_key = ? AND status = 'pending'
+             AND (next_run_at IS NULL OR next_run_at <= ?)`,
+        )
+        .run(stamp, stamp, key, stamp),
+    );
+    return (changes?.changes ?? 0) > 0;
+  }
+
+  async listReadyJobs({ jobTypes = null, now = null, limit = 50 } = {}) {
+    const stamp = Number.isSafeInteger(now) ? now : this.now();
+    const capped =
+      Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
+    const types = Array.isArray(jobTypes)
+      ? jobTypes.filter((type) => typeof type === "string" && type)
+      : [];
+    const typeClause = types.length
+      ? `AND job_type IN (${types.map(() => "?").join(",")})`
+      : "";
+    const rows = this.#all(
+      `SELECT * FROM learning_jobs
+       WHERE status = 'pending' AND (next_run_at IS NULL OR next_run_at <= ?)
+       ${typeClause}
+       ORDER BY COALESCE(next_run_at, 0), COALESCE(started_at, 0), job_key
+       LIMIT ?`,
+      stamp,
+      ...types,
+      capped,
+    );
+    return rows.map((row) => this.#mapJob(row));
+  }
+
+  /**
+   * 启动恢复：所有遗留 started（含旧 memory/profile 作业）一律转 unknown，
+   * 不自动重放、不推断费用为 0。返回受影响作业供 runner 跳过输入。
+   */
+  async recoverStartedJobs({ now = null } = {}) {
+    const stamp = Number.isSafeInteger(now) ? now : this.now();
+    const rows = this.#all(
+      "SELECT * FROM learning_jobs WHERE status = 'started' ORDER BY job_key",
+    );
+    if (!rows.length) return [];
+    await this.#write((db) => {
+      db.prepare(
+        `UPDATE learning_jobs
+           SET status = 'unknown', finished_at = ?, updated_at = ?,
+               last_error = COALESCE(last_error, 'RECOVERED_STARTED')
+         WHERE status = 'started'`,
+      ).run(stamp, stamp);
+    });
+    return rows.map((row) => this.#mapJob(row));
+  }
+
+  /**
+   * 受状态机约束的终态迁移。started → 任一终态；pending → cancelled。
+   * result 为空时保留原 result_json；lastError 可单独记录。
+   */
+  async transitionJob(
+    jobKey,
+    status,
+    { result = undefined, lastError = null, now = null } = {},
+  ) {
+    if (!JOB_STATUSES.includes(status) || ACTIVE_JOB_STATUSES.includes(status)) {
+      throw new TypeError(`未知学习作业终态：${String(status)}`);
+    }
+    const key = requireString(jobKey, "jobKey");
+    const stamp = Number.isSafeInteger(now) ? now : this.now();
+    const current = this.getJob(key);
+    if (!current) return 0;
+    if (!canTransitionJob(current.status, status)) return 0;
+    if (!TERMINAL_JOB_STATUSES.includes(status)) return 0;
+    const resultJson =
+      result === undefined
+        ? null
+        : result === null
+          ? null
+          : JSON.stringify(result);
+    const changes = await this.#write((db) =>
+      db
+        .prepare(
+          `UPDATE learning_jobs
+             SET status = ?, result_json = COALESCE(?, result_json),
+                 last_error = COALESCE(?, last_error),
+                 finished_at = ?, updated_at = ?
+           WHERE job_key = ? AND status = ?`,
         )
         .run(
           status,
-          result == null ? null : JSON.stringify(result),
-          this.now(),
-          requireString(jobKey, "jobKey"),
+          resultJson,
+          lastError === null || lastError === undefined
+            ? null
+            : String(lastError).slice(0, 500),
+          stamp,
+          stamp,
+          key,
+          current.status,
         ),
     );
     return changes?.changes ?? 0;
+  }
+
+  async finishJob(jobKey, status, result = null) {
+    if (
+      !["committed", "unknown", "skipped", "deferred", "blocked", "cancelled"].includes(
+        status,
+      )
+    ) {
+      throw new TypeError(`未知学习作业状态：${String(status)}`);
+    }
+    return this.transitionJob(jobKey, status, { result });
   }
 
   getDocument(kind, docKey) {
