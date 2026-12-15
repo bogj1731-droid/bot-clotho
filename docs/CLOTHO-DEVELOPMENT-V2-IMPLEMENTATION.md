@@ -18,7 +18,7 @@
 | 08-BridgeManager | 模块发现/生命周期、内置 NapCat/OneBot 模块、controlPlane 开关、账户认领 | `2086d82` | 父级 39/39、config 8/8、10 文件语法通过 | modules 模式下 QQ 官方模块未纳管（尚未在 10 接线）；qzone/autonomy 尚走 facade；MemorySecretStore 重启不保留；切换需重启；真实账号未测 |
 | 09-Autonomy | Candidate catalog/gate/service/executor 与五个主动生产者接线 | `6b62c7b` | 新 7/7；11 个受影响文件 126 项 110 通过 0 失败 16 旧跳过 | 无 HTTP 候选视图，真实发送/模型未测；旧 Autonomy 只读，显式 qzone 工具保留 |
 | 10-Extensions | 统一 capability/preflight、vector/qzoneSpace 配置、Recall 向量检索、媒体能力门 | `3d0d190` | 合约 8/8；定向 68 项 66 通过 2 个既有 input-media 失败；config 8/8；integration 9/9 | qzoneSpace 未接 09 调度/真实权限；capability 无 HTTP/控制台入口；视频生成未实现；真实嵌入/平台/预算未测 |
-| 11-ConsoleRestore | `backup.httpRestoreEnabled` 配置、CutoverService/路由装配；console scope 层与 `/api/console/{memory,profiles,persona,tasks,extensions}` 后端 | `8c6e651` / `b27e953` | 父级 20/20、22/22；T13/T13-R2 新 13/13、既有 38/38、5 文件语法 | 统一控制台前端/导航未做；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges` 保留；无真实恢复/切换 |
+| 11-ConsoleRestore | `backup.httpRestoreEnabled` 配置、CutoverService/路由装配；console scope 层与 `/api/console/{memory,profiles,persona,tasks,extensions}` 后端；T14 前端迁移统一 API、只读画像/候选任务面板 | `8c6e651` / `b27e953` / `90f6a7d` | 父级 20/20、22/22；T13/T13-R2 新 13/13、既有 38/38、5 文件语法；T14 新 3/3、stage8-ui 14/14、语法通过 | 完整统一控制台视觉/导航与旧入口退役未做；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges` 保留；无真实浏览器/恢复/切换 |
 | 12-Cutover | `createMigrationPreviewProvider` 接入 Cutover、gateway 导入收敛、V2 文档 | `38bc87d` | 定向 3/3、父级 34/34 + 149/149 全阶段新测试；index 语法通过 | 旧入口/模块/路由/启动路径保留；无全量套件；无真实备份/恢复/切换/回滚演练 |
 
 ## 配置与默认行为
