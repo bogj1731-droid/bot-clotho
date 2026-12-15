@@ -613,6 +613,49 @@ function decodePathSegment(value) {
   }
 }
 
+const DRAFT_ID_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/u;
+
+function decodeDraftIdSegment(segment) {
+  const draftId = decodePathSegment(segment);
+  if (!DRAFT_ID_SEGMENT_PATTERN.test(draftId)) {
+    throw new RequestError(400, "草稿 ID 无效", "VALIDATION_ERROR");
+  }
+  return draftId;
+}
+
+function sendPersonaDraftResult(res, result) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new Error("PersonaDraftService 返回结果无效");
+  }
+  if (result.ok === true) {
+    const value = result.value;
+    sendJson(
+      res,
+      200,
+      plainObject(value) ? { ok: true, ...value } : { ok: true, value: value ?? null },
+    );
+    return;
+  }
+  const status =
+    Number.isInteger(result.status) && result.status >= 400 && result.status < 600
+      ? result.status
+      : String(result.code ?? "").includes("NOT_FOUND")
+        ? 404
+        : 400;
+  sendJson(res, status, {
+    ok: false,
+    ...(typeof result.code === "string" && result.code
+      ? { code: result.code }
+      : { code: "PERSONA_DRAFT_FAILED" }),
+    ...(typeof result.message === "string" && result.message
+      ? { message: result.message }
+      : { message: "人格草稿操作失败" }),
+    ...(typeof result.retryable === "boolean"
+      ? { retryable: result.retryable }
+      : {}),
+  });
+}
+
 export function createWebServer({
   root,
   stateRoot = root,
@@ -651,6 +694,8 @@ export function createWebServer({
   extensionCapabilities = null,
   // 11-ConsoleRestore：人格发布服务；缺省时 POST /api/console/persona 诚实 503。
   personaPublishService = null,
+  // 11-ConsoleRestore：人格草稿服务；缺省时 /api/console/persona/drafts* 诚实 503。
+  personaDraftService = null,
   // Clotho v2：仅当 bridges.controlPlane === "modules" 时挂载新模块管理路由。
   bridgeModuleManager = null,
   // Clotho v2：CutoverService 由 index 在备份 manager 可用后装配；缺省返回 503。
@@ -1214,6 +1259,20 @@ export function createWebServer({
       );
     }
     return profileService;
+  };
+
+  const requirePersonaDraftService = (method) => {
+    if (
+      !personaDraftService ||
+      typeof personaDraftService[method] !== "function"
+    ) {
+      throw new RequestError(
+        503,
+        "人格草稿服务不可用：服务端未装配 PersonaDraftService",
+        "PERSONA_DRAFTS_UNAVAILABLE",
+      );
+    }
+    return personaDraftService;
   };
 
   const decodeMemoryId = (segment) => {
@@ -1942,6 +2001,82 @@ export function createWebServer({
         const result = await service[action](access, { fieldId });
         sendJson(res, 200, { ok: true, ...result });
         return;
+      }
+
+      if (route === "/api/console/persona/drafts") {
+        if (req.method === "GET") {
+          const service = requirePersonaDraftService("listDrafts");
+          const personaId = (requestUrl.searchParams.get("personaId") ?? "").trim();
+          const result = await service.listDrafts(
+            personaId ? { personaId } : {},
+          );
+          sendPersonaDraftResult(res, result);
+          return;
+        }
+        if (req.method === "POST") {
+          const service = requirePersonaDraftService("createDraft");
+          const body = await readJsonBody(req);
+          if (!plainObject(body)) {
+            throw new RequestError(400, "请求体必须是 JSON 对象", "VALIDATION_ERROR");
+          }
+          const result = await service.createDraft(body);
+          sendPersonaDraftResult(res, result);
+          return;
+        }
+        throw new RequestError(405, "请求方法不受支持", "METHOD_NOT_ALLOWED");
+      }
+
+      const personaDraftMaterialsMatch =
+        /^\/api\/console\/persona\/drafts\/([^/]+)\/materials$/.exec(route);
+      if (personaDraftMaterialsMatch) {
+        requireMethod(req, "GET");
+        const draftId = decodeDraftIdSegment(personaDraftMaterialsMatch[1]);
+        const service = requirePersonaDraftService("getDraftMaterials");
+        const result = await service.getDraftMaterials(draftId);
+        sendPersonaDraftResult(res, result);
+        return;
+      }
+
+      const personaDraftApproveMatch =
+        /^\/api\/console\/persona\/drafts\/([^/]+)\/approve$/.exec(route);
+      if (personaDraftApproveMatch) {
+        requireMethod(req, "POST");
+        const draftId = decodeDraftIdSegment(personaDraftApproveMatch[1]);
+        const service = requirePersonaDraftService("approveDraft");
+        const body = await readJsonBody(req);
+        if (!plainObject(body)) {
+          throw new RequestError(400, "请求体必须是 JSON 对象", "VALIDATION_ERROR");
+        }
+        const result = await service.approveDraft(draftId, body);
+        sendPersonaDraftResult(res, result);
+        return;
+      }
+
+      const personaDraftItemMatch =
+        /^\/api\/console\/persona\/drafts\/([^/]+)$/.exec(route);
+      if (personaDraftItemMatch) {
+        if (req.method !== "GET" && req.method !== "PATCH") {
+          throw new RequestError(405, "请求方法不受支持", "METHOD_NOT_ALLOWED");
+        }
+        const draftId = decodeDraftIdSegment(personaDraftItemMatch[1]);
+        if (req.method === "GET") {
+          const service = requirePersonaDraftService("getDraft");
+          const result = await service.getDraft(draftId);
+          sendPersonaDraftResult(res, result);
+          return;
+        }
+        const service = requirePersonaDraftService("updateDraft");
+        const body = await readJsonBody(req);
+        if (!plainObject(body)) {
+          throw new RequestError(400, "请求体必须是 JSON 对象", "VALIDATION_ERROR");
+        }
+        const result = await service.updateDraft(draftId, body);
+        sendPersonaDraftResult(res, result);
+        return;
+      }
+
+      if (route.startsWith("/api/console/persona/drafts/")) {
+        throw new RequestError(404, "接口不存在", "NOT_FOUND");
       }
 
       if (route === "/api/console/persona") {

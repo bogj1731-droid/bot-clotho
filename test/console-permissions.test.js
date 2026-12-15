@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { defaultConfig, ConfigVersionConflictError } from "../src/config.js";
+import { requiredScopeForRoute } from "../src/console/permissions.js";
 import { createWebServer, listenLocal } from "../src/server.js";
 
 const TOKEN = "t13-console-permissions-test-token";
@@ -261,6 +262,12 @@ test("新控制台端点无 Bearer 时返回 401 且不调用服务", async (t) 
     ["POST", "/api/console/memory", { text: "不应写入" }],
     ["GET", "/api/console/profiles?subjectKey=person-1"],
     ["GET", "/api/console/persona"],
+    ["GET", "/api/console/persona/drafts"],
+    ["POST", "/api/console/persona/drafts", { id: "draft-1" }],
+    ["GET", "/api/console/persona/drafts/draft-1"],
+    ["GET", "/api/console/persona/drafts/draft-1/materials"],
+    ["PATCH", "/api/console/persona/drafts/draft-1", { expectedRev: 1, edits: [] }],
+    ["POST", "/api/console/persona/drafts/draft-1/approve", { expectedRev: 1 }],
     ["GET", "/api/console/tasks"],
     ["GET", "/api/console/extensions"],
     ["GET", "/api/memories"],
@@ -289,6 +296,12 @@ test("受限 consoleScopes 在业务调用前返回 403 FORBIDDEN_SCOPE", async 
     ["GET", "/api/console/profiles?subjectKey=person-1"],
     ["GET", "/api/console/profiles/field-1/history"],
     ["GET", "/api/console/persona"],
+    ["GET", "/api/console/persona/drafts"],
+    ["POST", "/api/console/persona/drafts", { id: "draft-1" }],
+    ["GET", "/api/console/persona/drafts/draft-1"],
+    ["GET", "/api/console/persona/drafts/draft-1/materials"],
+    ["PATCH", "/api/console/persona/drafts/draft-1", { expectedRev: 1, edits: [] }],
+    ["POST", "/api/console/persona/drafts/draft-1/approve", { expectedRev: 1 }],
     ["GET", "/api/console/tasks"],
     ["GET", "/api/console/extensions"],
     ["GET", "/api/settings"],
@@ -618,6 +631,35 @@ test("profile 参数错误与 memory 写拒绝返回稳定错误码", async (t) 
   });
   assert.equal(rejected.status, 400);
   assert.equal(rejected.json.code, "MEMORY_WRITE_REJECTED");
+});
+
+test("人格草稿路由 scope 映射：GET 只读、非 GET 发布，既有映射不变", () => {
+  assert.equal(requiredScopeForRoute("GET", "/api/console/persona/drafts"), "persona:read");
+  assert.equal(
+    requiredScopeForRoute("GET", "/api/console/persona/drafts/draft-1"),
+    "persona:read",
+  );
+  assert.equal(
+    requiredScopeForRoute("GET", "/api/console/persona/drafts/draft-1/materials"),
+    "persona:read",
+  );
+  assert.equal(requiredScopeForRoute("POST", "/api/console/persona/drafts"), "persona:publish");
+  assert.equal(
+    requiredScopeForRoute("PATCH", "/api/console/persona/drafts/draft-1"),
+    "persona:publish",
+  );
+  assert.equal(
+    requiredScopeForRoute("POST", "/api/console/persona/drafts/draft-1/approve"),
+    "persona:publish",
+  );
+  assert.equal(
+    requiredScopeForRoute("DELETE", "/api/console/persona/drafts/draft-1"),
+    "persona:publish",
+  );
+  assert.equal(requiredScopeForRoute("GET", "/api/console/persona"), "persona:read");
+  assert.equal(requiredScopeForRoute("POST", "/api/console/persona"), "persona:publish");
+  assert.equal(requiredScopeForRoute("GET", "/api/console/persona/effective"), "console:read");
+  assert.equal(requiredScopeForRoute("GET", "/api/console/tasks"), "task:read");
 });
 
 test("createWebServer 拒绝未知 scope，避免拼写错误静默改变权限", () => {

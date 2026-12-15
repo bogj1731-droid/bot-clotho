@@ -99,6 +99,12 @@ export function requiredScopeForRoute(method, pathname) {
   if (path === "/api/console/persona/effective") {
     return "console:read";
   }
+  if (
+    path === "/api/console/persona/drafts" ||
+    path.startsWith("/api/console/persona/drafts/")
+  ) {
+    return verb === "GET" ? "persona:read" : "persona:publish";
+  }
   if (path === "/api/console/tasks") {
     return read ? "task:read" : "task:cancel";
   }

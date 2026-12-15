@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17）
 
 本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
@@ -23,7 +23,7 @@
 
 - 记忆：`GET/POST/DELETE /api/console/memory`、`DELETE /api/console/memory/:id`；读取 `memory:read`，写入/删除 `memory:write`。经 `memoryOps`（注入的 `memoryService`，否则 `createLegacyStoreMemoryService(store)`）调用 `read/apply/clear/forget`，新路由不直接读写 Store；错误码：`MEMORY_UNAVAILABLE`(503)、`MEMORY_WRITE_REJECTED`(409 冲突/400 无效)、`MEMORY_CLEAR_REJECTED`(409/400)、`MEMORY_SCOPE_NOT_FOUND`(404)、`MEMORY_NOT_FOUND`(404)。
 - 画像：`GET /api/console/profiles` 与 `GET /api/console/profiles/:fieldId/(history|explain)`，`profile:read`。只读调用 `profileService.view/history/explain`；缺服务 `PROFILE_UNAVAILABLE`(503)；`subjectKey` 缺失/空白、`limit`/`charBudget` 非正整数返回 400 `VALIDATION_ERROR`；`kinds` 支持逗号与重复参数。T16 起新增 `POST /api/console/profiles` 写入（见“T16”节）。
-- 人格：`GET /api/console/persona`（`persona:read`，复用 `consoleView.effectivePersona()`）；原 `/api/console/persona/effective` 保持 `console:read`。
+- 人格：`GET /api/console/persona`（`persona:read`，复用 `consoleView.effectivePersona()`）；原 `/api/console/persona/effective` 保持 `console:read`。T17 起新增 `/api/console/persona/drafts*` 草稿路由（见“T17”节）。
 - 任务：`GET /api/console/tasks`（`task:read`），只调用 `candidateService.viewAll()`，不暴露执行/取消写操作；缺服务 `CANDIDATE_UNAVAILABLE`(503)。
 - 扩展：`GET /api/console/extensions`（`extension:read`），只调用 `extensionCapabilities.list()`；缺服务或返回非数组 `EXTENSION_UNAVAILABLE`(503)。
 - 配置/备份/校验：`GET/PATCH /api/settings`（`config:read/write`；PATCH 保留 `expectedVersion` CAS 与 `DEBUG_CONFIG_LOCKED` / `RESERVED_FIELD` / `VERSION_CONFLICT` / `VALIDATION_ERROR`）、`GET /api/backups`（`backup:read`）、`POST /api/backup`（`backup:create`）、`POST /api/backup/uploads`（`backup:upload`）、`POST /api/restore/validate`（`restore:validate`，仅校验不恢复）。
@@ -60,7 +60,7 @@
 - 安全/错误：使用现有 `readJsonBody`（application/json、大小限制）与 `asSafeError`；未知异常返回 500 `INTERNAL_ERROR`，不回显堆栈或密钥；`sendJson` 继续脱敏。
 - 测试：新增 `test/console-persona-publish.test.js`（6 项）：缺 `persona:publish` scope 时 POST 403 且不调用服务；有 scope 时 body（含 `draftId/expectedVersion/expectedDraftRev`）原样透传（query 参数不参与）并返回 200 与服务结果；服务 409 → HTTP 409、`DRAFT_NOT_FOUND` → 404、`INVALID_PUBLISH` → 400，均无伪造成功；未装配服务 503 `PERSONA_PUBLISH_UNAVAILABLE`；GET 只读不调用 publish、无 Bearer 401。另有真实 `PersonaPublishService` 用例：临时 SQLite 中创建并批准最小草稿，POST 成功发布 200，重复提交返回 409 `APPROVAL_STALE` 且 `persona_packages` 仍只有 1 行；缺 `draftId` 返回 400。
 - 验证：`node --check` 通过 `src/index.js`、`src/server.js`、`src/console/permissions.js`、`test/console-persona-publish.test.js`；`node --test test/console-persona-publish.test.js test/console-permissions.test.js test/server.test.js` 共 30 项通过（30 pass / 0 fail / 0 skip，exit 0，临时回环端口与合成数据）。未运行 `npm test`/全量。
-- 边界：本次未实现草稿创建/修改/批准、审批列表、版本回滚/历史/导出/复制、账号绑定、导入等子路由（仍只提供既有服务与其它路由）；未新增前端发布面板/按钮，未修改 `public/`；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges`、`/api/console/persona/effective` 均保留；未开启 `httpRestoreEnabled`、未执行真实恢复/切换、未访问真实数据/网络/账号、未重启正式服务、未 Git 提交/推送。
+- 边界：本次未实现草稿创建/修改/批准、审批列表、版本回滚/历史/导出/复制、账号绑定、导入等子路由（草稿 HTTP 路由后由 T17 补齐，见下节）；未新增前端发布面板/按钮，未修改 `public/`；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges`、`/api/console/persona/effective` 均保留；未开启 `httpRestoreEnabled`、未执行真实恢复/切换、未访问真实数据/网络/账号、未重启正式服务、未 Git 提交/推送。
 
 ## T16：画像写入控制台 API 切片
 
@@ -71,10 +71,21 @@
 - 验证：`node --check src/server.js`、`node --check test/console-profile-write.test.js` 通过（exit 0）；`node --test test/console-profile-write.test.js test/console-permissions.test.js test/server.test.js` 共 34 项通过（34 pass / 0 fail / 0 skip，exit 0，临时回环端口与合成数据）。未运行 `npm test`/全量。
 - 边界：未新增前端画像写 UI/按钮，未改 `public/`；未实现人格草稿/修改/批准/审批列表、账号绑定/导入等子路由；未实现任务取消或扩展管理写子路由；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges` 保留未退役；未开启 `httpRestoreEnabled`，未执行真实备份/恢复/切换，未访问真实数据/网络/账号、未重启正式服务、未 Git 提交/推送。
 
+## T17：人格草稿控制台 API 切片
+
+- 路由：新增 `GET/POST /api/console/persona/drafts`、`GET /api/console/persona/drafts/:draftId`、`GET /api/console/persona/drafts/:draftId/materials`、`PATCH /api/console/persona/drafts/:draftId`、`POST /api/console/persona/drafts/:draftId/approve`，在新路由内复用 Host/Origin + Bearer 与既有 `readJsonBody`/`sendJson`/`asSafeError`。集合路由只允许 GET/POST，详情只允许 GET/PATCH，素材只允许 GET，批准只允许 POST，其它方法 405 `METHOD_NOT_ALLOWED`。额外路径段、尾斜杠等嵌套路径 404 `NOT_FOUND`。
+- 服务映射：沿用现有 `PersonaDraftService`，路由不直接写 SQLite：集合 GET 调用 `listDrafts({ personaId })`（`personaId` 去空白后非空才传，否则传 `{}`）；集合 POST 调用 `createDraft(body)`；详情 GET 调用 `getDraft(draftId)`；素材 GET 调用 `getDraftMaterials(draftId)`；详情 PATCH 调用 `updateDraft(draftId, body)`；批准 POST 调用 `approveDraft(draftId, body)`。写路由仅在方法、服务与 ID 校验通过后读取 JSON；body 必须是普通对象，解析后的对象原样传给服务，不增删字段。用户提供的 `:draftId` 经安全 URL 解码并按草稿服务同一安全 ID 规则校验（拒绝空、`..`、编码斜杠/百分号等非法值，非法编码 400 `BAD_PATH`，非法 ID 400 `VALIDATION_ERROR`），不存在路径穿越或额外段匹配。
+- 权限映射：`src/console/permissions.js` 中 `/api/console/persona/drafts` 及其子路径 GET 映射 `persona:read`，非 GET（创建/修改/批准等）映射 `persona:publish`；`/api/console/persona` 的 GET/POST 与 `/api/console/persona/effective` 既有映射不变。scope 校验仍先于正文读取与业务调用。
+- 装配/未装配：`src/index.js` 使用现有已初始化 `storage` 在 `PersonaPublishService` 之后构造 `PersonaDraftService(storage)` 并注入 `createWebServer`；`createWebServer` 新增可选参数 `personaDraftService = null`。未装配服务或缺少对应方法时返回 503 `PERSONA_DRAFTS_UNAVAILABLE`（消息包含 PersonaDraftService），不冒充成功、不调用其它服务。
+- 输出/错误：服务成功时 200：普通对象值展开为 `{ ok: true, ...value }`，其它值（包括列表/素材数组、null）返回 `{ ok: true, value }`。失败时优先使用服务整数 `status`（400–599）；否则错误码含 `NOT_FOUND` 映射 404，其余 400；响应保留 `ok:false/code/message/retryable`（`retryable` 仅在布尔值时保留），服务未提供 code/message 时回退 `PERSONA_DRAFT_FAILED` / `人格草稿操作失败`。缺 code/message 不编造成功；服务异常走既有安全 500 `INTERNAL_ERROR`。
+- 测试：新增 `test/console-persona-drafts.test.js`（8 项）：`persona:read` 可读草稿列表/详情/素材但写操作 403、仅有 `persona:publish` 时读操作 403 且服务不被调用；未装配服务或缺少方法 503 `PERSONA_DRAFTS_UNAVAILABLE`；列表 `personaId` 去空白后按需过滤；创建/读取/素材/修改/批准的路由解码、body 原样透传与成功形状；服务 409/404/400 与无有效 status 时的回退映射；写路由非对象 body 400 且不调用服务；405 与非法 ID/嵌套/尾斜杠不调用服务；真实 `PersonaDraftService` 临时 SQLite 用例完成创建→列表→素材→修改→批准，陈旧版本 409、缺失 404、缺 edits 400。`test/console-permissions.test.js` 扩展 scope 直接映射与 401/403 路由列表。
+- 验证：`node --check` 通过 `src/server.js`、`src/index.js`、`src/console/permissions.js`、`test/console-persona-drafts.test.js`、`test/console-permissions.test.js`（exit 0）；`node --test test/console-persona-drafts.test.js test/console-permissions.test.js test/console-persona-publish.test.js test/server.test.js` 共 39 项通过（39 pass / 0 fail / 0 skip，exit 0，临时回环端口与合成数据）。未运行 `npm test`/全量，不构成全量或上线证明。
+- 边界：未实现前端草稿 UI/按钮，未改 `public/`；未新增服务、未删除旧路由或旧 `/api/memories`、`/api/pause`、内联 `/api/bridges`；未启用真实恢复/切换、未访问真实数据/账号/网络、未重启正式服务、未 Git 提交/推送。仍未实现审批列表、版本回滚/历史/导出/复制、账号绑定、导入等子路由。
+
 ## 边界与未覆盖
 
-- T14 已修改 `public/` 前端页面与客户端操作（见上节）；T16 仅新增画像写入 API，未新增前端画像写入 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
-- 仍未实现人格草稿/审批/账号绑定/导入子路由、任务取消/扩展管理写子路由、旧入口退役与真实恢复；这些不在 T16 范围内。
+- T14 已修改 `public/` 前端页面与客户端操作（见上节）；T16 仅新增画像写入 API，T17 仅新增人格草稿 API，均未新增对应前端 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
+- 仍未实现人格草稿的审批列表/版本回滚/历史/导出/复制与前端草稿 UI（T17 仅提供草稿 HTTP 路由）、账号绑定/导入子路由、任务取消/扩展管理写子路由、旧入口退役与真实恢复；这些不在 T16/T17 范围内。
 - 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门（`/api/pause` 已要求 `expectedVersion` CAS），尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
 - T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。
