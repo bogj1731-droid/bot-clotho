@@ -1,0 +1,67 @@
+{
+  "id": "napcat",
+  "name": "NapCat OneBot",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Clotho v2 内置 NapCat/OneBot 模块：包装既有 OneBotAdapter（forward-ws），每个实例只持有一条传输连接。",
+  "entry": "index.js",
+  "compatibility": {
+    "minManager": "1.0.0"
+  },
+  "capabilities": [
+    "onebot-forward-ws",
+    "account-verification",
+    "friend-requests",
+    "history",
+    "interaction",
+    "text",
+    "image"
+  ],
+  "configSchema": {
+    "module": {},
+    "instance": {
+      "url": {
+        "type": "string",
+        "required": true,
+        "minLength": 1,
+        "maxLength": 2048,
+        "restart": true
+      },
+      "token": {
+        "type": "secret",
+        "required": false,
+        "restart": true
+      },
+      "accountId": {
+        "type": "string",
+        "required": true,
+        "minLength": 1,
+        "maxLength": 128,
+        "restart": true
+      },
+      "namespace": {
+        "type": "string",
+        "required": false,
+        "minLength": 1,
+        "maxLength": 60,
+        "default": "default"
+      },
+      "timeoutMs": {
+        "type": "integer",
+        "required": false,
+        "min": 1000,
+        "max": 600000,
+        "default": 10000,
+        "restart": true
+      },
+      "maxReconnectAttempts": {
+        "type": "integer",
+        "required": false,
+        "min": 0,
+        "max": 100,
+        "default": 8,
+        "restart": true
+      }
+    }
+  }
+}

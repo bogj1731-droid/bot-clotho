@@ -2,9 +2,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createBridgeManager } from "./bridges/manager.js";
+import { createBridgeModuleManager } from "./bridges/module-manager/manager.js";
+import { createBridgeAccountBridge } from "./bridges/account-bridge.js";
 import { OneBotClientModule } from "./bridges/modules/onebot-client.js";
 import { QqOfficialModule } from "./bridges/modules/qq-official.js";
-import { feedLegacyBatcher } from "./compat/bridge-ingress.js";
+import {
+  createLegacyEventSink,
+  feedLegacyBatcher,
+} from "./compat/bridge-ingress.js";
 import { chat as aiChat } from "./ai.js";
 import { Autonomy } from "./autonomy.js";
 import { ChatActivityTracker, IdleExitScheduler } from "./chat-activity.js";
@@ -1756,46 +1761,443 @@ async function main() {
   };
   // 事件入口统一为 Bridge 模块 → Manager/Fleet → Ingress → Router；
   // 模块包装现有 adapter，持有同一连接，不建立第二条连接/第二权威。
-  const qqModule = new QqOfficialModule({
-    getConfig,
-    logger,
-    guardSend: sendGuard,
-    bridgeId: "qq-official",
-    instanceId: "legacy-qq",
-    platform: "qq",
-    ingress,
-    router,
-    onLegacyEvent: (legacyEvent) =>
-      handleLegacyFallbackEvent(qqModule.adapter, legacyEvent),
-  });
-  // 唯一 OneBot 传输由 BridgeManager 持有；旧 config.onebot 在这里投影为
-  // legacy-napcat 实例，其余消费者继续拿同一个 adapter，避免第二客户端/第二权威。
-  const bridges = createBridgeManager({
-    getConfig,
-    logger,
-    guardSend: sendGuard,
-    guardAction: actionGuard,
-  });
-  const onebotModule = new OneBotClientModule({
-    manager: bridges,
-    bridgeId: "onebot-bridge",
-    instanceId: "legacy-napcat",
-    platform: "onebot",
-    ingress,
-    router,
-    onLegacyEvent: (legacyEvent) =>
-      handleLegacyFallbackEvent(bridges.primary, legacyEvent),
-  });
-  const onebot = bridges.primary;
-  // 空间/定时工作没有入站事件，只能使用真实 bot 账号构造的合法 qzone route；
-  // managed 模式必须使用绑定的 NapCat provider route，不能从当前默认实例猜。
-  const botRoute = bridges.qzoneRoute();
-  const refreshBotRoute = () => {
+  // bridges.controlPlane=legacy（默认）保持旧 BridgeManager/OneBotClientModule
+  // 装配完全不变；只有显式 controlPlane=modules 时才由 BridgeModuleManager
+  // 单独承担模块生命周期，绝不构造旧管理器/旧连接（互斥单一 owner）。
+  const bridgeControlPlane =
+    getConfig()?.bridges?.controlPlane === "modules" ? "modules" : "legacy";
+  const moduleAdapterByInstance = new Map();
+  const moduleSinkByInstance = new Map();
+  const moduleLegacyAdapters = new WeakMap();
+  let moduleEventChain = Promise.resolve();
+  let moduleOneBotPrimaryInstanceId = null;
+  let moduleFenceHandler = null;
+  let moduleOwnerChangeHandler = null;
+  let lastModuleOwnerKey = null;
+  let bridgeModuleManager = null;
+
+  let qqModule;
+  let bridges;
+  let onebotModule;
+  let onebot;
+  let botRoute;
+
+  function listModuleAdapters() {
+    const seen = new Set();
+    const entries = [];
+    for (const entry of moduleAdapterByInstance.values()) {
+      if (!entry || !entry.adapter || seen.has(entry.adapter)) continue;
+      seen.add(entry.adapter);
+      entries.push(entry);
+    }
+    return entries;
+  }
+
+  function moduleAdapterReady(adapter) {
+    try {
+      return adapter?.status?.()?.ready === true;
+    } catch {
+      return false;
+    }
+  }
+
+  function pickPrimaryModuleAdapter() {
+    const entries = listModuleAdapters();
+    if (entries.length === 0) return null;
+    if (moduleOneBotPrimaryInstanceId) {
+      const primaryEntry = entries.find(
+        (entry) => entry.instanceId === moduleOneBotPrimaryInstanceId,
+      );
+      if (primaryEntry && moduleAdapterReady(primaryEntry.adapter)) {
+        return primaryEntry.adapter;
+      }
+    }
+    const readyEntry = entries.find((entry) =>
+      moduleAdapterReady(entry.adapter),
+    );
+    if (readyEntry) return readyEntry.adapter;
+    if (moduleOneBotPrimaryInstanceId) {
+      const primaryEntry = entries.find(
+        (entry) => entry.instanceId === moduleOneBotPrimaryInstanceId,
+      );
+      if (primaryEntry) return primaryEntry.adapter;
+    }
+    return entries[0].adapter;
+  }
+
+  function selectMatchingModuleAdapter(event) {
+    if (!event || typeof event !== "object") return null;
+    const entries = listModuleAdapters();
+    if (entries.length === 0) return null;
+    const route = event.route ?? event.fact?.route ?? null;
+    const target = event.target ?? event.fact?.target ?? null;
+    const instanceId = target?.instanceId ?? event.instanceId ?? null;
+    if (
+      instanceId !== null &&
+      instanceId !== undefined &&
+      String(instanceId).trim() !== ""
+    ) {
+      const match = entries.find(
+        (entry) => String(entry.instanceId) === String(instanceId),
+      );
+      if (match) return match.adapter;
+    }
+    const botAccountId = route?.botAccountId ?? target?.accountId ?? null;
+    const namespace = route?.namespace ?? target?.namespace ?? null;
+    const hasNamespace =
+      namespace !== null &&
+      namespace !== undefined &&
+      String(namespace).trim() !== "";
+    const hasBotAccount =
+      botAccountId !== null &&
+      botAccountId !== undefined &&
+      String(botAccountId).trim() !== "";
+    if (hasBotAccount) {
+      const matches = entries.filter((entry) => {
+        const adapter = entry.adapter;
+        const observed = adapter.observedAccountId;
+        if (
+          observed === null ||
+          observed === undefined ||
+          String(observed).trim() === ""
+        ) {
+          return false;
+        }
+        if (String(observed) !== String(botAccountId)) return false;
+        if (!hasNamespace) return true;
+        const adapterNamespace =
+          adapter.target?.().namespace ?? entry.namespace ?? "default";
+        return String(adapterNamespace) === String(namespace);
+      });
+      return matches.length === 1 ? matches[0].adapter : null;
+    }
+    if (hasNamespace) {
+      const matches = entries.filter((entry) => {
+        const adapterNamespace =
+          entry.adapter.target?.().namespace ?? entry.namespace ?? "default";
+        return String(adapterNamespace) === String(namespace);
+      });
+      return matches.length === 1 ? matches[0].adapter : null;
+    }
+    return null;
+  }
+
+  function requireModuleAdapter(event, operation = "operation") {
+    const entries = listModuleAdapters();
+    if (entries.length === 0) {
+      const error = new Error(
+        `controlPlane=modules：没有可用 OneBot 模块实例执行 ${operation}`,
+      );
+      error.code = "ONEBOT_MODULE_UNAVAILABLE";
+      throw error;
+    }
+    const route = event?.route ?? event?.fact?.route ?? null;
+    const target = event?.target ?? event?.fact?.target ?? null;
+    const explicit =
+      event &&
+      typeof event === "object" &&
+      ((route?.botAccountId !== undefined &&
+        route?.botAccountId !== null &&
+        String(route.botAccountId).trim() !== "") ||
+        (target?.instanceId !== undefined &&
+          target?.instanceId !== null &&
+          String(target.instanceId).trim() !== "") ||
+        (target?.accountId !== undefined &&
+          target?.accountId !== null &&
+          String(target.accountId).trim() !== "") ||
+        (route?.namespace !== undefined &&
+          route?.namespace !== null &&
+          String(route.namespace).trim() !== ""));
+    const matched = selectMatchingModuleAdapter(event);
+    if (matched) return matched;
+    if (explicit) {
+      const error = new Error(
+        `controlPlane=modules：无法按 route/target 唯一匹配 OneBot 模块实例执行 ${operation}`,
+      );
+      error.code = "ONEBOT_MODULE_AMBIGUOUS";
+      throw error;
+    }
+    if (entries.length === 1) return entries[0].adapter;
+    const ready = entries.filter((entry) =>
+      moduleAdapterReady(entry.adapter),
+    );
+    if (ready.length === 1) return ready[0].adapter;
+    const error = new Error(
+      `controlPlane=modules：存在多个 OneBot 模块实例，无法无歧义执行 ${operation}`,
+    );
+    error.code = "ONEBOT_MODULE_AMBIGUOUS";
+    throw error;
+  }
+
+  function createOneBotModuleFacade() {
+    const target = {
+      channel: "onebot",
+      get adapter() {
+        return pickPrimaryModuleAdapter();
+      },
+      get observedAccountId() {
+        return pickPrimaryModuleAdapter()?.observedAccountId ?? null;
+      },
+      get selfId() {
+        return pickPrimaryModuleAdapter()?.selfId ?? null;
+      },
+      status() {
+        const adapter = pickPrimaryModuleAdapter();
+        if (!adapter) {
+          return {
+            channel: "onebot",
+            enabled: false,
+            running: false,
+            state: "stopped",
+            ready: false,
+            selfId: null,
+            observedAccountId: null,
+            accountKey: null,
+            reason: "no-active-module-instance",
+          };
+        }
+        const status = adapter.status?.();
+        return status && typeof status === "object"
+          ? status
+          : { channel: "onebot", ready: false, state: "unknown" };
+      },
+      target() {
+        const adapter = pickPrimaryModuleAdapter();
+        return adapter?.target?.() ?? null;
+      },
+      canServe(route) {
+        if (route?.platform !== "onebot") return false;
+        const readyEntries = listModuleAdapters().filter((entry) =>
+          moduleAdapterReady(entry.adapter),
+        );
+        if (readyEntries.length === 0) return false;
+        const botAccountId =
+          route.botAccountId !== undefined && route.botAccountId !== null
+            ? String(route.botAccountId).trim()
+            : "";
+        const namespace =
+          route.namespace !== undefined && route.namespace !== null
+            ? String(route.namespace).trim()
+            : "";
+        if (!botAccountId) return readyEntries.length === 1;
+        return readyEntries.some(
+          (entry) =>
+            String(entry.adapter.observedAccountId ?? "") === botAccountId &&
+            (!namespace ||
+              String(
+                entry.adapter.target?.().namespace ??
+                  entry.namespace ??
+                  "default",
+              ) === namespace),
+        );
+      },
+      interactionCapabilities(event) {
+        const adapter =
+          selectMatchingModuleAdapter(event) ?? pickPrimaryModuleAdapter();
+        if (!adapter || typeof adapter.interactionCapabilities !== "function") {
+          return {};
+        }
+        return adapter.interactionCapabilities(event) ?? {};
+      },
+    };
+    return new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (typeof prop !== "string") return Reflect.get(obj, prop, receiver);
+        if (prop in obj) return Reflect.get(obj, prop, receiver);
+        const primary = pickPrimaryModuleAdapter();
+        if (primary) {
+          const value = primary[prop];
+          if (typeof value !== "function") return value;
+        }
+        return (...args) => {
+          const adapter = requireModuleAdapter(args[0], prop);
+          const value = adapter[prop];
+          if (typeof value !== "function") return value;
+          return value.apply(adapter, args);
+        };
+      },
+    });
+  }
+
+  function createBridgesModuleFacade() {
+    return {
+      get primary() {
+        return onebot;
+      },
+      async status() {
+        const entries = listModuleAdapters();
+        const instances = entries.map((entry) => {
+          let status = null;
+          try {
+            status = entry.adapter.status?.() ?? null;
+          } catch {
+            status = null;
+          }
+          return {
+            instanceId: entry.instanceId,
+            moduleId: entry.moduleId,
+            epoch: entry.epoch,
+            ...(status && typeof status === "object" ? status : {}),
+          };
+        });
+        const ready = instances.some((item) => item.ready === true);
+        return {
+          channel: "onebot",
+          mode: "managed",
+          controlPlane: "modules",
+          registryCount: entries.length,
+          ready,
+          state: ready
+            ? "ready"
+            : (instances[0]?.state ?? "stopped"),
+          instances,
+        };
+      },
+      canServe(route) {
+        return onebot.canServe(route);
+      },
+      qzoneAdapter() {
+        return onebot;
+      },
+      qzoneRoute() {
+        return botRoute;
+      },
+      async reconcile() {
+        return bridgeModuleManager
+          ? bridgeModuleManager.reconcile()
+          : { ok: false, modules: [] };
+      },
+      setFenceHandler(handler) {
+        moduleFenceHandler = handler;
+      },
+      setOwnerChangeHandler(handler) {
+        moduleOwnerChangeHandler = handler;
+      },
+      configEffective() {
+        return getConfig()?.bridges ?? {};
+      },
+      capabilities() {
+        return [];
+      },
+    };
+  }
+
+  function createDisabledQqModuleFacade() {
+    return {
+      get adapter() {
+        return null;
+      },
+      async start() {},
+      async stop() {},
+      async status() {
+        return {
+          channel: "qq",
+          enabled: false,
+          running: false,
+          ready: false,
+          state: "disabled",
+          reason:
+            "controlPlane=modules：qq-official 未由 BridgeModuleManager 接管",
+        };
+      },
+      setFriendRequestHandler() {},
+    };
+  }
+
+  if (bridgeControlPlane === "modules") {
+    const bridgeAccountBridge = createBridgeAccountBridge({
+      accountService: personaAccountService,
+    });
+    bridgeModuleManager = createBridgeModuleManager({
+      modulesDir: path.join(ROOT, "src", "bridges", "modules"),
+      statePath: path.join(stateRoot, "bridge-modules.json"),
+      rootDir: stateRoot,
+      getConfig,
+      logger,
+      onAccountClaim: (claim) => bridgeAccountBridge.onAccountClaim(claim),
+      onEvent: (envelope) => queueModuleBridgeEvent(envelope),
+    });
+    // 模块模式没有旧 qzoneRoute 投影；先给合法空 route，首个核验通过的
+    // OneBot 实例上线后再由 refreshBotRoute 绑定真实 bot 账号。
+    botRoute = {
+      platform: "onebot",
+      namespace: "default",
+      botAccountId: "",
+      conversationType: "qzone_thread",
+      conversationId: "",
+    };
+    qqModule = createDisabledQqModuleFacade();
+    onebot = createOneBotModuleFacade();
+    bridges = createBridgesModuleFacade();
+    onebotModule = {
+      get adapter() {
+        return pickPrimaryModuleAdapter();
+      },
+      async start() {},
+      async stop() {},
+      async status() {
+        return onebot.status();
+      },
+      setFriendRequestHandler() {},
+    };
+    console.log("Bridge 控制面：modules（OneBot 模块由 BridgeModuleManager 独占管理）");
+  } else {
+    qqModule = new QqOfficialModule({
+      getConfig,
+      logger,
+      guardSend: sendGuard,
+      bridgeId: "qq-official",
+      instanceId: "legacy-qq",
+      platform: "qq",
+      ingress,
+      router,
+      onLegacyEvent: (legacyEvent) =>
+        handleLegacyFallbackEvent(qqModule.adapter, legacyEvent),
+    });
+    // 唯一 OneBot 传输由 BridgeManager 持有；旧 config.onebot 在这里投影为
+    // legacy-napcat 实例，其余消费者继续拿同一个 adapter，避免第二客户端/第二权威。
+    bridges = createBridgeManager({
+      getConfig,
+      logger,
+      guardSend: sendGuard,
+      guardAction: actionGuard,
+    });
+    onebotModule = new OneBotClientModule({
+      manager: bridges,
+      bridgeId: "onebot-bridge",
+      instanceId: "legacy-napcat",
+      platform: "onebot",
+      ingress,
+      router,
+      onLegacyEvent: (legacyEvent) =>
+        handleLegacyFallbackEvent(bridges.primary, legacyEvent),
+    });
+    onebot = bridges.primary;
+    // 空间/定时工作没有入站事件，只能使用真实 bot 账号构造的合法 qzone route；
+    // managed 模式必须使用绑定的 NapCat provider route，不能从当前默认实例猜。
+    botRoute = bridges.qzoneRoute();
+  }
+
+  function refreshBotRoute() {
+    if (bridgeControlPlane === "modules") {
+      const adapter = pickPrimaryModuleAdapter();
+      const accountId =
+        adapter && adapter.observedAccountId !== null && adapter.observedAccountId !== undefined
+          ? String(adapter.observedAccountId).trim()
+          : "";
+      const target = adapter?.target?.();
+      if (target?.namespace && typeof target.namespace === "string") {
+        botRoute.namespace = target.namespace;
+      }
+      botRoute.botAccountId = accountId;
+      botRoute.conversationId = accountId;
+      return Boolean(accountId);
+    }
     const route = bridges.qzoneRoute();
     botRoute.botAccountId = route.botAccountId;
     botRoute.conversationId = route.conversationId;
     return Boolean(route.botAccountId);
-  };
+  }
   refreshBotRoute();
   stage3State.instance = new Stage3Hub({
     actions,
@@ -3066,9 +3468,137 @@ async function main() {
     }
   }
 
+  // BridgeModuleManager 模块事件 → 既有 Ingress/Router 单链。每个实例只
+  // 构建一个 sink，legacyEvent 到 adapter 的映射用于 Router 上下文回查，
+  // 不建立第二套连接/第二权威；事件串行进入 sink，保持同 route 串行。
+  function getModuleLegacySink(instanceId, moduleId, epoch, adapter) {
+    const existing = moduleSinkByInstance.get(instanceId);
+    if (
+      existing &&
+      existing.moduleId === moduleId &&
+      existing.epoch === epoch &&
+      existing.adapter === adapter
+    ) {
+      return existing.sink;
+    }
+    const namespace =
+      adapter?.target?.()?.namespace &&
+      typeof adapter.target().namespace === "string"
+        ? adapter.target().namespace
+        : "default";
+    const sink = createLegacyEventSink({
+      ingress,
+      router,
+      bridgeId: `${moduleId}:${instanceId}`,
+      instanceId,
+      instanceEpoch:
+        Number.isInteger(epoch) && epoch >= 0 ? epoch : 0,
+      platform: "onebot",
+      namespace,
+      onLegacyEvent: (legacyEvent) =>
+        handleLegacyFallbackEvent(adapter, legacyEvent),
+    });
+    moduleSinkByInstance.set(instanceId, {
+      moduleId,
+      epoch,
+      adapter,
+      sink,
+    });
+    return sink;
+  }
+
+  function queueModuleBridgeEvent(envelope) {
+    if (!envelope || typeof envelope !== "object") return;
+    const { moduleId, instanceId, epoch, event } = envelope;
+    if (!event || typeof event !== "object") return;
+    const adapter = event.adapter ?? null;
+    if (adapter && typeof adapter === "object") {
+      const listed = adapter.target?.() ?? {};
+      const previous = moduleAdapterByInstance.get(instanceId);
+      if (
+        !previous ||
+        previous.adapter !== adapter ||
+        previous.epoch !== epoch
+      ) {
+        moduleSinkByInstance.delete(instanceId);
+      }
+      moduleAdapterByInstance.set(instanceId, {
+        adapter,
+        moduleId,
+        instanceId,
+        epoch,
+        namespace:
+          typeof listed.namespace === "string" && listed.namespace.trim()
+            ? listed.namespace
+            : "default",
+        platform:
+          typeof listed.platform === "string" && listed.platform.trim()
+            ? listed.platform
+            : "onebot",
+      });
+      if (!moduleOneBotPrimaryInstanceId) {
+        moduleOneBotPrimaryInstanceId = instanceId;
+      }
+    }
+    if (event.kind === "legacy-event") {
+      const legacyEvent = event.legacyEvent;
+      if (!adapter || !legacyEvent || typeof legacyEvent !== "object") return;
+      moduleLegacyAdapters.set(legacyEvent, adapter);
+      const sink = getModuleLegacySink(instanceId, moduleId, epoch, adapter);
+      moduleEventChain = moduleEventChain
+        .then(() => sink(legacyEvent))
+        .catch((error) => {
+          safeLog(logger, "warn", "bridge module event failed", error);
+          return null;
+        });
+      return;
+    }
+    if (event.kind === "friend-request") {
+      if (!adapter || !event.fact) return;
+      moduleEventChain = moduleEventChain
+        .then(() => friendRequests.ingest(event.fact))
+        .then((result) => {
+          if (result && result.ok === false) {
+            safeLog(logger, "warn", `friend request pending: ${result.code}`);
+          }
+          return result;
+        })
+        .catch((error) => {
+          safeLog(logger, "warn", "bridge module friend request failed", error);
+          return null;
+        });
+      return;
+    }
+    if (event.kind === "adapter-status") {
+      try {
+        refreshBotRoute();
+      } catch (error) {
+        safeLog(logger, "warn", "bridge module route refresh failed", error);
+      }
+      if (moduleOwnerChangeHandler) {
+        const ownerKey = `${adapter?.target?.().namespace ?? "default"}:${
+          adapter?.observedAccountId ?? ""
+        }`;
+        if (ownerKey !== lastModuleOwnerKey) {
+          lastModuleOwnerKey = ownerKey;
+          try {
+            moduleOwnerChangeHandler();
+          } catch (error) {
+            safeLog(logger, "warn", "bridge module owner handler failed", error);
+          }
+        }
+      }
+    }
+  }
+
   // 缺少原生 platformEventId 的消息不能合成标准键：留在旧路径，
   // 先经旧 ingress 采集门，再由兼容处理器喂 batcher（保持旧账本键/幂等）。
   function adapterForLegacyEvent(event) {
+    const mapped =
+      event && typeof event === "object"
+        ? moduleLegacyAdapters.get(event)
+        : null;
+    if (mapped) return mapped;
     return event?.channel === "qq" ? qqModule.adapter : bridges.primary;
   }
 
@@ -3201,6 +3731,56 @@ async function main() {
 
   async function reconnect() {
     typing.stopAll();
+    if (bridgeControlPlane === "modules") {
+      const errors = [];
+      let closeResult = null;
+      try {
+        closeResult = await bridgeModuleManager.close();
+      } catch (error) {
+        errors.push(`OneBot 模块停止: ${error?.message ?? "失败"}`);
+      }
+      for (const item of closeResult?.modules ?? []) {
+        if (item && item.ok === false) {
+          errors.push(
+            `${item.moduleId ?? "module"}: ${item.error?.message ?? "停止失败"}`,
+          );
+        }
+      }
+      let reconcileResult = null;
+      try {
+        reconcileResult = await bridgeModuleManager.reconcile();
+      } catch (error) {
+        errors.push(`OneBot 模块启动: ${error?.message ?? "失败"}`);
+      }
+      for (const item of reconcileResult?.modules ?? []) {
+        if (item && item.ok === false) {
+          errors.push(
+            `${item.moduleId ?? "module"}: ${item.error?.message ?? "启动失败"}`,
+          );
+        }
+        for (const instance of item?.instanceResults ?? []) {
+          if (instance && instance.ok === false) {
+            errors.push(
+              `${item.moduleId ?? "module"}/${instance.instanceId ?? "instance"}: ${
+                instance.error?.message ?? "启动失败"
+              }`,
+            );
+          }
+        }
+      }
+      try {
+        qzoneEdge.invalidateSession?.();
+      } catch (error) {
+        safeLog(logger, "warn", "qzone session invalidate after reconnect failed", error);
+      }
+      refreshBotRoute();
+      return {
+        status: errors.length ? "partial" : "ok",
+        errors,
+        qq: await qqModule.status(),
+        onebot: await bridges.status(),
+      };
+    }
     await Promise.allSettled([qqModule.stop(), onebotModule.stop()]);
     const results = await Promise.allSettled([
       qqModule.start(),
@@ -3271,6 +3851,8 @@ async function main() {
       store,
       engine: runtimeEngine,
       adapters: { qq: qqModule, onebot: bridges },
+      bridgeModuleManager:
+        bridgeControlPlane === "modules" ? bridgeModuleManager : null,
       qzone,
       qzoneComments,
       autonomy,
@@ -3318,10 +3900,30 @@ async function main() {
     console.log("控制台仅监听 127.0.0.1。上面的随机令牌只保存在当前浏览器会话。");
   }
 
-  await Promise.all([
-    startModule(qqModule, "QQ"),
-    startModule(onebotModule, "OneBot"),
-  ]);
+  if (bridgeControlPlane === "modules") {
+    // modules 只启动状态里显式 enabled/desiredEnabled 的模块/实例；
+    // 不自动导入或启用旧 config.onebot，不建立第二条连接。
+    try {
+      const result = await bridgeModuleManager.reconcile();
+      for (const item of result?.modules ?? []) {
+        if (item && item.ok === false) {
+          safeLog(
+            logger,
+            "error",
+            `bridge module ${item.moduleId ?? "unknown"} failed to reconcile`,
+            item.error,
+          );
+        }
+      }
+    } catch (error) {
+      safeLog(logger, "error", "bridge modules reconcile failed", error);
+    }
+  } else {
+    await Promise.all([
+      startModule(qqModule, "QQ"),
+      startModule(onebotModule, "OneBot"),
+    ]);
+  }
   refreshBotRoute();
   await followUp.start();
   await scenarioScheduler.start();
@@ -3356,8 +3958,10 @@ async function main() {
       qzoneScenario.stop(),
       scenarioScheduler.stop(),
       followUp.stop(),
-      qqModule.stop(),
-      onebotModule.stop(),
+      bridgeControlPlane === "modules"
+        ? bridgeModuleManager.close()
+        : qqModule.stop(),
+      bridgeControlPlane === "modules" ? Promise.resolve() : onebotModule.stop(),
       qzone.stop(),
     ]);
     await Promise.allSettled([...inflightEvents.values()]);

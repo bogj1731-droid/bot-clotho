@@ -19,6 +19,7 @@ import {
 } from "./console/settings.js";
 import { createConsoleView } from "./console/view.js";
 import { listBridgeModules } from "./bridges/registry.js";
+import { BRIDGE_API_PREFIX, createBridgeRoutes } from "./server/bridge-routes.js";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PUBLIC_DIR = path.resolve(MODULE_DIR, "..", "public");
@@ -599,6 +600,8 @@ export function createWebServer({
   profileService = null,
   memoryCompat = null,
   profileCompat = null,
+  // Clotho v2：仅当 bridges.controlPlane === "modules" 时挂载新模块管理路由。
+  bridgeModuleManager = null,
   logger = console,
 } = {}) {
   if (typeof root !== "string" || !root) throw new TypeError("root is required");
@@ -626,6 +629,26 @@ export function createWebServer({
   ) {
     throw new TypeError("debugSessions must provide start/status");
   }
+  if (
+    bridgeModuleManager !== null &&
+    (typeof bridgeModuleManager !== "object" ||
+      typeof bridgeModuleManager.listModules !== "function" ||
+      typeof bridgeModuleManager.listAccounts !== "function")
+  ) {
+    throw new TypeError("bridgeModuleManager must be a BridgeModuleManager instance or null");
+  }
+  const bridgeRoutes = bridgeModuleManager
+    ? createBridgeRoutes({
+        manager: bridgeModuleManager,
+        authorize: async (req) => {
+          assertRequestBoundary(req);
+          requireBearer(req, token);
+          return true;
+        },
+        readJsonBody: (req, limit) => readOptionalJsonBody(req, limit),
+        sendJson,
+      })
+    : null;
 
   const extensionSources = Object.fromEntries(
     Object.entries({ qzone, qzoneComments, stickers, autonomy, reconnect }).filter(
@@ -958,6 +981,32 @@ export function createWebServer({
       assertRequestBoundary(req);
       requireBearer(req, token);
       const route = requestUrl.pathname;
+      const bridgePlane =
+        getConfig()?.bridges?.controlPlane === "modules" ? "modules" : "legacy";
+      if (
+        route === BRIDGE_API_PREFIX ||
+        route.startsWith(`${BRIDGE_API_PREFIX}/`)
+      ) {
+        if (bridgePlane === "modules") {
+          if (!bridgeRoutes) {
+            sendJson(res, 503, {
+              ok: false,
+              error: {
+                code: "BRIDGE_CONTROL_PLANE_UNAVAILABLE",
+                message: "bridges.controlPlane=modules 需要服务端装配 BridgeModuleManager",
+              },
+            });
+            return;
+          }
+          const handled = await bridgeRoutes(req, res);
+          if (handled) return;
+          sendJson(res, 404, {
+            ok: false,
+            error: { code: "ROUTE_NOT_FOUND", message: "未知桥接管理路由" },
+          });
+          return;
+        }
+      }
       if (route.startsWith("/api/governance/")) {
         const handled = await handleGovernanceApi(req, res, route, requestUrl);
         if (handled) return;

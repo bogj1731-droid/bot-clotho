@@ -123,11 +123,13 @@ function normalizeReportedAccounts(list) {
     let accountId;
     let platform = "unknown";
     let namespace = "default";
+    let displayName = null;
     if (typeof item === "string") accountId = item;
     else if (isPlainObject(item)) {
       accountId = item.accountId ?? item.id ?? item.userId ?? item.uin;
       if (typeof item.platform === "string" && item.platform.trim()) platform = item.platform.trim().slice(0, 40);
       if (typeof item.namespace === "string" && item.namespace.trim()) namespace = item.namespace.trim().slice(0, 60);
+      if (typeof item.displayName === "string" && item.displayName.trim()) displayName = item.displayName.trim().slice(0, 200);
     }
     if (typeof accountId !== "string" && typeof accountId !== "number") continue;
     const id = String(accountId).trim();
@@ -135,7 +137,7 @@ function normalizeReportedAccounts(list) {
     const key = `${namespace}:${id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    result.push({ accountKey: key, platform, namespace, accountId: id });
+    result.push({ accountKey: key, platform, namespace, accountId: id, displayName });
   }
   return result;
 }
@@ -185,6 +187,7 @@ export class BridgeModuleManager {
     getConfig = () => ({}),
     secretStore = null,
     onEvent = null,
+    onAccountClaim = null,
     logger = console,
     clock = () => Date.now(),
     retryDelays = DEFAULT_RETRY_DELAYS,
@@ -198,6 +201,8 @@ export class BridgeModuleManager {
     this.getConfig = typeof getConfig === "function" ? getConfig : () => ({});
     this.secretStore = secretStore ?? new MemorySecretStore();
     this.onEvent = typeof onEvent === "function" ? onEvent : null;
+    // Clotho v2：模块确认平台账号后通知上层（只登记账号，不写人格绑定）。
+    this.onAccountClaim = typeof onAccountClaim === "function" ? onAccountClaim : null;
     this.logger = logger;
     this.clock = clock;
     this.retryDelays = Array.isArray(retryDelays) ? retryDelays.filter((n) => Number.isFinite(n) && n >= 0) : [];
@@ -509,7 +514,7 @@ export class BridgeModuleManager {
       }
       if (typeof rt.instance.getAccounts === "function" && rt.activeEpoch !== null) {
         const accounts = await rt.instance.getAccounts();
-        if (Array.isArray(accounts)) this._reportAccounts(runtime, rt, rt.activeEpoch, accounts);
+        if (Array.isArray(accounts)) await this._reportAccounts(runtime, rt, rt.activeEpoch, accounts);
       }
     } catch (error) {
       rt.error = errorInfo(error, "INSTANCE_STATUS_FAILED");
@@ -562,14 +567,15 @@ export class BridgeModuleManager {
   }
 
   _reportAccounts(runtime, rt, epoch, accounts) {
-    if (runtime.state !== "enabled" && runtime.state !== "starting") return;
-    if (rt.activeEpoch !== epoch || rt.state === "stopping" || rt.state === "stopped") return;
+    if (runtime.state !== "enabled" && runtime.state !== "starting") return Promise.resolve([]);
+    if (rt.activeEpoch !== epoch || rt.state === "stopping" || rt.state === "stopped") return Promise.resolve([]);
     const normalized = normalizeReportedAccounts(accounts);
     const newKeys = new Set(normalized.map((item) => item.accountKey));
     for (const oldKey of [...rt.observedAccounts]) {
       if (!newKeys.has(oldKey)) this._releaseAccountClaim(rt.instanceId, epoch, oldKey);
     }
     const now = this._now();
+    const pending = [];
     for (const item of normalized) {
       let record = this.#accounts.get(item.accountKey);
       if (!record) {
@@ -578,6 +584,7 @@ export class BridgeModuleManager {
           platform: item.platform,
           namespace: item.namespace,
           accountId: item.accountId,
+          displayName: null,
           owner: null,
           claimants: new Map(),
           accountRev: 0,
@@ -586,23 +593,71 @@ export class BridgeModuleManager {
         this.#accounts.set(item.accountKey, record);
       }
       record.platform = item.platform;
+      if (item.displayName) record.displayName = item.displayName;
       record.lastReportedAt = now;
+      let notify = false;
       const claimKey = `${rt.instanceId}@${epoch}`;
       if (!record.claimants.has(claimKey)) {
         record.claimants.set(claimKey, { instanceId: rt.instanceId, epoch, lastReportedAt: now });
         record.accountRev += 1;
+        notify = true;
       } else {
         record.claimants.get(claimKey).lastReportedAt = now;
       }
       if (!record.owner) {
         record.owner = { instanceId: rt.instanceId, epoch };
         record.accountRev += 1;
+        notify = true;
       } else if (record.owner.instanceId === rt.instanceId && record.owner.epoch !== epoch) {
         record.owner = { instanceId: rt.instanceId, epoch };
         record.accountRev += 1;
+        notify = true;
       }
       rt.observedAccounts.add(item.accountKey);
+      if (notify) {
+        const result = this._notifyAccountClaim(runtime, record);
+        if (result) pending.push(result);
+      }
     }
+    return Promise.allSettled(pending);
+  }
+
+  _notifyAccountClaim(runtime, record) {
+    const hook = this.onAccountClaim;
+    if (!hook || !record?.owner) return null;
+    const payload = {
+      platform: record.platform,
+      namespace: record.namespace,
+      accountId: record.accountId,
+      nativeId: record.accountId,
+      accountKey: record.accountKey,
+      displayName: record.displayName ?? null,
+      connectionInstanceId: record.owner.instanceId,
+      instanceId: record.owner.instanceId,
+      moduleId: runtime.moduleId,
+      epoch: record.owner.epoch,
+      accountRev: record.accountRev,
+    };
+    try {
+      const result = hook(payload);
+      if (result && typeof result.then === "function") {
+        return Promise.resolve(result).then(
+          (value) => {
+            if (value && value.ok === false) {
+              this.logger?.warn?.(`[bridge:${runtime.moduleId}] 账号登记未成功：${value.code ?? "UNKNOWN"}`);
+            }
+            return value;
+          },
+          (error) => {
+            this.logger?.warn?.(`[bridge:${runtime.moduleId}] 账号登记失败：${error?.message ?? error}`);
+            return null;
+          },
+        );
+      }
+    } catch (error) {
+      this.logger?.warn?.(`[bridge:${runtime.moduleId}] 账号登记失败：${error?.message ?? error}`);
+    }
+    return null;
   }
 
   _releaseAccountClaim(instanceId, epoch, accountKey) {
@@ -684,6 +739,10 @@ export class BridgeModuleManager {
     record.owner = { instanceId: claim.instanceId, epoch: claim.epoch };
     record.accountRev += 1;
     record.lastReportedAt = this._now();
+    // 交接所有权后同样只通知“账号归属连接实例”，不触碰人格绑定。
+    const runtime = found.runtime;
+    const notified = this._notifyAccountClaim(runtime, record);
+    if (notified) await notified;
     return { ok: true, account: this._accountSummary(record) };
   }
 
@@ -897,7 +956,7 @@ export class BridgeModuleManager {
           if (!target) return;
           const rt = runtime.instances.get(target.instanceId);
           if (!rt || rt.activeEpoch !== target.epoch) return;
-          manager._reportAccounts(runtime, rt, target.epoch, accounts);
+          return manager._reportAccounts(runtime, rt, target.epoch, accounts);
         },
         forInstance(instanceId, epoch) {
           const rt = runtime.instances.get(instanceId);
@@ -2222,9 +2281,33 @@ export class BridgeModuleManager {
   }
 
   async close() {
+    // 关闭管理器：停止全部运行实例、释放模块并落盘当前状态。停止失败不抛出，
+    // 但在返回值中明确标出，避免 close 被误当作“已完全停止”。
     for (const runtime of this.#runtime.values()) {
       for (const rt of runtime.instances.values()) this._cancelRetry(rt);
     }
+    return this._serialize(async () => {
+      const modules = [];
+      for (const runtime of [...this.#runtime.values()]) {
+        let result;
+        try {
+          result = await this._teardownRuntime(runtime);
+        } catch (error) {
+          result = { ok: false, error: errorInfo(error, "MODULE_CLOSE_FAILED") };
+        }
+        modules.push({
+          moduleId: runtime.moduleId,
+          ok: result?.ok !== false,
+          ...(result?.error ? { error: result.error } : {}),
+        });
+      }
+      try {
+        await this.store.mutate(() => {});
+      } catch (error) {
+        modules.push({ moduleId: null, ok: false, error: errorInfo(error, "STATE_PERSIST_FAILED") });
+      }
+      return { ok: modules.every((item) => item.ok), modules };
+    });
   }
 }
 

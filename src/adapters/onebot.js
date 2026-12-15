@@ -72,6 +72,7 @@ export class OneBotAdapter {
     moduleId = null,
     instanceId = null,
     instanceConfig = null,
+    onStateChange = null,
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig must be a function");
     if (guardSend !== null && typeof guardSend !== "function") {
@@ -81,6 +82,9 @@ export class OneBotAdapter {
       throw new TypeError("guardAction must be a function or null");
     }
     if (typeof socketFactory !== "function") throw new TypeError("socketFactory must be a function");
+    if (onStateChange !== null && typeof onStateChange !== "function") {
+      throw new TypeError("onStateChange must be a function or null");
+    }
     if (
       profile !== null &&
       (typeof profile !== "object" || typeof profile.interactionCapabilities !== "function")
@@ -106,6 +110,7 @@ export class OneBotAdapter {
     this.moduleId = moduleId ?? this.profile.moduleId ?? "napcat";
     this.instanceId = instanceId ?? null;
     this._instanceConfig = instanceConfig;
+    this._onStateChange = onStateChange;
     this._running = false;
     this._state = "stopped";
     this._connected = false;
@@ -248,7 +253,7 @@ export class OneBotAdapter {
     this._namespace = config.namespace;
     this._resetVerification(config);
     if (!config.enabled) {
-      this._state = "disabled";
+      this._setState("disabled");
       return;
     }
     if (!config.url) {
@@ -264,7 +269,7 @@ export class OneBotAdapter {
     this._generation += 1;
     this._reconnectAttempts = 0;
     this._socketOpenedAt = 0;
-    this._state = "connecting";
+    this._setState("connecting");
     this._lastError = null;
     this._connect(this._generation);
   }
@@ -272,7 +277,7 @@ export class OneBotAdapter {
   async stop() {
     this._running = false;
     this._generation += 1;
-    this._state = "stopped";
+    this._setState("stopped");
     this._fenced = false;
     this._connected = false;
     this._online = null;
@@ -794,6 +799,22 @@ export class OneBotAdapter {
     });
   }
 
+  // 状态变化通知仅用于模块宿主持久化/上报状态；默认 null 保持既有调用方行为。
+  _setState(next) {
+    const changed = this._state !== next;
+    this._state = next;
+    if (!changed || typeof this._onStateChange !== "function") return;
+    try {
+      this._onStateChange({
+        state: next,
+        moduleId: this.moduleId,
+        instanceId: this.instanceId,
+      });
+    } catch {
+      // 状态监听失败不得影响连接生命周期
+    }
+  }
+
   // 只读暴露真实 bot 账号 id，供组装侧构造空间/后台工作 route。
   // Web status() 仍然输出掩码后的 selfId，避免把账号 id 带进接口。
   get selfId() {
@@ -889,7 +910,7 @@ export class OneBotAdapter {
 
   _connect(generation) {
     if (!this._running || generation !== this._generation) return;
-    this._state = "connecting";
+    this._setState("connecting");
 
     let socket;
     try {
@@ -917,7 +938,7 @@ export class OneBotAdapter {
       this._online = null;
       this._good = null;
       this._socketOpenedAt = Date.now();
-      this._state = "transport-connected";
+      this._setState("transport-connected");
       this._refreshOnlineStatus(generation).catch((error) => {
         this._reportError(error);
       });
@@ -959,7 +980,7 @@ export class OneBotAdapter {
         this._reconnectAttempts = 0;
       }
       this._socketOpenedAt = 0;
-      this._state = "disconnected";
+      this._setState("disconnected");
       this._rejectPending(
         new AdapterError(
           "OneBot disconnected before the API response arrived",
@@ -1391,7 +1412,7 @@ export class OneBotAdapter {
       verification.mismatch = true;
       verification.verified = false;
       releaseAllAccountOwners(this._ownerToken);
-      if (this._connected) this._state = "account-mismatch";
+      if (this._connected) this._setState("account-mismatch");
       this._reportError(
         new AdapterError(
           "OneBot login account does not match the configured account binding",
@@ -1410,7 +1431,7 @@ export class OneBotAdapter {
     if (!claimed) {
       verification.state = "account-in-use";
       verification.verified = false;
-      if (this._connected) this._state = "account-in-use";
+      if (this._connected) this._setState("account-in-use");
       this._reportError(
         new AdapterError(
           "Another active bridge instance already owns this real account",
@@ -1434,7 +1455,7 @@ export class OneBotAdapter {
     verification.verified = false;
     verification.error = error ?? null;
     if (this._connected && this._online !== false) {
-      this._state = "account-verification-failed";
+      this._setState("account-verification-failed");
     }
   }
 
@@ -1472,15 +1493,15 @@ export class OneBotAdapter {
     if (typeof status.good === "boolean") this._good = status.good;
     if (!this._connected) return;
     if (this._online === false) {
-      this._state = "account-offline";
+      this._setState("account-offline");
     } else if (this._online === true) {
       if (this._verification.required && !this._verification.verified) {
-        this._state = adapterStateForVerification(this._verification.state);
+        this._setState(adapterStateForVerification(this._verification.state));
       } else {
-        this._state = this._good === false ? "account-unhealthy" : "ready";
+        this._setState(this._good === false ? "account-unhealthy" : "ready");
       }
     } else {
-      this._state = "transport-connected";
+      this._setState("transport-connected");
     }
   }
 
@@ -1553,14 +1574,14 @@ export class OneBotAdapter {
         ),
       );
       this._running = false;
-      this._state = "fatal";
+      this._setState("fatal");
       return;
     }
 
     const delay =
       RECONNECT_DELAYS[Math.min(this._reconnectAttempts, RECONNECT_DELAYS.length - 1)];
     this._reconnectAttempts += 1;
-    this._state = "reconnecting";
+    this._setState("reconnecting");
     this._reconnectTimer = this.timers.setTimeout(() => {
       this._reconnectTimer = null;
       if (!this._running || generation !== this._generation) return;

@@ -289,6 +289,9 @@ export const defaultConfig = deepFreeze({
   // 也不隐式回退，避免出现第二个配置权威。
   bridges: {
     mode: "legacy",
+    // Clotho v2：legacy 保持旧 BridgeManager 生命周期入口；modules 由
+    // BridgeModuleManager 统一接管模块实例（默认仍为 legacy）。
+    controlPlane: "legacy",
     qzoneInstanceId: "",
     instances: [],
   },
@@ -1277,6 +1280,9 @@ function validateBridges(bridges) {
   if (!isPlainObject(bridges)) throw new TypeError("bridges 必须是对象");
   if (!["legacy", "managed"].includes(bridges.mode)) {
     throw new TypeError("bridges.mode 必须是 legacy 或 managed");
+  }
+  if (!["legacy", "modules"].includes(bridges.controlPlane)) {
+    throw new TypeError("bridges.controlPlane 必须是 legacy 或 modules");
   }
   if (typeof bridges.qzoneInstanceId !== "string") {
     throw new TypeError("bridges.qzoneInstanceId 必须是字符串");
