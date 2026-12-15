@@ -83,6 +83,7 @@ import { CutoverService } from "./cutover/service.js";
 import { PersonaService } from "./persona/identity-service.js";
 import { PersonaRuntime } from "./persona/runtime.js";
 import { PersonaSnapshotService } from "./persona/studio/snapshot-service.js";
+import { PersonaPublishService } from "./persona/publish-service.js";
 import { AccountService } from "./identity/account-service.js";
 import { StickerLibrary } from "./stickers.js";
 import { ResourceRepository } from "./resources/repository.js";
@@ -1114,6 +1115,10 @@ async function main() {
   const personaAccountService = new AccountService(storage);
   const personaService = new PersonaService(storage);
   const personaSnapshotService = new PersonaSnapshotService(storage);
+  const personaPublishService = new PersonaPublishService(storage, {
+    personaService,
+    snapshotService: personaSnapshotService,
+  });
   const personaRuntime = new PersonaRuntime({
     accountService: personaAccountService,
     personaService,
@@ -3985,6 +3990,7 @@ async function main() {
       profileCompat,
       candidateService,
       extensionCapabilities,
+      personaPublishService,
       reconnect,
       configChanged: onConfigChanged,
       governance: { hub, identity, lists, binding, friendRequests, sources, gate },

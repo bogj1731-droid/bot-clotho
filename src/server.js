@@ -612,6 +612,8 @@ export function createWebServer({
   candidateService = null,
   // 11-ConsoleRestore：扩展能力/降级只读视图来源；缺省时新路由诚实 503。
   extensionCapabilities = null,
+  // 11-ConsoleRestore：人格发布服务；缺省时 POST /api/console/persona 诚实 503。
+  personaPublishService = null,
   // Clotho v2：仅当 bridges.controlPlane === "modules" 时挂载新模块管理路由。
   bridgeModuleManager = null,
   // Clotho v2：CutoverService 由 index 在备份 manager 可用后装配；缺省返回 503。
@@ -1866,13 +1868,62 @@ export function createWebServer({
       }
 
       if (route === "/api/console/persona") {
-        requireMethod(req, "GET");
-        try {
-          sendJson(res, 200, await consoleView.effectivePersona());
-        } catch (error) {
-          throw toRequestError(error);
+        if (req.method === "GET") {
+          try {
+            sendJson(res, 200, await consoleView.effectivePersona());
+          } catch (error) {
+            throw toRequestError(error);
+          }
+          return;
         }
-        return;
+        if (req.method === "POST") {
+          if (
+            !personaPublishService ||
+            typeof personaPublishService.publish !== "function"
+          ) {
+            throw new RequestError(
+              503,
+              "人格发布不可用：服务端未装配 PersonaPublishService",
+              "PERSONA_PUBLISH_UNAVAILABLE",
+            );
+          }
+          const body = await readJsonBody(req);
+          const result = await personaPublishService.publish(body);
+          if (!result || typeof result !== "object") {
+            throw new Error("PersonaPublishService.publish 返回结果无效");
+          }
+          if (result.ok === true) {
+            const value = result.value;
+            sendJson(
+              res,
+              200,
+              plainObject(value) ? { ok: true, ...value } : { ok: true, value: value ?? null },
+            );
+            return;
+          }
+          const status =
+            Number.isInteger(result.status) &&
+            result.status >= 400 &&
+            result.status < 600
+              ? result.status
+              : String(result.code ?? "").includes("NOT_FOUND")
+                ? 404
+                : 400;
+          sendJson(res, status, {
+            ok: false,
+            ...(typeof result.code === "string" && result.code
+              ? { code: result.code }
+              : { code: "PERSONA_PUBLISH_FAILED" }),
+            ...(typeof result.message === "string" && result.message
+              ? { message: result.message }
+              : { message: "人格发布失败" }),
+            ...(typeof result.retryable === "boolean"
+              ? { retryable: result.retryable }
+              : {}),
+          });
+          return;
+        }
+        requireMethod(req, "GET");
       }
 
       if (route === "/api/console/tasks") {

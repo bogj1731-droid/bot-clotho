@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15）
 
 本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
@@ -49,6 +49,18 @@
 - 任务架构：仍是 4 根 16 页（run / objects / robot / maintenance）；`public/task-routes.js` 未改，未新增页面。
 - 测试：新增 `test/console-ui-migration.test.js`（静态接口断言 + 假 DOM 冒烟，覆盖统一端点、只读渲染、503 保留旧列表、记忆读写清空）；`test/stage8-ui.test.js` 仅把假记忆响应路径从 `/api/memories` 更新为 `/api/console/memory`，未削弱原断言。子代理因宿主 bash access guard 未运行验证；父在 T14 补跑：`node --check public/app.js`、`node --check test/console-ui-migration.test.js` 通过，新增测试 3/3 通过（exit 0）、`stage8-ui` 14/14 通过（exit 0）。父只修正了新测试夹具中假记忆响应的 `items` 与真实 API `memories` 字段不一致，未改生产代码。
 - 兼容与边界：未修改 `src/`，未删除任何旧服务端兼容端点，未开启 HTTP restore、未做真实备份/恢复/切换、未改配置默认值、未启动正式服务或真实账号/网络；父验收后由主提交，未推送 Git。
+
+## T15：人格发布控制台 API 切片
+
+- 路由：`POST /api/console/persona` 复用现有 Host/Origin + Bearer 与 `requiredScopeForRoute`（`persona:publish`）；`GET /api/console/persona` 保持 `persona:read` 与原有只读响应不变。
+- 输入：JSON body 原样交给 `PersonaPublishService.publish(body)`：`draftId`（非空安全字符串）、`expectedVersion`（非负整数，现有版本或新人格 0）、可选 `expectedDraftRev`（正整数）。不从 query/凭据推断或补全这些字段；草稿批准摘要、版本乐观锁、事务与快照失效都由服务负责，server 不直接写 SQLite/快照。
+- 输出：成功返回 200，响应 `{ ok: true, ...value }`（服务 value 字段原样展开，如 `createdPersona/personaId/packageId/packageRev/previousVersion/contentHash/approvalHash/draftId/draftRev/affectedAccounts`）；失败保留服务 `ok:false/code/message/retryable`，服务带 `status:409`（如 `APPROVAL_STALE`、`PERSONA_VERSION_CONFLICT`、`DRAFT_VERSION_CONFLICT`）返回 409；无 status 时含 `NOT_FOUND` 的错误码返回 404（如 `DRAFT_NOT_FOUND`），其余返回 400（如 `INVALID_PUBLISH`），不会改写成 200。
+- 未装配：`createWebServer` 新增可选参数 `personaPublishService = null`；未装配或服务缺少 `publish` 时 POST 返回 503 `PERSONA_PUBLISH_UNAVAILABLE`，不调用任何服务、不冒充成功。
+- 装配：`src/index.js` 使用现有 `storage`、`personaService`、`personaSnapshotService` 构造 `PersonaPublishService` 并注入 `createWebServer`；`now` 使用默认 `Date.now`。`src/console/permissions.js` 未改动（POST 已映射 `persona:publish`，`/api/console/persona/effective` 保持 `console:read`）。
+- 安全/错误：使用现有 `readJsonBody`（application/json、大小限制）与 `asSafeError`；未知异常返回 500 `INTERNAL_ERROR`，不回显堆栈或密钥；`sendJson` 继续脱敏。
+- 测试：新增 `test/console-persona-publish.test.js`（6 项）：缺 `persona:publish` scope 时 POST 403 且不调用服务；有 scope 时 body（含 `draftId/expectedVersion/expectedDraftRev`）原样透传（query 参数不参与）并返回 200 与服务结果；服务 409 → HTTP 409、`DRAFT_NOT_FOUND` → 404、`INVALID_PUBLISH` → 400，均无伪造成功；未装配服务 503 `PERSONA_PUBLISH_UNAVAILABLE`；GET 只读不调用 publish、无 Bearer 401。另有真实 `PersonaPublishService` 用例：临时 SQLite 中创建并批准最小草稿，POST 成功发布 200，重复提交返回 409 `APPROVAL_STALE` 且 `persona_packages` 仍只有 1 行；缺 `draftId` 返回 400。
+- 验证：`node --check` 通过 `src/index.js`、`src/server.js`、`src/console/permissions.js`、`test/console-persona-publish.test.js`；`node --test test/console-persona-publish.test.js test/console-permissions.test.js test/server.test.js` 共 30 项通过（30 pass / 0 fail / 0 skip，exit 0，临时回环端口与合成数据）。未运行 `npm test`/全量。
+- 边界：本次未实现草稿创建/修改/批准、审批列表、版本回滚/历史/导出/复制、账号绑定、导入等子路由（仍只提供既有服务与其它路由）；未新增前端发布面板/按钮，未修改 `public/`；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges`、`/api/console/persona/effective` 均保留；未开启 `httpRestoreEnabled`、未执行真实恢复/切换、未访问真实数据/网络/账号、未重启正式服务、未 Git 提交/推送。
 
 ## 边界与未覆盖
 
