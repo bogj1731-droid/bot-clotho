@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16）
 
 本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
@@ -22,7 +22,7 @@
 ### 新增/统一端点与 scope
 
 - 记忆：`GET/POST/DELETE /api/console/memory`、`DELETE /api/console/memory/:id`；读取 `memory:read`，写入/删除 `memory:write`。经 `memoryOps`（注入的 `memoryService`，否则 `createLegacyStoreMemoryService(store)`）调用 `read/apply/clear/forget`，新路由不直接读写 Store；错误码：`MEMORY_UNAVAILABLE`(503)、`MEMORY_WRITE_REJECTED`(409 冲突/400 无效)、`MEMORY_CLEAR_REJECTED`(409/400)、`MEMORY_SCOPE_NOT_FOUND`(404)、`MEMORY_NOT_FOUND`(404)。
-- 画像：`GET /api/console/profiles` 与 `GET /api/console/profiles/:fieldId/(history|explain)`，`profile:read`。只读调用 `profileService.view/history/explain`；缺服务 `PROFILE_UNAVAILABLE`(503)；`subjectKey` 缺失/空白、`limit`/`charBudget` 非正整数返回 400 `VALIDATION_ERROR`；`kinds` 支持逗号与重复参数。
+- 画像：`GET /api/console/profiles` 与 `GET /api/console/profiles/:fieldId/(history|explain)`，`profile:read`。只读调用 `profileService.view/history/explain`；缺服务 `PROFILE_UNAVAILABLE`(503)；`subjectKey` 缺失/空白、`limit`/`charBudget` 非正整数返回 400 `VALIDATION_ERROR`；`kinds` 支持逗号与重复参数。T16 起新增 `POST /api/console/profiles` 写入（见“T16”节）。
 - 人格：`GET /api/console/persona`（`persona:read`，复用 `consoleView.effectivePersona()`）；原 `/api/console/persona/effective` 保持 `console:read`。
 - 任务：`GET /api/console/tasks`（`task:read`），只调用 `candidateService.viewAll()`，不暴露执行/取消写操作；缺服务 `CANDIDATE_UNAVAILABLE`(503)。
 - 扩展：`GET /api/console/extensions`（`extension:read`），只调用 `extensionCapabilities.list()`；缺服务或返回非数组 `EXTENSION_UNAVAILABLE`(503)。
@@ -62,9 +62,19 @@
 - 验证：`node --check` 通过 `src/index.js`、`src/server.js`、`src/console/permissions.js`、`test/console-persona-publish.test.js`；`node --test test/console-persona-publish.test.js test/console-permissions.test.js test/server.test.js` 共 30 项通过（30 pass / 0 fail / 0 skip，exit 0，临时回环端口与合成数据）。未运行 `npm test`/全量。
 - 边界：本次未实现草稿创建/修改/批准、审批列表、版本回滚/历史/导出/复制、账号绑定、导入等子路由（仍只提供既有服务与其它路由）；未新增前端发布面板/按钮，未修改 `public/`；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges`、`/api/console/persona/effective` 均保留；未开启 `httpRestoreEnabled`、未执行真实恢复/切换、未访问真实数据/网络/账号、未重启正式服务、未 Git 提交/推送。
 
+## T16：画像写入控制台 API 切片
+
+- 路由：新增 `POST /api/console/profiles`，复用 Host/Origin + Bearer 校验与 `requiredScopeForRoute`（POST 需 `profile:write`，GET/详情仍为 `profile:read`）；只读 `GET /api/console/profiles` 与 `GET /api/console/profiles/:fieldId/(history|explain)` 行为不变。
+- 输入：JSON body 必须为对象，`action` 只能是 `ingest`、`correct`、`forget`；缺失/未知/非字符串 action 返回 400 `VALIDATION_ERROR` 且不调用服务。去掉 `action` 后其余 body 字段作为 input，以本机 `consoleMemoryAccess()`（`purpose:"admin_audit"`、`local/local` 路由、owner actor）调用 `profileService[action](access, input)`；不调用白名单外方法，body/query 不能控制 access，也不在路由层复制来源/受众规则。`correct` 与 `forget` 必须显式带正整数 `expectedRev`，缺省/非法值返回 400 `VALIDATION_ERROR` 且不调用服务；路由不自动补当前版本。
+- 输出/错误：服务返回成功结果（如 `created/changed/updated/confirmed/pending_confirmation/forgotten`）时 200 `{ ok:true, ...result }`；`not_found` → 404（`code` 用服务 `reason` 或稳定 code `FIELD_NOT_FOUND`）、`forbidden` → 403、`invalid` → 400、`conflict`/`blocked` → 409，失败响应保留 `reason`、`fieldId`、`rev`、`outcome`（原值含 null 一并保留）。`blocked` 的 `SOURCE_ROUTE_DENIED`/`SOURCE_RETRACTED`/`SOURCE_NOT_CURRENT` 一律 409，不冒充成功。服务抛 `TypeError` 转 400 `VALIDATION_ERROR`；其它异常走既有安全 500 `INTERNAL_ERROR`，不泄露堆栈/密钥；服务返回非对象按内部错误 500。未装配 `profileService` 或缺少对应方法时 503 `PROFILE_UNAVAILABLE`。
+- 测试：新增 `test/console-profile-write.test.js`（10 项）：缺 `profile:write` scope 的 POST 403 且不调用服务（GET 仍可读）；ingest 去 action 透传、query/body access 不影响访问上下文、200 保留结果；三类 blocked → 409；correct 的 409/404/403/400 映射与缺省/非法 expectedRev 400 不调用；forget 成功/冲突与显式 expectedRev；未知 action 与非对象 body 400；TypeError→400、其它异常/非对象→500 不泄露；缺服务 POST/GET 503；GET 只读、PUT 405、无 Bearer 401；真实 ProfileService 临时 SQLite 合成用例完成 ingest→correct→forget、陈旧 expectedRev 409 不写入且历史 3 版。
+- 验证：`node --check src/server.js`、`node --check test/console-profile-write.test.js` 通过（exit 0）；`node --test test/console-profile-write.test.js test/console-permissions.test.js test/server.test.js` 共 34 项通过（34 pass / 0 fail / 0 skip，exit 0，临时回环端口与合成数据）。未运行 `npm test`/全量。
+- 边界：未新增前端画像写 UI/按钮，未改 `public/`；未实现人格草稿/修改/批准/审批列表、账号绑定/导入等子路由；未实现任务取消或扩展管理写子路由；旧 `/api/memories`、`/api/pause`、内联 `/api/bridges` 保留未退役；未开启 `httpRestoreEnabled`，未执行真实备份/恢复/切换，未访问真实数据/网络/账号、未重启正式服务、未 Git 提交/推送。
+
 ## 边界与未覆盖
 
-- T14 已修改 `public/` 前端页面与客户端操作（见上节）；其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
+- T14 已修改 `public/` 前端页面与客户端操作（见上节）；T16 仅新增画像写入 API，未新增前端画像写入 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
+- 仍未实现人格草稿/审批/账号绑定/导入子路由、任务取消/扩展管理写子路由、旧入口退役与真实恢复；这些不在 T16 范围内。
 - 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门（`/api/pause` 已要求 `expectedVersion` CAS），尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
 - T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。

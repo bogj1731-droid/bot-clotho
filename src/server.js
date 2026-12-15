@@ -568,6 +568,43 @@ function toRequestError(error) {
   return error;
 }
 
+const PROFILE_WRITE_ACTIONS = new Set(["ingest", "correct", "forget"]);
+const PROFILE_WRITE_FAILURES = {
+  not_found: { status: 404, message: "画像字段不存在", code: "FIELD_NOT_FOUND" },
+  forbidden: { status: 403, message: "无权访问该画像字段", code: "ACCESS_DENIED" },
+  invalid: { status: 400, message: "画像操作无效", code: "PROFILE_INVALID" },
+  conflict: { status: 409, message: "画像版本冲突", code: "REVISION_MISMATCH" },
+  blocked: {
+    status: 409,
+    message: "画像写入被来源或访问策略阻止",
+    code: "PROFILE_WRITE_BLOCKED",
+  },
+};
+
+/**
+ * 把 ProfileService 的失败 outcome 映射为 HTTP 失败响应，保留服务给出的
+ * reason/fieldId/rev/outcome；未知 outcome 返回 null（按成功结果处理）。
+ */
+function profileWriteFailure(result) {
+  const failure = Object.hasOwn(PROFILE_WRITE_FAILURES, result.outcome)
+    ? PROFILE_WRITE_FAILURES[result.outcome]
+    : null;
+  if (!failure) return null;
+  const payload = {
+    ok: false,
+    error: failure.message,
+    code:
+      typeof result.reason === "string" && result.reason
+        ? result.reason
+        : failure.code,
+    outcome: result.outcome,
+  };
+  for (const key of ["reason", "fieldId", "rev"]) {
+    if (Object.hasOwn(result, key)) payload[key] = result[key];
+  }
+  return { status: failure.status, payload };
+}
+
 function decodePathSegment(value) {
   try {
     return decodeURIComponent(value);
@@ -1801,6 +1838,46 @@ export function createWebServer({
             ? { ok: true, key }
             : { error: "记忆不存在", code: "MEMORY_NOT_FOUND" },
         );
+        return;
+      }
+
+      if (route === "/api/console/profiles" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (!plainObject(body)) {
+          throw new RequestError(400, "画像写入格式错误", "VALIDATION_ERROR");
+        }
+        const action = body.action;
+        if (typeof action !== "string" || !PROFILE_WRITE_ACTIONS.has(action)) {
+          throw new RequestError(
+            400,
+            "action 必须是 ingest、correct 或 forget",
+            "VALIDATION_ERROR",
+          );
+        }
+        const input = { ...body };
+        delete input.action;
+        if (
+          action !== "ingest" &&
+          (!Number.isInteger(input.expectedRev) || input.expectedRev < 1)
+        ) {
+          throw new RequestError(
+            400,
+            "expectedRev 必须是正整数",
+            "VALIDATION_ERROR",
+          );
+        }
+        const service = requireProfileService(action);
+        const access = consoleMemoryAccess();
+        const result = await service[action](access, input);
+        if (!result || typeof result !== "object" || Array.isArray(result)) {
+          throw new Error("ProfileService 返回结果无效");
+        }
+        const failure = profileWriteFailure(result);
+        if (failure) {
+          sendJson(res, failure.status, failure.payload);
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...result });
         return;
       }
 
