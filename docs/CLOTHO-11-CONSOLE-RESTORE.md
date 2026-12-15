@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14）
 
 本文件记录 `11-ConsoleRestore` 已落盘的后端切片，不代表 11 阶段全量完成。
 
@@ -39,11 +39,22 @@
 - 既有六个测试（`test/server.test.js`、`test/stage3-runtime-debug.test.js`、`test/clotho-12-cutover.test.js`、`test/stage8-backups.test.js`、`test/backup-restore.test.js`、`test/restore-governance.test.js`）共 38 项全部通过（38 pass / 0 fail / 0 skip）。
 - 测试使用真实 `createWebServer` + `listenLocal(server, 0)` 的 `127.0.0.1` 临时回环端口、仅合成数据与假服务；未访问外部网络、未使用真实账号/令牌/数据根。未运行 `npm test` 或全量测试。
 
+## T14：前端切片（统一 API、只读画像与候选任务）
+
+- 记忆：`public/app.js` 的读取、新增、删除、清空均改走 `/api/console/memory`（删除为 `/api/console/memory/:id`）；保留原有确认弹窗、忙碌态、错误就地显示、scope 选择与对象/会话返回路径。`public/app.js` 中不再出现 `/api/memories`。
+- 人格：生效快照改走 `/api/console/persona`，不再调用 `/api/console/persona/effective`；旧 `/api/console/persona/effective` 后端兼容路由保留不动。
+- 扩展：列表改走 `/api/console/extensions`，按服务端真实字段展示 `enabled/available/status/reason/cost/degrade/message`（含费用未知不按 0 计）；失败保留上次成功列表并显示错误，503 `EXTENSION_UNAVAILABLE` 显示“扩展能力视图不可用”。表情库/贴纸控件未移除。
+- 用户画像：在现有人格用途页新增只读面板（`#profilePanel`），输入 `subjectKey` 点击“读取画像”调用 `GET /api/console/profiles?subjectKey=...`；字段、`rendered` 与失效字段计数均以纯文本渲染，错误可读，清空旧内容；没有写入、发布或删除按钮，未新增路由。
+- 候选任务：在现有维护任务目录页新增只读面板（`#candidateTasksPanel`），调用 `GET /api/console/tasks`，展示每个 producer 的 `producerId/capability/produced`、读取错误与每个 candidate 的 `allowed`/`reason`/`code`；没有执行、发送或取消按钮，503 `CANDIDATE_UNAVAILABLE` 可读，失败保留上次成功视图；未新增路由。
+- 任务架构：仍是 4 根 16 页（run / objects / robot / maintenance）；`public/task-routes.js` 未改，未新增页面。
+- 测试：新增 `test/console-ui-migration.test.js`（静态接口断言 + 假 DOM 冒烟，覆盖统一端点、只读渲染、503 保留旧列表、记忆读写清空）；`test/stage8-ui.test.js` 仅把假记忆响应路径从 `/api/memories` 更新为 `/api/console/memory`，未削弱原断言。子代理因宿主 bash access guard 未运行验证；父在 T14 补跑：`node --check public/app.js`、`node --check test/console-ui-migration.test.js` 通过，新增测试 3/3 通过（exit 0）、`stage8-ui` 14/14 通过（exit 0）。父只修正了新测试夹具中假记忆响应的 `items` 与真实 API `memories` 字段不一致，未改生产代码。
+- 兼容与边界：未修改 `src/`，未删除任何旧服务端兼容端点，未开启 HTTP restore、未做真实备份/恢复/切换、未改配置默认值、未启动正式服务或真实账号/网络；父验收后由主提交，未推送 Git。
+
 ## 边界与未覆盖
 
-- 未新增或修改 `public/` 控制台页面、控制台 API 入口、统一视觉导航或客户端操作；11 阶段前端页面/统一控制台未完成。
+- T14 已修改 `public/` 前端页面与客户端操作（见上节）；其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
 - 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门，尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
-- 未接入 `previewMigration` provider；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
+- T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。
 - 未改 `src/cutover/service.js`、`src/cutover/management.js` 及备份核心算法；本切片依赖其既有安全语义。
 - 未运行全量测试；阶段 4/input-media 等既有失败未在本任务处理。上一轮 T13 因宿主命令访问范围拒绝未完成测试/文档，T13-R2 已补齐上述复核、测试与文档。

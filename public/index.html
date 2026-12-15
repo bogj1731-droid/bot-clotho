@@ -572,6 +572,23 @@
                 <a class="purpose-nav-link" href="#/robot/review" data-route="/robot/review">核对并保存</a>
               </nav>
               <div id="personaEffectiveHost"></div>
+              <section class="console-panel" id="profilePanel" aria-labelledby="profilePanelTitle">
+                <div class="section-label-row">
+                  <h3 id="profilePanelTitle">用户画像（只读）</h3>
+                </div>
+                <p class="field-note">输入主体键（例如 user:123 或 group:456）读取服务端当前可见的画像字段；此面板没有写入、发布或删除入口。</p>
+                <div class="action-row">
+                  <label class="field profile-subject-field" for="profileSubjectKey">
+                    <span>主体键</span>
+                    <input id="profileSubjectKey" type="text" placeholder="user:… 或 group:…" autocomplete="off" />
+                  </label>
+                  <button class="secondary-button" id="profileReadButton" type="button">读取画像</button>
+                </div>
+                <div class="inline-error" id="profileError" role="alert" hidden></div>
+                <p class="panel-reason" id="profileReason"></p>
+                <div id="profileRendered"></div>
+                <div class="object-list" id="profileList"></div>
+              </section>
               <div data-compose="robot-header"></div>
               <div id="purposeSpaceHost" hidden></div>
               <div data-compose="purpose-config"></div>
@@ -660,6 +677,16 @@
                   <span>备份线路、创建备份、上传与验证恢复材料。</span>
                 </a>
               </div>
+              <section class="console-panel" id="candidateTasksPanel" aria-labelledby="candidateTasksTitle">
+                <div class="section-label-row">
+                  <h3 id="candidateTasksTitle">候选任务（只读）</h3>
+                  <button class="small-button" id="refreshCandidateTasksButton" type="button">刷新候选任务</button>
+                </div>
+                <p class="field-note">只展示生产者、能力与门禁判断；此面板没有执行、发送或取消任务的入口。</p>
+                <div class="inline-error" id="candidateTasksError" role="alert" hidden></div>
+                <p class="panel-reason" id="candidateTasksReason"></p>
+                <div class="object-list" id="candidateTasksList"></div>
+              </section>
             </section>
 
             <section class="task-page" data-task-page="maintenance-diagnostics" hidden>

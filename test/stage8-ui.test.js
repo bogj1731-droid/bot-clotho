@@ -1047,7 +1047,7 @@ test("object detail, activity and memory keep an explicit return path with the a
       calls.contexts += 1;
       return jsonResponse({ items: contexts, nextCursor: null });
     }
-    if (target.startsWith("/api/memories")) {
+    if (target.startsWith("/api/console/memory")) {
       calls.memories += 1;
       return jsonResponse({ key: "scope-1", items: [], scopes: [], count: 0 });
     }

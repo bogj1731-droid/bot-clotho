@@ -439,6 +439,18 @@ const taskElements = {
   purposeConfigHost: document.querySelector('[data-compose="purpose-config"]'),
   purposeConfigFormHost: document.querySelector("#purposeConfigFormHost"),
   personaEffectiveHost: document.querySelector("#personaEffectiveHost"),
+  profilePanel: document.querySelector("#profilePanel"),
+  profileSubjectKey: document.querySelector("#profileSubjectKey"),
+  profileReadButton: document.querySelector("#profileReadButton"),
+  profileError: document.querySelector("#profileError"),
+  profileReason: document.querySelector("#profileReason"),
+  profileRendered: document.querySelector("#profileRendered"),
+  profileList: document.querySelector("#profileList"),
+  candidateTasksPanel: document.querySelector("#candidateTasksPanel"),
+  refreshCandidateTasksButton: document.querySelector("#refreshCandidateTasksButton"),
+  candidateTasksError: document.querySelector("#candidateTasksError"),
+  candidateTasksReason: document.querySelector("#candidateTasksReason"),
+  candidateTasksList: document.querySelector("#candidateTasksList"),
   purposeSpaceHost: document.querySelector("#purposeSpaceHost"),
   reviewMetaHost: document.querySelector('[data-compose="review-meta"]'),
   reviewFormHost: document.querySelector("#reviewFormHost"),
@@ -614,6 +626,9 @@ const taskState = {
   },
   activityReturn: null,
   personaEffective: { loading: false, seq: 0, payload: null, error: "" },
+  profile: { loading: false, seq: 0, payload: null, error: "", subjectKey: "" },
+  candidateTasks: { loading: false, seq: 0, payload: null, error: "" },
+  extensions: { loading: false, seq: 0, payload: null, items: [], error: "" },
   reviewConflict: null,
   reviewChoices: {},
   reviewFocusPath: "",
@@ -865,7 +880,10 @@ async function requestResponse(path, options = {}) {
             serverMessage,
             `请求失败（HTTP ${response.status}）。`,
           );
-    throw new ApiError(message, response.status, "HTTP_ERROR");
+    const serverCode = [payload?.code, payload?.error?.code, payload?.data?.code].find(
+      (value) => typeof value === "string" && value.trim(),
+    );
+    throw new ApiError(message, response.status, serverCode || "HTTP_ERROR");
   }
 
   return response;
@@ -3221,12 +3239,140 @@ function applyConsoleSections(sections) {
     elements.personaDetail,
     data.persona,
   );
-  renderConsoleSection(
-    elements.extensionsConsoleList,
+}
+
+const EXTENSION_STATUS_LABELS = {
+  ready: "就绪",
+  unavailable: "不可用",
+  off: "已关闭",
+};
+
+function extensionCostText(cost) {
+  if (!isPlainObject(cost)) return "费用未返回";
+  if (cost.paid === false) {
+    return cost.known === false ? "费用未知" : "免费（未启用付费 provider）";
+  }
+  if (cost.known !== true) return "含未知价格，费用未知（不按 0 计）";
+  const micros = Number(cost.micros);
+  if (!Number.isFinite(micros) || micros < 0) return "费用未知（不按 0 计）";
+  const currency = cost.currency
+    ? ` ${safeServerText(String(cost.currency), "")}`
+    : "";
+  const pricing = cost.pricing
+    ? `（${safeServerText(String(cost.pricing), "计费方式未知")}）`
+    : "";
+  return `${Number.isFinite(micros) ? micros : 0} micros${currency}${pricing}`;
+}
+
+function renderExtensions() {
+  const listNode = elements.extensionsConsoleList;
+  if (!listNode) return;
+  const snapshot = taskState.extensions;
+  const detailNode = elements.extensionsConsoleDetail;
+  setNodeText(detailNode, "来自统一 API /api/console/extensions 的只读能力清单；费用与降级只按服务端返回原样展示。");
+  setInlineError(elements.extensionsConsoleError, snapshot.error);
+  setNodeText(
     elements.extensionsConsoleReason,
-    elements.extensionsConsoleDetail,
-    data.extensions,
+    snapshot.error && !snapshot.payload
+      ? "扩展能力列表不可用；未显示或推断任何扩展状态。"
+      : "",
   );
+  listNode.replaceChildren();
+  if (snapshot.loading && !snapshot.items.length) {
+    listNode.append(
+      createEmptyState("正在读取扩展能力", "只展示服务端实际装配结果与缺失原因。"),
+    );
+    return;
+  }
+  if (!snapshot.items.length) {
+    listNode.append(
+      createEmptyState(
+        snapshot.error ? "无法读取扩展能力" : "没有扩展条目",
+        snapshot.error || "服务端未返回任何扩展条目。",
+      ),
+    );
+    return;
+  }
+  for (const item of snapshot.items) {
+    const entry = document.createElement("article");
+    entry.className = "console-item extension-item";
+    const heading = document.createElement("strong");
+    heading.textContent = safeServerText(
+      firstDefined(item.id, item.kind, "未命名扩展"),
+      "未命名扩展",
+    );
+    const status = document.createElement("span");
+    status.className = "memory-badge";
+    const statusText =
+      EXTENSION_STATUS_LABELS[item.status] ??
+      (item.available === true
+        ? "就绪"
+        : item.enabled === true
+          ? "不可用"
+          : "已关闭");
+    status.textContent = statusText;
+    entry.append(heading, status);
+    const lines = [
+      `能力类型：${safeServerText(item.kind ?? "未返回", "未返回")}`,
+      `启用：${item.enabled === true ? "是" : "否"} · 可用：${item.available === true ? "是" : "否"}`,
+      `原因：${safeServerText(item.reason ?? "未返回", "未返回")}`,
+      `费用：${extensionCostText(item.cost)}`,
+      `降级：${safeServerText(item.degrade ?? "未返回", "未返回")}`,
+    ];
+    if (typeof item.message === "string" && item.message.trim()) {
+      lines.push(`说明：${safeServerText(item.message, "")}`);
+    }
+    for (const line of lines) {
+      const paragraph = document.createElement("p");
+      paragraph.className = "field-note";
+      paragraph.textContent = line;
+      entry.append(paragraph);
+    }
+    listNode.append(entry);
+  }
+}
+
+async function loadExtensions({ notify = false } = {}) {
+  if (!state.token) return false;
+  const snapshot = taskState.extensions;
+  snapshot.seq += 1;
+  const seq = snapshot.seq;
+  snapshot.loading = true;
+  snapshot.error = "";
+  renderExtensions();
+  try {
+    const payload = await requestJson("/api/console/extensions", {
+      method: "GET",
+    });
+    if (seq !== snapshot.seq) return false;
+    if (!Array.isArray(payload?.extensions)) {
+      throw new ApiError(
+        "扩展能力服务返回结果无效",
+        503,
+        "EXTENSION_UNAVAILABLE",
+      );
+    }
+    snapshot.items = payload.extensions.filter(isPlainObject);
+    snapshot.payload = payload;
+    snapshot.error = "";
+    if (notify) showToast("扩展能力已刷新。");
+    return true;
+  } catch (error) {
+    if (seq !== snapshot.seq) return false;
+    const code = error instanceof ApiError ? error.code : "";
+    const message = getErrorMessage(error);
+    snapshot.error =
+      code === "EXTENSION_UNAVAILABLE" || error?.status === 503
+        ? `扩展能力视图不可用：${message}`
+        : message;
+    if (notify) showToast(snapshot.error, "error");
+    return false;
+  } finally {
+    if (seq === snapshot.seq) {
+      snapshot.loading = false;
+      renderExtensions();
+    }
+  }
 }
 
 async function loadConsole({ notify = false } = {}) {
@@ -3235,7 +3381,6 @@ async function loadConsole({ notify = false } = {}) {
     elements.identityError,
     elements.groupsConsoleError,
     elements.personaError,
-    elements.extensionsConsoleError,
   ]) {
     setInlineError(node, "");
   }
@@ -3250,7 +3395,6 @@ async function loadConsole({ notify = false } = {}) {
       elements.identityError,
       elements.groupsConsoleError,
       elements.personaError,
-      elements.extensionsConsoleError,
     ]) {
       setInlineError(node, message);
     }
@@ -4474,12 +4618,16 @@ function extractMemories(payload) {
     payload?.data?.memories ??
     (Array.isArray(payload?.data) ? payload.data : payload);
   if (!Array.isArray(value)) return [];
-  return value.filter(
-    (memory) =>
-      isPlainObject(memory) &&
-      (typeof memory.id === "string" || typeof memory.id === "number") &&
-      typeof memory.text === "string",
-  );
+  return value
+    .filter(
+      (memory) =>
+        isPlainObject(memory) &&
+        (typeof memory.id === "string" ||
+          typeof memory.id === "number" ||
+          (typeof memory.memoryId === "string" && memory.memoryId)) &&
+        typeof memory.text === "string",
+    )
+    .map((memory) => ({ ...memory, id: memory.id ?? memory.memoryId }));
 }
 
 function extractMemoryScopes(payload) {
@@ -4508,7 +4656,7 @@ async function loadMemories({ notify = false, key = state.memoryScopeKey } = {})
   }
   try {
     const query = key ? `?key=${encodeURIComponent(key)}` : "";
-    const payload = await requestJson(`/api/memories${query}`, { method: "GET" });
+    const payload = await requestJson(`/api/console/memory${query}`, { method: "GET" });
     state.memories = extractMemories(payload);
     state.memoryScopes = extractMemoryScopes(payload);
     state.memoryScopeKey = String(payload?.key ?? key ?? "");
@@ -4563,7 +4711,7 @@ async function addMemory() {
   setBusy(elements.addMemoryButton, true);
   setInlineError(elements.memoryError, "");
   try {
-    await requestJson("/api/memories", {
+    await requestJson("/api/console/memory", {
       method: "POST",
       body: {
         key: state.memoryScopeKey || undefined,
@@ -4592,7 +4740,7 @@ async function deleteMemory(memory) {
     const query = state.memoryScopeKey
       ? `?key=${encodeURIComponent(state.memoryScopeKey)}`
       : "";
-    await requestJson(`/api/memories/${encodeURIComponent(String(memory.id))}${query}`, {
+    await requestJson(`/api/console/memory/${encodeURIComponent(String(memory.id))}${query}`, {
       method: "DELETE",
     });
     showToast("记忆已删除。");
@@ -4612,7 +4760,7 @@ async function clearMemories() {
   setBusy(elements.clearMemoriesButton, true);
   try {
     await requestJson(
-      `/api/memories?key=${encodeURIComponent(state.memoryScopeKey)}`,
+      `/api/console/memory?key=${encodeURIComponent(state.memoryScopeKey)}`,
       { method: "DELETE" },
     );
     showToast("当前范围的记忆已清空。");
@@ -5890,6 +6038,9 @@ function loadPageData(route) {
       if (!state.configLoaded) loadSettings();
       renderReviewPanel();
       break;
+    case "maintenance-directory":
+      loadCandidateTasks();
+      break;
     case "maintenance-diagnostics":
       loadDiagnosticsPage();
       break;
@@ -6277,7 +6428,7 @@ async function loadPersonaEffective() {
   const seq = snapshot.seq;
   renderPersonaEffective();
   try {
-    const payload = await requestJson("/api/console/persona/effective");
+    const payload = await requestJson("/api/console/persona");
     if (seq !== snapshot.seq) return;
     snapshot.payload = payload;
   } catch (error) {
@@ -6347,6 +6498,285 @@ function renderPersonaEffective() {
   note.textContent =
     "此快照只读；人格名称等持久字段在左侧配置中编辑，保存不等于下一次对话立即生效。";
   host.append(note);
+}
+
+function renderProfile() {
+  const snapshot = taskState.profile;
+  setInlineError(taskElements.profileError, snapshot.error);
+  const renderedHost = taskElements.profileRendered;
+  const listNode = taskElements.profileList;
+  if (renderedHost) renderedHost.replaceChildren();
+  if (listNode) listNode.replaceChildren();
+  if (!listNode) return;
+  if (snapshot.loading) {
+    setNodeText(taskElements.profileReason, "");
+    listNode.append(
+      createEmptyState("正在读取用户画像", "按主体键读取服务端当前可见的字段。"),
+    );
+    return;
+  }
+  if (snapshot.error) {
+    setNodeText(taskElements.profileReason, "读取失败；未显示画像内容。");
+    listNode.append(createEmptyState("无法读取用户画像", snapshot.error));
+    return;
+  }
+  const payload = snapshot.payload;
+  if (!payload) {
+    setNodeText(taskElements.profileReason, "");
+    listNode.append(
+      createEmptyState(
+        "尚未读取用户画像",
+        "输入主体键并点击“读取画像”；此面板只读取，不写入。",
+      ),
+    );
+    return;
+  }
+  const fields = Array.isArray(payload.fields)
+    ? payload.fields.filter(isPlainObject)
+    : [];
+  const stale = Array.isArray(payload.snapshot?.staleFieldIds)
+    ? payload.snapshot.staleFieldIds
+    : [];
+  const rendered =
+    typeof payload.rendered === "string" ? payload.rendered.trim() : "";
+  setNodeText(
+    taskElements.profileReason,
+    `主体键：${snapshot.subjectKey} · 字段 ${fields.length} 条${stale.length ? ` · 失效来源字段 ${stale.length} 条` : ""}。仅只读展示。`,
+  );
+  if (rendered && renderedHost) {
+    const block = document.createElement("pre");
+    block.className = "prompt-summary";
+    block.textContent = safeServerText(rendered, "");
+    renderedHost.append(block);
+  }
+  if (!fields.length) {
+    listNode.append(
+      createEmptyState(
+        "没有可显示的画像字段",
+        stale.length
+          ? "服务端返回的字段因来源失效或证据不足不可用。"
+          : "该主体键当前没有可见画像字段。",
+      ),
+    );
+    return;
+  }
+  for (const field of fields) {
+    const entry = document.createElement("article");
+    entry.className = "console-item";
+    const title = document.createElement("strong");
+    title.textContent = safeServerText(
+      firstDefined(field.label, field.fieldKey, field.fieldId, "未命名字段"),
+      "未命名字段",
+    );
+    entry.append(title);
+    const meta = document.createElement("span");
+    meta.className = "memory-badge";
+    meta.textContent = `${safeServerText(field.kind ?? "未返回", "未返回")} · ${safeServerText(field.validity ?? "未返回", "未返回")}`;
+    entry.append(meta);
+    const value = document.createElement("p");
+    value.textContent = safeServerText(field.value ?? "未返回", "未返回");
+    entry.append(value);
+    listNode.append(entry);
+  }
+}
+
+async function loadProfile() {
+  const snapshot = taskState.profile;
+  const input = taskElements.profileSubjectKey;
+  const subjectKey = String(input?.value ?? "").trim();
+  snapshot.subjectKey = subjectKey;
+  if (!subjectKey) {
+    snapshot.error = "请输入主体键（例如 user:123）。";
+    snapshot.payload = null;
+    snapshot.loading = false;
+    renderProfile();
+    input?.focus?.();
+    return;
+  }
+  if (snapshot.loading) return;
+  snapshot.seq += 1;
+  const seq = snapshot.seq;
+  snapshot.loading = true;
+  snapshot.error = "";
+  snapshot.payload = null;
+  setBusy(taskElements.profileReadButton, true);
+  renderProfile();
+  try {
+    const payload = await requestJson(
+      `/api/console/profiles?subjectKey=${encodeURIComponent(subjectKey)}`,
+      { method: "GET" },
+    );
+    if (seq !== snapshot.seq) return;
+    if (!isPlainObject(payload)) {
+      throw new ApiError("用户画像返回格式无效。", 502, "BAD_PAYLOAD");
+    }
+    snapshot.payload = payload;
+  } catch (error) {
+    if (seq !== snapshot.seq) return;
+    snapshot.payload = null;
+    snapshot.error = getErrorMessage(error);
+  } finally {
+    if (seq === snapshot.seq) {
+      snapshot.loading = false;
+      setBusy(taskElements.profileReadButton, false);
+      renderProfile();
+    }
+  }
+}
+
+function candidateLabel(candidate) {
+  if (typeof candidate === "string" || typeof candidate === "number") {
+    return safeServerText(candidate, "未返回候选");
+  }
+  if (isPlainObject(candidate)) {
+    const label = firstDefined(
+      candidate.id,
+      candidate.candidateId,
+      candidate.title,
+      candidate.label,
+      candidate.kind,
+      "",
+    );
+    if (label !== "" && label !== null && label !== undefined) {
+      return safeServerText(String(label), "未返回候选");
+    }
+    return safeServerText(summarizeValue(candidate), "未返回候选");
+  }
+  return "未返回候选";
+}
+
+function renderCandidateTasks() {
+  const snapshot = taskState.candidateTasks;
+  setInlineError(taskElements.candidateTasksError, snapshot.error);
+  const listNode = taskElements.candidateTasksList;
+  if (!listNode) return;
+  listNode.replaceChildren();
+  if (snapshot.loading && !snapshot.payload) {
+    setNodeText(taskElements.candidateTasksReason, "");
+    listNode.append(
+      createEmptyState("正在读取候选任务", "只读取生产者与门禁结果，不执行任何任务。"),
+    );
+    return;
+  }
+  const payload = snapshot.payload;
+  if (!payload) {
+    setNodeText(taskElements.candidateTasksReason, "");
+    listNode.append(
+      createEmptyState(
+        snapshot.error ? "无法读取候选任务" : "尚未读取候选任务",
+        snapshot.error
+          ? "请查看上方错误信息；此面板没有执行、发送或取消入口。"
+          : "点击“刷新候选任务”读取只读视图。",
+      ),
+    );
+    return;
+  }
+  const producers = Array.isArray(payload.producers)
+    ? payload.producers.filter(isPlainObject)
+    : [];
+  const atText =
+    typeof payload.at === "string"
+      ? safeServerText(formatTime(payload.at) || payload.at, "")
+      : "";
+  setNodeText(
+    taskElements.candidateTasksReason,
+    `只读视图${atText ? ` · 生成时间 ${atText}` : ""} · 生产者 ${producers.length} 个。此面板不执行、不发送、不取消任何任务。`,
+  );
+  if (!producers.length) {
+    listNode.append(
+      createEmptyState("没有候选生产者", "服务端未返回候选生产者。"),
+    );
+    return;
+  }
+  for (const producer of producers) {
+    const section = document.createElement("article");
+    section.className = "console-item";
+    const heading = document.createElement("strong");
+    heading.textContent = `生产者 ${safeServerText(producer.producerId ?? "未返回", "未返回")}`;
+    section.append(heading);
+    const produced = Number(producer.produced ?? 0);
+    const summary = document.createElement("p");
+    summary.className = "field-note";
+    summary.textContent = `能力：${safeServerText(producer.capability ?? "未返回", "未返回")} · 产出：${Number.isFinite(produced) ? produced : 0}`;
+    section.append(summary);
+    if (isPlainObject(producer.error)) {
+      const errorLine = document.createElement("p");
+      errorLine.className = "field-note";
+      errorLine.textContent = `读取失败：${safeServerText(producer.error.code ?? "UNKNOWN", "UNKNOWN")} · ${safeServerText(producer.error.message ?? "未返回原因", "未返回原因")}`;
+      section.append(errorLine);
+    }
+    const candidates = Array.isArray(producer.candidates)
+      ? producer.candidates.filter(isPlainObject)
+      : [];
+    if (!candidates.length) {
+      const empty = document.createElement("p");
+      empty.className = "field-note";
+      empty.textContent = "没有候选条目。";
+      section.append(empty);
+    }
+    for (const candidate of candidates) {
+      const block = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = `候选：${candidateLabel(candidate.candidate)}`;
+      block.append(title);
+      const verdict = document.createElement("span");
+      verdict.className = "memory-badge";
+      verdict.textContent =
+        candidate.allowed === true
+          ? "allowed=true（仅只读门禁）"
+          : "allowed=false（不允许）";
+      block.append(verdict);
+      const reason = document.createElement("p");
+      reason.textContent = `原因：${safeServerText(candidate.reason ?? candidate.code ?? "未返回原因", "未返回原因")}`;
+      block.append(reason);
+      if (typeof candidate.code === "string" && candidate.code) {
+        const code = document.createElement("p");
+        code.className = "field-note";
+        code.textContent = `代码：${safeServerText(candidate.code, "")}`;
+        block.append(code);
+      }
+      section.append(block);
+    }
+    listNode.append(section);
+  }
+}
+
+async function loadCandidateTasks({ notify = false } = {}) {
+  if (!state.token) return false;
+  const snapshot = taskState.candidateTasks;
+  snapshot.seq += 1;
+  const seq = snapshot.seq;
+  snapshot.loading = true;
+  snapshot.error = "";
+  renderCandidateTasks();
+  try {
+    const payload = await requestJson("/api/console/tasks", { method: "GET" });
+    if (seq !== snapshot.seq) return false;
+    if (!isPlainObject(payload)) {
+      throw new ApiError("候选任务只读视图返回格式无效。", 502, "BAD_PAYLOAD");
+    }
+    snapshot.payload = payload;
+  } catch (error) {
+    if (seq !== snapshot.seq) return false;
+    const code = error instanceof ApiError ? error.code : "";
+    const message = getErrorMessage(error);
+    snapshot.error =
+      code === "CANDIDATE_UNAVAILABLE" || error?.status === 503
+        ? `候选任务只读视图不可用：${message}`
+        : message;
+  } finally {
+    if (seq === snapshot.seq) {
+      snapshot.loading = false;
+      renderCandidateTasks();
+    }
+  }
+  if (seq !== snapshot.seq) return false;
+  if (snapshot.error) {
+    if (notify) showToast(snapshot.error, "error");
+    return false;
+  }
+  if (notify) showToast("候选任务已刷新。");
+  return true;
 }
 
 function renderMemoryTargetNote() {
@@ -6961,10 +7391,15 @@ function renderPurposePage(purpose) {
   }
   if (taskElements.purposeSpaceHost) {
     taskElements.purposeSpaceHost.hidden = safePurpose !== "space";
+    if (safePurpose === "space" && state.token) loadExtensions();
   }
   if (taskElements.personaEffectiveHost) {
     taskElements.personaEffectiveHost.hidden = safePurpose !== "persona";
     if (safePurpose === "persona" && state.token) loadPersonaEffective();
+  }
+  if (taskElements.profilePanel) {
+    taskElements.profilePanel.hidden = safePurpose !== "persona";
+    if (safePurpose === "persona") renderProfile();
   }
   renderPurposeDraftBanner();
 }
@@ -7503,8 +7938,26 @@ function bindEvents() {
     loadConsole({ notify: true });
   });
   elements.refreshExtensionsButton.addEventListener("click", () => {
-    loadConsole({ notify: true });
+    loadExtensions({ notify: true });
   });
+  if (taskElements.refreshCandidateTasksButton) {
+    taskElements.refreshCandidateTasksButton.addEventListener("click", () => {
+      loadCandidateTasks({ notify: true });
+    });
+  }
+  if (taskElements.profileReadButton) {
+    taskElements.profileReadButton.addEventListener("click", () => {
+      loadProfile();
+    });
+  }
+  if (taskElements.profileSubjectKey) {
+    taskElements.profileSubjectKey.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        loadProfile();
+      }
+    });
+  }
 
   elements.qzoneForm.addEventListener("submit", (event) => {
     event.preventDefault();
