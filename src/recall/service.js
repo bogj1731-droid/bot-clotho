@@ -562,6 +562,7 @@ function selectCandidates(ranked, { limit, extraItems, charBudget }) {
 export class RecallService {
   constructor(options = {}) {
     this.store = options.store ?? null;
+    this.memoryService = options.memoryService ?? null;
     this.gate = options.gate ?? options.readGate ?? null;
     this.configInput = options.config ?? {};
     this.now =
@@ -652,15 +653,17 @@ export class RecallService {
     };
   }
 
-  async _loadPlatformHistory(access, { query }) {
-    if (typeof this.platformHistory !== "function") {
+  async _loadPlatformHistory(access, { query, platformHistory = null }) {
+    const provider =
+      typeof platformHistory === "function" ? platformHistory : this.platformHistory;
+    if (typeof provider !== "function") {
       return { rows: [], unavailable: false };
     }
     if (!this.gate || typeof this.gate.filterRemoteHistory !== "function") {
       // 无法确认平台历史来源时不能采用。
       return { rows: [], unavailable: true };
     }
-    const fetched = await this.platformHistory(access, { query });
+    const fetched = await provider(access, { query });
     const rows = Array.isArray(fetched) ? fetched : [];
     const filtered = await this.gate.filterRemoteHistory(access, rows);
     return {
@@ -755,25 +758,33 @@ export class RecallService {
     if (requestedSource !== "history" && config.memoryEnabled) {
       const directCandidates = [];
 
-      if (this.store) {
+      if (this.memoryService) {
         if (
           memoryKey &&
-          this.gate &&
-          typeof this.gate.filterMemoryRows === "function" &&
-          typeof this.store.memories === "function"
+          typeof this.memoryService.read === "function"
         ) {
           try {
-            const rows = await this.store.memories(memoryKey, {
-              access,
-              gate: this.gate,
+            const extraKeys = Array.isArray(access.legacyMemoryKeys)
+              ? access.legacyMemoryKeys.filter((key) => typeof key === "string" && key)
+              : [];
+            const keys = [...new Set([memoryKey, ...extraKeys])];
+            const result = await this.memoryService.read(access, {
+              keys,
               limit: config.maxPerKey,
-              touch: false,
-              extraKeys: Array.isArray(access.legacyMemoryKeys)
-                ? access.legacyMemoryKeys
-                : [],
+              asOf: asOfMs,
             });
-            for (const row of Array.isArray(rows) ? rows : []) {
-              const candidate = makeLegacyCandidate(row, query, order);
+            if (result?.partial === true) partial = true;
+            for (const row of Array.isArray(result?.items) ? result.items : []) {
+              const candidate = makeLegacyCandidate(
+                {
+                  ...row,
+                  id: row.id ?? row.memoryId,
+                  version: row.version ?? row.revision,
+                  supportSet: row.supportSet ?? (row.memoryId ? [`memory:${row.memoryId}`] : undefined),
+                },
+                query,
+                order,
+              );
               if (candidate) {
                 directCandidates.push(candidate);
                 order += 1;
@@ -783,9 +794,12 @@ export class RecallService {
             partial = true;
           }
         } else {
-          // 有 Store 但缺少授权门/记忆键时绝不无授权直读。
+          // 缺少授权记忆服务或记忆键时绝不无授权直读，也不回落旧 Store。
           partial = true;
         }
+      } else if (this.store && memoryKey) {
+        // 未注入 MemoryService：没有新的授权读取门面时保守降级，不直读旧表。
+        partial = true;
       }
 
       let factsPrepared = null;
@@ -940,7 +954,10 @@ export class RecallService {
       } else {
         let platform = { rows: [], unavailable: false };
         try {
-          platform = await this._loadPlatformHistory(access, { query });
+          platform = await this._loadPlatformHistory(access, {
+            query,
+            platformHistory: options.platformHistory,
+          });
         } catch {
           partial = true;
         }

@@ -38,7 +38,7 @@ test("006/007/008/009/010/011/012/013/014/015/016/017 由 SqliteStorage.init 注
     .all()
     .map((row) => row.version);
   assert.deepEqual(versions, [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19,
   ]);
 
   for (const table of [
@@ -70,7 +70,7 @@ test("006/007/008/009/010/011/012/013/014/015/016/017 由 SqliteStorage.init 注
     .all()
     .map((row) => row.version);
   assert.deepEqual(again, [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19,
   ]);
   await reopened.close();
 });

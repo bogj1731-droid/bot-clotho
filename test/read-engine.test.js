@@ -176,6 +176,25 @@ async function accessFor(c, fact) {
   return access;
 }
 
+// T03：测试记忆也必须通过 MemoryService 写入，并携带真实事件来源快照。
+async function rememberConfirmed(c, access, eventId, key, content, options = {}) {
+  const sourceSnapshot = await c.gate.captureSnapshot({ eventIds: [eventId] });
+  const result = await c.engine.memoryService.apply(access, {
+    opId: `read-engine:${eventId}:${key}`,
+    key,
+    memory: {
+      content,
+      importance: options.importance ?? 7,
+      audience: options.audience,
+      factState: "occurred",
+    },
+    evidence: sourceSnapshot.sources.map((entry) => entry.key),
+    sourceSnapshot,
+  });
+  assert.equal(result.status, "applied", JSON.stringify(result));
+  return result;
+}
+
 test("群聊实际模型输入不含私聊记忆与私聊历史", async () => {
   const c = await createCase("group-model-input");
   try {
@@ -183,19 +202,13 @@ test("群聊实际模型输入不含私聊记忆与私聊历史", async () => {
     const privateEventId = await observe(c, privateFact);
     const privateAccess = await accessFor(c, privateFact);
     const groupFact = makeFact(GROUP_ROUTE, "群里问今天吃什么", "msg-group-1");
-    await observe(c, groupFact);
+    const groupEventId = await observe(c, groupFact);
+    const groupAccess = await accessFor(c, groupFact);
 
     const memoryKey = c.engine._memoryKey(botEvent(privateFact), configured());
-    const privateMemory = await c.store.remember(memoryKey, "私聊秘密：测试路 1 号", {
-      status: "confirmed",
+    await rememberConfirmed(c, privateAccess, privateEventId, memoryKey, "私聊秘密：测试路 1 号", {
       importance: 9,
       audience: { kind: "private", routeIds: [PRIVATE_ROUTE_ID] },
-    });
-    const keys = await c.gate.sourceKeysForEventIds([privateEventId]);
-    await c.sources.attachEvidence({
-      memoryKey,
-      memoryId: privateMemory.id,
-      sourceKeys: keys,
     });
 
     const delivery = new DeliveryRepository(c.storage);
@@ -225,8 +238,7 @@ test("群聊实际模型输入不含私聊记忆与私聊历史", async () => {
     );
 
     const groupMemoryKey = c.engine._memoryKey(botEvent(groupFact), configured());
-    await c.store.remember(groupMemoryKey, "群内公开事实：今晚吃面", {
-      status: "confirmed",
+    await rememberConfirmed(c, groupAccess, groupEventId, groupMemoryKey, "群内公开事实：今晚吃面", {
       importance: 7,
       audience: { kind: "group", routeId: GROUP_ROUTE_ID },
     });
@@ -261,15 +273,9 @@ test("recall 使用群 access 时不返回私聊记忆，私聊 access 可以返
     assert.ok(groupAccess);
 
     const memoryKey = c.engine._memoryKey(botEvent(privateFact), configured());
-    const memory = await c.store.remember(memoryKey, "私聊里的秘密回忆", {
-      status: "confirmed",
+    await rememberConfirmed(c, privateAccess, privateEventId, memoryKey, "私聊里的秘密回忆", {
       importance: 9,
       audience: { kind: "private", routeIds: [PRIVATE_ROUTE_ID] },
-    });
-    await c.sources.attachEvidence({
-      memoryKey,
-      memoryId: memory.id,
-      sourceKeys: await c.gate.sourceKeysForEventIds([privateEventId]),
     });
 
     const privateRecall = await c.engine._recall({

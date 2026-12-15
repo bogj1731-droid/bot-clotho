@@ -70,6 +70,10 @@ import {
   mainSql as memoryV1MainSql,
   yearSql as memoryV1YearSql,
 } from "./migrations/017-memory-v1.js";
+import {
+  mainSql as profileSchemaMainSql,
+  yearSql as profileSchemaYearSql,
+} from "./migrations/019-profile-schema.js";
 
 const BUSY_TIMEOUT_MS = 5000;
 const DATA_DIR_MODE = 0o700;
@@ -156,6 +160,12 @@ const MIGRATIONS = Object.freeze([
     version: 17,
     mainSql: memoryV1MainSql,
     yearSql: memoryV1YearSql,
+  }),
+  // 018-evolution.js 预留给后续阶段，不在此注册。
+  Object.freeze({
+    version: 19,
+    mainSql: profileSchemaMainSql,
+    yearSql: profileSchemaYearSql,
   }),
 ]);
 

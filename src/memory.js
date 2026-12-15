@@ -4,6 +4,11 @@ import { chat as defaultChat } from "./ai.js";
 import { memoryDefaults } from "./config.js";
 import { MEMORY_TYPES } from "./store.js";
 import { understandingScopeKey } from "./user-understanding.js";
+import { MemoryService } from "./memory/service.js";
+import {
+  createLegacyStoreMemoryService,
+  legacyAccessForKey,
+} from "./compat/memory.js";
 
 const REMEMBER_PATTERN =
   /(?:帮我|请|麻烦|给我)?\s*(?:记住|记一下|记下来|别忘了|备注(?:一下)?|存一下)/u;
@@ -233,6 +238,7 @@ export class MemoryManager {
     learning = null,
     sources = null,
     readGate = null,
+    memoryService = null,
     now = () => Date.now(),
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
@@ -265,6 +271,17 @@ export class MemoryManager {
     this.learning = learning ?? null;
     this.sources = sources ?? null;
     this.readGate = readGate ?? null;
+    if (
+      memoryService !== null &&
+      memoryService !== undefined &&
+      (typeof memoryService.read !== "function" ||
+        typeof memoryService.apply !== "function")
+    ) {
+      throw new TypeError("memoryService 必须提供 read/apply 接口");
+    }
+    this.memoryService = memoryService ?? null;
+    // 仅当未接入 MemoryService（旧测试/无 SqliteStorage 注入）时使用显式兼容适配。
+    this._legacyMemoryService = createLegacyStoreMemoryService(store);
     this.now = typeof now === "function" ? now : () => Date.now();
     this._queues = new Map();
     this._pending = new Set();
@@ -583,6 +600,60 @@ export class MemoryManager {
       if (typeof key === "string" && key) keys.add(key);
     }
     return [...keys];
+  }
+
+  async _readExistingMemories(access, memoryKey, limit = 20) {
+    if (this.memoryService && access) {
+      const result = await this.memoryService.read(access, {
+        keys: [memoryKey],
+        limit,
+        includeCandidate: true,
+      });
+      return (result?.items ?? []).map((item) => ({
+        ...item,
+        id: item.memoryId ?? item.id,
+        text: item.text ?? item.content ?? "",
+      }));
+    }
+    const legacyAccess = legacyAccessForKey(memoryKey, { purpose: "memory" });
+    const result = await this._legacyMemoryService.read(legacyAccess, {
+      keys: [memoryKey],
+      limit,
+      includeCandidate: true,
+    });
+    return result?.items ?? [];
+  }
+
+  _memoryOpId({ memoryKey, event, sourceEventIds, decision, explicitKind }) {
+    const origin =
+      event?.ledgerEventId ??
+      event?.id ??
+      sourceEventIds?.[0] ??
+      `${event?.channel ?? "local"}:${event?.scope ?? ""}:${event?.timestamp ?? ""}:${event?.userId ?? ""}`;
+    return `memory:${memoryKey}:${origin}:${explicitKind ?? "auto"}:${this._fingerprint(decision.content)}`;
+  }
+
+  _evidenceForMemory(evidenceKeys, evidenceSnapshot) {
+    const keys = new Set(
+      (Array.isArray(evidenceKeys) ? evidenceKeys : []).filter(
+        (key) => typeof key === "string" && key,
+      ),
+    );
+    const sources = Array.isArray(evidenceSnapshot?.sources)
+      ? evidenceSnapshot.sources.filter(
+          (entry) => entry && typeof entry.key === "string" && keys.has(entry.key),
+        )
+      : [];
+    if (!sources.length) return null;
+    return {
+      locators: sources.map((entry) => ({
+        sourceKey: entry.key,
+        sourceVersion: entry.version,
+      })),
+      sourceSnapshot: {
+        sources: sources.map((entry) => ({ key: entry.key, version: entry.version })),
+      },
+    };
   }
 
   _memoryEpochScope(memoryKey) {
@@ -952,12 +1023,11 @@ export class MemoryManager {
   async _judgeLearning(payload, config, memory, scope) {
     const plain = String(payload.text ?? "").replace(/[\s\p{P}\p{S}]/gu, "");
     if (plain.length < 2) return null;
-    const existing = await this.store.memories(payload.memoryKey, {
-      limit: 20,
-      access: payload.access,
-      gate: this.readGate,
-      extraKeys: payload.access?.legacyMemoryKeys ?? [],
-    });
+    const existing = await this._readExistingMemories(
+      payload.access,
+      payload.memoryKey,
+      20,
+    );
     const messages = buildJudgeMessages({
       text: payload.text,
       history: payload.history,
@@ -1058,12 +1128,7 @@ export class MemoryManager {
     } else {
       const plain = text.replace(/[\s\p{P}\p{S}]/gu, "");
       if (plain.length < 2) return null;
-      const existing = await this.store.memories(memoryKey, {
-        limit: 20,
-        access,
-        gate: readGate,
-        extraKeys: access?.legacyMemoryKeys ?? [],
-      });
+      const existing = await this._readExistingMemories(access, memoryKey, 20);
       const messages = buildJudgeMessages({
         text,
         history,
@@ -1165,38 +1230,109 @@ export class MemoryManager {
       const current = await readGate.snapshotIsCurrent(evidenceSnapshot);
       if (!current) return null;
     }
-    const saved = await this.store.remember(memoryKey, decision.content, {
-      type: decision.type,
-      importance: decision.importance,
-      source: "auto",
-      // 先写成不可注入 candidate，证据绑定成功后再由治理层发布 confirmed。
-      status: requiresEvidence ? "candidate" : "confirmed",
-      audience,
-      version: 1,
-      maxMemories: memory.maxPerKey,
-    });
-    if (!saved?.id) return null;
-    if (attachEvidence && evidenceKeys.length) {
-      try {
-        if (requiresEvidence && readGate && evidenceSnapshot) {
-          const stillCurrent = await readGate.snapshotIsCurrent(evidenceSnapshot);
-          if (!stillCurrent) return saved;
-        }
-        const attached = await attachEvidence({
+    let saved = null;
+    if (this.memoryService) {
+      if (!access) {
+        this._warn("缺少可信访问上下文，跳过长期记忆写入", event);
+        return null;
+      }
+      const evidence = this._evidenceForMemory(evidenceKeys, evidenceSnapshot);
+      const result = await this.memoryService.apply(access, {
+        opId: this._memoryOpId({
           memoryKey,
-          memoryId: saved.id,
-          sourceKeys: evidenceKeys,
+          event,
           sourceEventIds,
-        });
-        if (
-          requiresEvidence &&
-          !(attached?.ok && attached.value?.status === "confirmed")
-        ) {
-          // 保留 candidate（不可普通注入），绝不宣称已确认。
-          this._warn("记忆证据绑定未确认，保留 candidate", event);
+          decision,
+          explicitKind,
+        }),
+        key: memoryKey,
+        memory: {
+          content: decision.content,
+          type: decision.type,
+          importance: decision.importance,
+          basisKind: explicitKind === "remember" ? "manual" : "self_statement",
+          audience,
+          ...(evidence ? { evidence: evidence.locators, sourceSnapshot: evidence.sourceSnapshot } : {}),
+        },
+        ...(evidence
+          ? { evidence: evidence.locators, sourceSnapshot: evidence.sourceSnapshot }
+          : {}),
+        maxPerScope: memory.maxPerKey,
+      });
+      if (!result?.memoryId) return null;
+      saved = {
+        id: result.memoryId,
+        content: decision.content,
+        type: decision.type,
+        importance: decision.importance,
+        source: "auto",
+        status: result.status === "applied" ? "confirmed" : "candidate",
+        version: result.revision ?? null,
+      };
+      if (
+        requiresEvidence &&
+        !(result.status === "applied" && evidence)
+      ) {
+        // 保留 candidate（不可普通注入），绝不宣称已确认。
+        this._warn("记忆证据未确认，保留 candidate", event);
+      }
+    } else {
+      const legacyAccess = legacyAccessForKey(memoryKey, {
+        purpose: "memory",
+        write: true,
+      });
+      const result = await this._legacyMemoryService.apply(legacyAccess, {
+        opId: this._memoryOpId({
+          memoryKey,
+          event,
+          sourceEventIds,
+          decision,
+          explicitKind,
+        }),
+        key: memoryKey,
+        memory: {
+          content: decision.content,
+          type: decision.type,
+          importance: decision.importance,
+          source: "auto",
+          // 先写成不可注入 candidate，证据绑定成功后再由治理层发布 confirmed。
+          factState: requiresEvidence ? "candidate" : "confirmed",
+          audience,
+        },
+        maxMemories: memory.maxPerKey,
+      });
+      if (!result?.memoryId) return null;
+      saved = {
+        id: result.memoryId,
+        content: decision.content,
+        type: decision.type,
+        importance: decision.importance,
+        source: "auto",
+        status: requiresEvidence ? "candidate" : "confirmed",
+        version: result.revision ?? null,
+      };
+      if (attachEvidence && evidenceKeys.length) {
+        try {
+          if (requiresEvidence && readGate && evidenceSnapshot) {
+            const stillCurrent = await readGate.snapshotIsCurrent(evidenceSnapshot);
+            if (!stillCurrent) return saved;
+          }
+          const attached = await attachEvidence({
+            memoryKey,
+            memoryId: saved.id,
+            sourceKeys: evidenceKeys,
+            sourceEventIds,
+          });
+          if (
+            requiresEvidence &&
+            !(attached?.ok && attached.value?.status === "confirmed")
+          ) {
+            // 保留 candidate（不可普通注入），绝不宣称已确认。
+            this._warn("记忆证据绑定未确认，保留 candidate", event);
+          }
+        } catch (error) {
+          this._warn("记忆证据绑定失败，保留 candidate", event, error);
         }
-      } catch (error) {
-        this._warn("记忆证据绑定失败，保留 candidate", event, error);
       }
     }
     try {

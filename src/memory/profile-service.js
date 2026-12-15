@@ -19,7 +19,6 @@ import {
   renderProfileBlock,
   selectProfileFields,
 } from "../profiles/render.js";
-import { ensureProfileSchema } from "../profiles/schema.js";
 
 const CORRECTION_INTENTS = new Set([
   "confirm",
@@ -31,8 +30,8 @@ const CORRECTION_INTENTS = new Set([
   "misattributed",
   "ambiguous",
 ]);
-const READ_PURPOSES = new Set(["chat", "recall", "memory"]);
-const WRITE_PURPOSES = new Set(["chat", "memory"]);
+const READ_PURPOSES = new Set(["chat", "recall", "memory", "admin_audit"]);
+const WRITE_PURPOSES = new Set(["chat", "memory", "admin_audit"]);
 const REQUIRED_INDEPENDENT_EVIDENCE = 2;
 const MAX_VALUE_CHARS = 500;
 const MAX_EXCERPT_CHARS = 240;
@@ -161,9 +160,15 @@ export class ProfileService {
   async init() {
     if (this._initPromise) return this._initPromise;
     this._initPromise = (async () => {
-      await this.storage.withWriteBarrier(() => {
-        ensureProfileSchema(this.storage.main);
-      });
+      // 画像表由正式迁移 019-profile-schema 建表；这里只确认迁移已完成。
+      const hasSchema = this.storage.main
+        ?.prepare(
+          "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'profile_fields'",
+        )
+        .get();
+      if (!hasSchema) {
+        throw new Error("ProfileService 需要已执行 019-profile-schema 迁移的 SqliteStorage");
+      }
       return this;
     })();
     return this._initPromise;

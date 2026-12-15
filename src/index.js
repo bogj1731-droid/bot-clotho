@@ -42,6 +42,12 @@ import { ScenarioScheduler } from "./hub/scenarios/scenario-scheduler.js";
 import { createQzoneScenarioCoordinator } from "./hub/scenarios/qzone.js";
 import { LearningRepository } from "./learning/repository.js";
 import { MemoryManager } from "./memory.js";
+import { createMemoryService } from "./memory/service.js";
+import { ProfileService } from "./memory/profile-service.js";
+import { RecallService } from "./recall/service.js";
+import { ContextBuilder } from "./context-builder/index.js";
+import { createMemoryCompat } from "./compat/memory.js";
+import { createProfileCompat } from "./compat/profile.js";
 import {
   BatchCancelledError,
   MessageBatcher,
@@ -1116,6 +1122,20 @@ async function main() {
     logger,
   });
   const readGate = new ReadGate({ hub, storage, logger });
+  // 03 统一读写门面：旧 Manager/Store/Understanding 只作兼容适配，不再另持权威。
+  const memoryService = createMemoryService({
+    storage,
+    store,
+    sources,
+    readGate,
+    logger,
+  });
+  const profileService = new ProfileService(storage, {
+    sources,
+    learning,
+    logger,
+  });
+  await profileService.init();
   // typed 更正的真实接收入口：采集/来源登记后、进入 batcher 与旧 provider 槽之前，
   // 只做本地受限修订；缺 access 时不落修订。
   const noteInputMediaInbound = createInputMediaInboundHook({
@@ -1154,6 +1174,24 @@ async function main() {
     canImport: canImportLegacy,
   });
   await conversationState.init();
+  const recallService = new RecallService({
+    memoryService,
+    gate: readGate,
+    config: getConfig,
+    platformHistory: null,
+    now: () => Date.now(),
+  });
+  const contextBuilder = new ContextBuilder({
+    memoryService,
+    profileService,
+    recallService,
+    store,
+    gate: readGate,
+    conversationState,
+    getConfig,
+    logger,
+    now: () => Date.now(),
+  });
   const userUnderstanding = new UserUnderstanding({
     root: stateRoot,
     getConfig,
@@ -1163,8 +1201,11 @@ async function main() {
     stage3,
     learning,
     canImport: canImportLegacy,
+    profileService,
   });
   await userUnderstanding.init();
+  const memoryCompat = createMemoryCompat({ memoryService, profileService });
+  const profileCompat = createProfileCompat({ profileService, userUnderstanding });
   // 投影 hook 必须先于待恢复操作/ready 安装：删除清原文与派生，撤权/撤回
   // 只使旧派生失效；感知已见痕迹不在这里清（TTL/重启清理）。
   hub.registerProjectionHook(
@@ -1194,6 +1235,11 @@ async function main() {
         });
         await memory?.invalidateDerived?.({
           sourceKeys: affectedSourceKeys,
+        });
+        await memoryService.invalidateDerived({
+          sourceKeys: affectedSourceKeys,
+          routeIds: affectedRouteIds,
+          artifactIds: affectedArtifactIds,
         });
         const relationshipInvalidated = await relationships.invalidateSourceKeys(
           affectedSourceKeys,
@@ -1791,6 +1837,7 @@ async function main() {
     learning,
     sources,
     readGate,
+    memoryService,
   });
   let autonomy = null;
   let idleExit = null;
@@ -1859,6 +1906,12 @@ async function main() {
       stage3,
       stickers,
       memory,
+      memoryCompat,
+      memoryService,
+      profileCompat,
+      profileService,
+      recallService,
+      contextBuilder,
       userUnderstanding,
       chatExit,
       conversationState,
@@ -2755,6 +2808,10 @@ async function main() {
       stickers,
       conversationState,
       userUnderstanding,
+      memoryService,
+      profileService,
+      memoryCompat,
+      profileCompat,
       reconnect,
       configChanged: onConfigChanged,
       governance: { hub, identity, lists, binding, friendRequests, sources, gate },

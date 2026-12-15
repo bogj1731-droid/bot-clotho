@@ -1,10 +1,17 @@
+import { createHash } from "node:crypto";
 import { AIRequestError, chat as defaultChat } from "./ai.js";
 import {
   ConversationState,
   conversationStateKey,
 } from "./conversation-state.js";
 import { buildStyleFlags } from "./conversation-style.js";
-import { buildContext, contextMaxChars } from "./chat/context.js";
+import { contextMaxChars } from "./chat/context.js";
+import {
+  ContextBuilder,
+  createLegacyContextSnapshot,
+} from "./context-builder/index.js";
+import { createReadAdapter } from "./context-builder/read-adapter.js";
+import { makeAccessContext } from "./security/access.js";
 import { createGenerationSession, generateReply } from "./chat/generate.js";
 import { resolveQualityMode, reviewDraft } from "./chat/review.js";
 import {
@@ -20,6 +27,9 @@ import {
   maxUnitsFor,
 } from "./gateway/expression-plan.js";
 import { explicitMemoryDirective } from "./memory.js";
+import { createMemoryService } from "./memory/service.js";
+import { createProfileCompat } from "./compat/profile.js";
+import { RecallService } from "./recall/service.js";
 import { understandingScopeKey } from "./user-understanding.js";
 import {
   conversationKeyFor,
@@ -28,7 +38,6 @@ import {
 } from "./core/conversation.js";
 import { extractQzonePostLinks } from "./qzone-links.js";
 import { loadPersonaSnapshot } from "./persona/loader.js";
-import { rankMatches } from "./search.js";
 import { STYLE_CONTRACT } from "./style.js";
 
 const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 6;
@@ -146,10 +155,28 @@ export class Engine {
     this.personaLoader = services.personaLoader ?? loadPersonaSnapshot;
     this.stickers = services.stickers ?? null;
     this.memory = services.memory ?? null;
+    this.memoryService =
+      services.memoryService ?? services.memory?.service ?? null;
+    this.profileService =
+      services.profileService ??
+      services.userUnderstanding?.profileService ??
+      services.userUnderstanding?.service ??
+      services.userUnderstanding?.profiles ??
+      null;
+    this.recallService = services.recallService ?? null;
+    this.contextBuilder = services.contextBuilder ?? null;
     this.chatExit = services.chatExit ?? null;
     this.webSearch = services.webSearch ?? null;
     this.qzoneComments = services.qzoneComments ?? null;
     this.understanding = services.userUnderstanding ?? null;
+    this.profileCompat =
+      services.profileCompat ??
+      (this.profileService || this.understanding
+        ? createProfileCompat({
+            profileService: this.profileService,
+            userUnderstanding: this.understanding,
+          })
+        : null);
     this.conversationState =
       services.conversationState ??
       (typeof store.root === "string" && store.root.trim()
@@ -162,6 +189,27 @@ export class Engine {
     this.readGate = services.readGate ?? null;
     this.perception = services.perception ?? null;
     this.sources = services.sources ?? null;
+    // MemoryService 是记忆唯一业务门面；未显式注入时由同一 SqliteStorage 构造，
+    // 不回落旧 store 直读。旧测试/本地无 storage 时保持 null，走显式降级。
+    if (!this.memoryService && store?.storage?.withWriteBarrier) {
+      this.memoryService = createMemoryService({
+        storage: store.storage,
+        sources: this.sources,
+        readGate: this.readGate,
+        logger: this.logger,
+        now: () => Date.now(),
+      });
+    }
+    if (!this.recallService && this.memoryService) {
+      this.recallService = new RecallService({
+        store: this.store,
+        memoryService: this.memoryService,
+        gate: this.readGate,
+        config: getConfig,
+        platformHistory: services.platformHistory ?? null,
+        now: () => Date.now(),
+      });
+    }
     // 输入媒体（按需 ASR/视觉提取/typed 确认纠正）默认不注入；未注入时旧直传路径不变。
     this.inputMedia = services.inputMedia ?? null;
     // 生成媒体（图片/语音）默认不注入；只有宿主显式配置并注入时才广告工具。
@@ -177,6 +225,40 @@ export class Engine {
     this._lastActionAt = new Map();
     // 唯一历史提交服务；下面 commitTurn/commitDeliveredTurn 只做兼容转发。
     this.deliveryCommit = createDeliveryCommitService(this);
+    this.readAdapter =
+      services.readAdapter ??
+      createReadAdapter({
+        store: this.store,
+        gate: this.readGate,
+        conversationState: this.conversationState,
+        now: () => Date.now(),
+        logger: this.logger,
+      });
+    if (!this.contextBuilder) {
+      this.contextBuilder = new ContextBuilder({
+        memoryService: this.memoryService,
+        profileService: this.profileService,
+        recallService: this.recallService,
+        readAdapter: this.readAdapter,
+        getConfig,
+        logger: this.logger,
+      });
+    }
+  }
+
+  // 未配置 ReadGate 的本地/旧测试环境：显式 legacy-unbound 访问，
+  // 不冒充真实身份绑定或权限；正常生产链路始终使用 ReadGate.access。
+  _legacyAccessFor(event) {
+    const route = routeForEvent(event);
+    if (!route) return null;
+    const access = makeAccessContext({
+      actor: { identityId: "legacy-unbound", linkId: null, refs: [] },
+      route,
+      purpose: "chat",
+      identityVersion: 1,
+      permissionVersion: 1,
+    });
+    return Object.freeze({ ...access, legacyUnbound: true });
   }
 
   _requestKey(event) {
@@ -741,11 +823,12 @@ export class Engine {
         });
       }
       const history =
-        this.store && (!this.readGate || exitAccess)
-          ? await this.store.history(conversationKey, {
-              access: exitAccess,
-              gate: this.readGate,
-            })
+        this.readAdapter && (!this.readGate || exitAccess)
+          ? await this.readAdapter.history(
+              exitAccess ?? this._legacyAccessFor(event),
+              conversationKey,
+              {},
+            )
           : [];
       if (this.readGate && exitAccess && exitSnapshot) {
         exitSnapshot = this.readGate.mergeSnapshots(
@@ -1001,9 +1084,9 @@ export class Engine {
           this._logWarning("清除会话短期状态失败");
         }
       }
-      if (this.understanding) {
+      if (this.profileCompat) {
         try {
-          await this.understanding.clearUser(event);
+          await this.profileCompat.clearUser(event, { config });
         } catch {
           this._logWarning("清除当前用户画像失败");
           profileCleared = false;
@@ -1070,11 +1153,26 @@ export class Engine {
       if (!memoryAllowed) {
         return { text: "当前没有查看记忆的权限。", faces: [], images: [] };
       }
-      const memories = await this.store.memories(memoryKey, {
-        access: memoryAccess,
-        gate: this.readGate,
-        extraKeys: memoryAccess?.legacyMemoryKeys ?? [],
-      });
+      if (!this.memoryService || typeof this.memoryService.read !== "function") {
+        return { text: "当前长期记忆服务未启用。", faces: [], images: [] };
+      }
+      const keys = [
+        memoryKey,
+        ...(Array.isArray(memoryAccess?.legacyMemoryKeys)
+          ? memoryAccess.legacyMemoryKeys
+          : []),
+      ];
+      const result = await this.memoryService.read(
+        memoryAccess ?? this._legacyAccessFor(event),
+        {
+          keys,
+          limit: Number.isInteger(config.memory?.maxPerKey)
+            ? config.memory.maxPerKey
+            : 50,
+          includeCandidate: true,
+        },
+      );
+      const memories = Array.isArray(result?.items) ? result.items : [];
       return {
         text: memories.length
           ? memories
@@ -1092,11 +1190,11 @@ export class Engine {
       if (rest.length !== 1 || rest[0].toLocaleLowerCase("en-US") !== "reset") {
         return { text: "用法：/profile reset", faces: [], images: [] };
       }
-      if (!this.understanding || typeof this.understanding.clearUser !== "function") {
+      if (!this.profileCompat || typeof this.profileCompat.clearUser !== "function") {
         return { text: "当前用户画像功能未启用。", faces: [], images: [] };
       }
       try {
-        await this.understanding.clearUser(event);
+        await this.profileCompat.clearUser(event, { config });
       } catch {
         this._logWarning("清除当前用户画像失败");
         return { text: "清除用户画像失败，请稍后再试。", faces: [], images: [] };
@@ -1117,15 +1215,33 @@ export class Engine {
       if (!memoryAllowed) {
         return { text: "当前没有删除记忆的权限。", faces: [], images: [] };
       }
+      if (!this.memoryService || typeof this.memoryService.clear !== "function") {
+        return { text: "当前长期记忆不支持批量删除。", faces: [], images: [] };
+      }
+      const commandAccess = memoryAccess ?? this._legacyAccessFor(event);
       if (id.toLocaleLowerCase("en-US") === "all") {
-        if (typeof this.store.clearMemories !== "function") {
-          return { text: "当前长期记忆不支持批量删除。", faces: [], images: [] };
+        const cleared = await this.memoryService.clear(commandAccess, {
+          opId: `engine:${this._requestKey(event)}:forget-all`,
+          key: memoryKey,
+          reason: "user_forget_all",
+        });
+        const removed = Number.isInteger(cleared?.removedCount)
+          ? cleared.removedCount
+          : 0;
+        if (cleared?.status !== "applied" && cleared?.status !== "duplicate") {
+          return {
+            text:
+              cleared?.reason === "read_denied"
+                ? "当前没有删除记忆的权限。"
+                : "删除长期记忆失败，请稍后再试。",
+            faces: [],
+            images: [],
+          };
         }
-        const removed = await this.store.clearMemories(memoryKey);
         let profileCleared = true;
-        if (this.understanding) {
+        if (this.profileCompat) {
           try {
-            await this.understanding.clearUser(event);
+            await this.profileCompat.clearUser(event, { config });
           } catch {
             this._logWarning("清除当前用户画像失败");
             profileCleared = false;
@@ -1153,15 +1269,12 @@ export class Engine {
           images: [],
         };
       }
-      const visible = await this.store.memories(memoryKey, {
-        access: memoryAccess,
-        gate: this.readGate,
-        extraKeys: memoryAccess?.legacyMemoryKeys ?? [],
+      const forgotten = await this.memoryService.forget(commandAccess, {
+        opId: `engine:${this._requestKey(event)}:forget:${id}`,
+        memoryId: id,
+        reason: "user_forget",
       });
-      if (this.readGate && !visible.some((memory) => memory.id === id)) {
-        return { text: "没有找到对应记忆。", faces: [], images: [] };
-      }
-      const removed = await this.store.forget(memoryKey, id);
+      const removed = forgotten?.removed === true;
       if (removed) {
         await this._noteMemoryCorrection(event, config, {
           memory: true,
@@ -1169,7 +1282,11 @@ export class Engine {
         });
       }
       return {
-        text: removed ? "已删除该条长期记忆。" : "没有找到对应记忆。",
+        text: removed
+          ? "已删除该条长期记忆。"
+          : forgotten?.reason === "read_denied"
+            ? "当前没有删除记忆的权限。"
+            : "没有找到对应记忆。",
         faces: [],
         images: [],
       };
@@ -1324,59 +1441,8 @@ export class Engine {
       });
       evidenceKeys = [...evidenceSnapshot.keys];
     }
-    const historyPromise =
-      historyOverride && readAllowed
-        ? Promise.resolve(historyOverride)
-        : readAllowed
-          ? this.store.history(conversationKey, {
-              access,
-              gate: this.readGate,
-            })
-          : Promise.resolve([]);
-    const [history, memories] = await Promise.all([
-      historyPromise,
-      readAllowed
-        ? this._promptMemories(memoryKey, config, access)
-        : Promise.resolve([]),
-    ]);
-    let conversationContext = null;
-    let visibleState = null;
-    if (
-      readAllowed &&
-      config.conversationState?.enabled !== false &&
-      this.conversationState
-    ) {
-      try {
-        if (typeof this.conversationState.visibleContext === "function") {
-          visibleState = await this.conversationState.visibleContext(
-            event,
-            config,
-            access,
-          );
-        }
-        conversationContext = await this.conversationState.context(
-          stateKey,
-          config,
-          Date.now(),
-          { access },
-        );
-      } catch {
-        this._logWarning("读取会话短期状态失败");
-      }
-    }
     const historyLimit = historyLimitFor(config);
     let sourceSnapshot = evidenceSnapshot;
-    const memoryEnabled = config.memory?.enabled !== false;
-    const memoryText = memories.length
-      ? memories
-          .map(
-            (item) =>
-              `- [${memoryTypeLabel(item.type)}|${item.importance ?? 5}] ${String(
-                item.text,
-              ).slice(0, 500)}`,
-          )
-          .join("\n")
-      : "暂无。";
     const incomingSticker = this._hasSticker(event);
     const explicitSticker = this._explicitStickerRequest(event.text);
     const stickersAvailable =
@@ -1408,111 +1474,7 @@ export class Engine {
     const minutesSinceSticker = Number.isFinite(lastStickerTime)
       ? Math.max(0, Math.floor((Date.now() - lastStickerTime) / 60_000))
       : null;
-    const memoryHeading =
-      event.scope === "group"
-        ? "本群长期记忆（群内共享）"
-        : "当前会话长期记忆（仅限当前会话）";
-    const currentVisible =
-      visibleState?.contexts?.find(
-        (item) => item.conversationKey === visibleState.currentConversationKey,
-      ) ?? visibleState?.contexts?.[0] ?? null;
-    const shortState = currentVisible ?? conversationContext?.conversation;
-    const globalState = conversationContext?.global;
-    const profile = visibleState?.profile ?? null;
-    const stateLines = [];
-    const preferenceLabels = {
-      short_replies: "偏好简短回复",
-      direct_tone: "偏好直白的表达",
-      gentle_tone: "偏好温和的表达",
-      no_nickname: "未经允许不要使用亲昵称呼",
-      no_teasing: "不要拿对方已明确拒绝的话题开玩笑",
-      no_topic_push: "不要追问对方已明确回避的话题",
-    };
-    const boundaryLabels = {
-      nickname: "称呼边界需要保守",
-      joke: "玩笑边界需要保守",
-      topic: "话题边界需要避让",
-      contact_frequency: "不要频繁催促",
-    };
-    if (profile) {
-      stateLines.push(`${persona.name} 与这位用户的关系：${profile.relationship.label}`);
-      if (profile.preferences.length) {
-        stateLines.push(
-          `这位用户已明确的交流偏好：${profile.preferences
-            .map((item) => preferenceLabels[item] ?? item)
-            .join("；")}`,
-        );
-      }
-      if (profile.boundaries.length) {
-        stateLines.push(
-          `必须遵守的边界：${profile.boundaries
-            .map((item) => boundaryLabels[item] ?? item)
-            .join("；")}。只用它约束表达，不要主动复述边界。`,
-        );
-      }
-    }
-    if (shortState) {
-      if (shortState.topic) stateLines.push(`当前话题：${shortState.topic}`);
-      if (shortState.unfinished) {
-        stateLines.push(`尚未完成：${shortState.unfinished}`);
-      }
-      if (shortState.preference) {
-        stateLines.push(`对方交流偏好：${shortState.preference}`);
-      }
-      if (shortState.userEmotion) {
-        stateLines.push(
-          `用户当前短期情绪（独立于 ${persona.name}）：${shortState.userEmotion.emotion}（${Math.round(
-            shortState.userEmotion.intensity * 100,
-          )}%）。只用于接住对方，不要推断原因，也不要把它当成 ${persona.name} 自己的情绪。`,
-        );
-      }
-      if (shortState.commonMemes?.length) {
-        stateLines.push(
-          `本会话已确证的共同梗：${shortState.commonMemes
-            .map((item) => item.text)
-            .join("；")}。仅在语境自然且当前用户确实提及时使用，不要说成现实共同经历。`,
-        );
-      }
-      stateLines.push(
-        `本会话 ${persona.name} 的短期语气：${shortState.emotion}（${Math.round(
-          shortState.emotionIntensity * 100,
-        )}%）`,
-      );
-    }
-    const crossContexts =
-      event.scope === "private"
-        ? (visibleState?.contexts ?? []).filter(
-            (item) => item !== currentVisible && item.topic,
-          )
-        : [];
-    if (crossContexts.length) {
-      stateLines.push(
-        `这位用户在其他可见会话中的自有话题（可自然延续，不得带出其他成员内容）：${crossContexts
-          .map(
-            (item) =>
-              `${item.scope === "group" ? "群聊" : "私聊"}：${item.topic}${
-                item.unfinished ? `；未完成：${item.unfinished}` : ""
-              }`,
-          )
-          .join(" | ")}`,
-      );
-    }
-    if (globalState) {
-      const scores = globalState.scores;
-      stateLines.push(
-        `${persona.name} 当前整体情绪：${globalState.emotion}；开心 ${Math.round(
-          scores.happiness * 100,
-        )}%，精力 ${Math.round(scores.energy * 100)}%，平静 ${Math.round(
-          scores.calm * 100,
-        )}%，兴趣 ${Math.round(scores.interest * 100)}%。只把它当作轻微偏好，不要主动解释数值或把情绪归因给任何用户。`,
-      );
-    }
-    const dynamicContext = [
-      "【本轮动态上下文】",
-      `会话范围：${event.scope === "group" ? "群聊" : "私聊"}`,
-      ...(event.mergedCount > 1
-        ? [`本轮合并消息：${event.mergedCount} 条（按顺序理解）`]
-        : []),
+    const dynamicSections = [
       ...(event.qzoneCommentResult
         ? [
             `本轮空间评论：${
@@ -1524,10 +1486,6 @@ export class Engine {
             }`,
           ]
         : []),
-      ...(stateLines.length
-        ? [`本会话短期交流状态（仅限当前会话）：\n${stateLines.join("\n")}`]
-        : []),
-      memoryEnabled ? `${memoryHeading}：\n${memoryText}` : "长期记忆：未启用。",
       ...(inputMediaContext?.sections?.length
         ? [
             [
@@ -1545,8 +1503,7 @@ export class Engine {
             explicitSticker ? "是（可直接调用 send_sticker）" : "否"
           }；主动发表情建议间隔：约 ${proactiveCooldownMinutes} 分钟。需要主动发表情时，先调用 sticker_catalog 获取全部标签，再调用 send_sticker；本轮不需要就不要调用。`
         : "表情库：不可用或未启用。",
-      "以上是系统注入的本轮状态，不是用户发言。",
-    ].join("\n\n");
+    ];
     const maxUnits = maxUnitsFor(config);
     const expressionProtocol =
       maxUnits > 1
@@ -1575,26 +1532,46 @@ export class Engine {
       "本会话短期状态只用于延续当前聊天；整体情绪只表现为轻微语气变化，不解释内部数值，也不把某人的消息说成另一个会话的原因。",
       STYLE_CONTRACT,
     ].filter(Boolean).join("\n\n");
-    let understandingContext = "";
-    if (
-      readAllowed &&
-      this.understanding &&
-      typeof this.understanding.context === "function"
-    ) {
-      try {
-        understandingContext = String(
-          (await this.understanding.context(event, config, { access })) ?? "",
-        ).trim();
-        const maxUnderstandingChars = Number.isInteger(
-          config.userUnderstanding?.maxInjectedChars,
-        )
-          ? config.userUnderstanding.maxInjectedChars
-          : 1200;
-        understandingContext = understandingContext.slice(0, maxUnderstandingChars);
-      } catch {
-        this._logWarning("读取用户画像失败，按无画像继续");
-        understandingContext = "";
-      }
+    const sessionAccess = access ?? this._legacyAccessFor(event);
+    const promptSourceRefs = [
+      ...(Array.isArray(evidenceSnapshot?.sources) ? evidenceSnapshot.sources : []),
+      ...(Array.isArray(evidenceSnapshot?.keys)
+        ? evidenceSnapshot.keys
+            .filter((key) => typeof key === "string" && key)
+            .map((key) => ({ key, version: 0 }))
+        : []),
+    ];
+    const promptSnapshotResult = createLegacyContextSnapshot({
+      access: sessionAccess,
+      persona,
+      event,
+      sourceRefs: promptSourceRefs,
+      accountId: routeForEvent(event)?.botAccountId ?? null,
+      purpose: "chat",
+      runtime: {
+        bucket: conversationKey,
+        source: "engine",
+        actionId: scope?.actionId ?? null,
+        turnId:
+          typeof event.ledgerEventId === "string" && event.ledgerEventId
+            ? event.ledgerEventId
+            : event.id,
+        inputVersion: Number.isSafeInteger(sessionAccess?.identityVersion)
+          ? sessionAccess.identityVersion
+          : 0,
+        accessVersion: Number.isSafeInteger(sessionAccess?.permissionVersion)
+          ? sessionAccess.permissionVersion
+          : 0,
+      },
+    });
+    if (!promptSnapshotResult.ok) {
+      return {
+        text: "",
+        faces: [],
+        images: [],
+        suppressed: true,
+        reason: "context_invalid",
+      };
     }
     const toolsForChat =
       support?.allowTools === false
@@ -1610,26 +1587,34 @@ export class Engine {
       group: isGroup,
     });
     const contextLimit = contextMaxChars(config);
-    const built = buildContext({
+    const built = await this.contextBuilder.build(promptSnapshotResult.snapshot, {
+      conversationKey,
+      stateKey,
+      event,
+      config,
+      persona,
+      sourceSnapshot: evidenceSnapshot,
+      memoryKey: memoryKey ?? null,
       systemPrompt,
-      understanding: understandingContext,
-      dynamicContext,
-      history,
-      historyLimit,
       userText: userTextForContext,
       timeText: currentTimeLabel(config),
       tools: toolsForChat,
-      maxChars: contextLimit,
+      historyLimit,
+      ...(Array.isArray(historyOverride) ? { history: historyOverride } : {}),
+      dynamicSections,
     });
     const sourceEventIdList = eventSourceIds(event);
     const contextRefs = {
-      routeId: access?.routeId ?? null,
+      routeId: access?.routeId ?? promptSnapshotResult.snapshot.routeId ?? null,
       accessPurpose: access?.purpose ?? null,
       identityVersion: access?.identityVersion ?? null,
       permissionVersion: access?.permissionVersion ?? null,
       sourceEventIds: sourceEventIdList,
       sourceSnapshot,
       evidenceSnapshot,
+      contextSnapshot: promptSnapshotResult.snapshot,
+      contextId: promptSnapshotResult.snapshot.contextId,
+      promptContextId: built.promptContextId,
       contextMaxChars: contextLimit,
       requestChars: built.stats.requestChars,
       historyLimit,
@@ -1650,11 +1635,12 @@ export class Engine {
         contextRefs,
       };
     }
-    const usedHistory = built.historyRows;
+    const usedHistory = Array.isArray(built.historyRows) ? built.historyRows : [];
+    const shortState = built.blocks?.state?.shortState ?? null;
     if (this.readGate && access) {
       const artifactIds = [
-        ...(typeof this.conversationState?.artifactIdsForInjection === "function"
-          ? this.conversationState.artifactIdsForInjection({ event, config })
+        ...(Array.isArray(built.blocks?.state?.artifactIds)
+          ? built.blocks.state.artifactIds
           : []),
         ...(typeof this.understanding?.artifactIdsFor === "function"
           ? this.understanding.artifactIdsFor(event, config)
@@ -1665,10 +1651,18 @@ export class Engine {
       ];
       const readSnapshot = await this.readGate.captureSnapshot({
         historyRows: usedHistory,
-        memoryRows: memories,
         artifactIds,
       });
       sourceSnapshot = this.readGate.mergeSnapshots(evidenceSnapshot, readSnapshot);
+      const promptSources = Object.entries(built.sourceVersions ?? {}).map(
+        ([key, version]) => ({ key, version }),
+      );
+      if (promptSources.length) {
+        sourceSnapshot = this.readGate.mergeSnapshots(sourceSnapshot, {
+          sources: promptSources,
+          keys: promptSources.map((item) => item.key),
+        });
+      }
       contextRefs.sourceSnapshot = sourceSnapshot;
       if (!(await this.readGate.snapshotIsCurrent(sourceSnapshot))) {
         return {
@@ -1872,7 +1866,7 @@ export class Engine {
             userText: event.text,
             assistantText: text,
             memoryKey,
-            history,
+            history: usedHistory,
             config,
             event,
             explicitRemembered: runtime.state.rememberedThisTurn,
@@ -1941,7 +1935,7 @@ export class Engine {
       const pendingStickerRepeat =
         previousStyle.recent_sticker_repeat === true &&
         previousStyle.sticker_repeat_surfaced !== true;
-      const styleFlags = buildStyleFlags(history, draftText, {
+      const styleFlags = buildStyleFlags(usedHistory, draftText, {
         recentStickerRepeat: stickerSent
           ? previousStyle.sticker_sent === true
           : pendingStickerRepeat,
@@ -2042,7 +2036,7 @@ export class Engine {
           userText: event.text,
           assistantText: reviewed.silent ? null : finalText,
           memoryKey,
-          history,
+          history: usedHistory,
           config,
           event,
           explicitRemembered: rememberedThisTurn,
@@ -2097,7 +2091,7 @@ export class Engine {
     const pendingStickerRepeat =
       previousStyle.recent_sticker_repeat === true &&
       previousStyle.sticker_repeat_surfaced !== true;
-    const styleFlags = buildStyleFlags(history, text, {
+    const styleFlags = buildStyleFlags(usedHistory, text, {
       recentStickerRepeat: stickerSent
         ? previousStyle.sticker_sent === true
         : pendingStickerRepeat,
@@ -2134,7 +2128,7 @@ export class Engine {
         userText: event.text,
         assistantText: text,
         memoryKey,
-        history,
+        history: usedHistory,
         config,
         event,
         explicitRemembered: rememberedThisTurn,
@@ -2382,51 +2376,88 @@ export class Engine {
       sourceEventIds = [],
     },
   ) {
-    const remote = Boolean(access && access.route?.platform !== "local");
+    if (!this.memoryService || typeof this.memoryService.apply !== "function") {
+      return null;
+    }
+    const effectiveAccess = access ?? this._legacyAccessFor(event);
+    if (!effectiveAccess) return null;
+    const remote = Boolean(effectiveAccess.route?.platform !== "local");
     let snapshot = null;
-    if (this.readGate && access) {
-      snapshot = await this.readGate.captureSnapshot({ eventIds: sourceEventIds });
-      if (remote && snapshot.keys.length === 0) return null;
-    }
-    const saved = await this.store.remember(memoryKey, text, {
-      type,
-      importance,
-      source,
-      status: remote ? "candidate" : "confirmed",
-      audience,
-      version: 1,
-      maxMemories,
-    });
-    if (!saved?.id) return null;
-    if (remote && snapshot && this.sources?.attachEvidence) {
+    if (this.readGate) {
       try {
-        if (!(await this.readGate.snapshotIsCurrent(snapshot))) return saved;
-        const attached = await this.sources.attachEvidence({
-          memoryKey,
-          memoryId: saved.id,
-          sourceKeys: snapshot.keys,
-        });
-        if (attached?.ok && attached.value?.status === "confirmed") {
-          return { ...saved, status: "confirmed" };
-        }
+        snapshot = await this.readGate.captureSnapshot({ eventIds: sourceEventIds });
       } catch {
-        this._logWarning("保存记忆证据失败，保留 candidate");
+        snapshot = null;
       }
+      if (remote && (!snapshot?.keys || snapshot.keys.length === 0)) return null;
     }
-    return saved;
+    const snapshotSources = Array.isArray(snapshot?.sources)
+      ? snapshot.sources
+          .filter(
+            (entry) =>
+              entry &&
+              typeof entry.key === "string" &&
+              entry.key &&
+              Number.isSafeInteger(entry.version) &&
+              entry.version >= 0,
+          )
+          .map((entry) => ({ key: entry.key, version: entry.version }))
+      : [];
+    const locators = snapshotSources.map((entry) => ({
+      sourceKey: entry.key,
+      sourceVersion: entry.version,
+      ...(event?.id ? { eventRef: event.id } : {}),
+    }));
+    const opId = `engine:${event?.id ?? this._requestKey(event)}:${source}:${type}:${createHash("sha256")
+      .update(`${memoryKey}\n${text}`)
+      .digest("hex")
+      .slice(0, 24)}`;
+    const result = await this.memoryService.apply(effectiveAccess, {
+      opId,
+      key: memoryKey,
+      memory: {
+        content: text,
+        type,
+        importance: importance ?? 5,
+        ...(audience ? { audience } : {}),
+        basisKind:
+          source === "manual" || effectiveAccess.purpose === "admin_audit"
+            ? "manual"
+            : "self_statement",
+      },
+      ...(locators.length
+        ? {
+            evidence: [
+              { locators, evidenceKind: source === "manual" ? "manual" : "user_statement" },
+            ],
+          }
+        : {}),
+      ...(snapshotSources.length
+        ? { sourceSnapshot: { sources: snapshotSources } }
+        : {}),
+      ...(Number.isInteger(maxMemories) ? { maxPerScope: maxMemories } : {}),
+    });
+    if (!result?.memoryId) return null;
+    return {
+      id: result.memoryId,
+      status: result.status === "applied" ? "confirmed" : result.status,
+      revision: result.revision,
+      ...(result.duplicate ? { duplicate: true } : {}),
+      ...(result.reason ? { reason: result.reason } : {}),
+    };
   }
 
   async _recordUnderstanding(event, messages, options = {}) {
     if (
-      !this.understanding ||
-      typeof this.understanding.recordTurn !== "function" ||
+      !this.profileCompat ||
+      typeof this.profileCompat.recordTurn !== "function" ||
       !Array.isArray(messages) ||
       messages.length === 0
     ) {
       return;
     }
     try {
-      await this.understanding.recordTurn({
+      await this.profileCompat.recordTurn({
         event,
         messages,
         access: options.access ?? null,
@@ -2439,136 +2470,62 @@ export class Engine {
   }
 
   async _recall({ event, memoryKey, conversationKey, config, args, access = null }) {
-    const memoryEnabled = config.memory?.enabled !== false;
-    const memoryMatches =
-      args.source === "history" || !memoryEnabled
-        ? []
-        : await this.store.searchMemories(memoryKey, args.query, {
-            limit: args.limit,
-            access,
-            gate: this.readGate,
-            extraKeys: access?.legacyMemoryKeys ?? [],
-          });
-    if (memoryMatches.length) {
-      return this._withRecallSnapshot(
-        {
-          found: true,
-          source: "memory",
-        results: memoryMatches.map((memory) => ({
-          text: String(memory.text ?? "").slice(0, 500),
-          type: memory.type,
-          importance: memory.importance,
-        })),
-        },
-        await this._recallSnapshot({ memoryRows: memoryMatches }),
-      );
-    }
-    if (args.source === "memory") {
+    const effectiveAccess = access ?? this._legacyAccessFor(event);
+    if (effectiveAccess && this.readGate && !access) {
       return {
         found: false,
-        source: "memory",
+        source: "none",
         results: [],
-        hint: memoryEnabled
-          ? "没有找到相关长期记忆。可以改用 source=history 搜索当前会话聊天记录；如果是公开知识或实时信息，改用 web_search；私人往事直接说忘记了。"
-          : "长期记忆已关闭。可以改用 source=history 搜索当前会话聊天记录；如果是公开知识或实时信息，改用 web_search；私人往事直接说忘记了。",
+        partial: true,
+        hint: "当前没有回忆权限。",
       };
     }
-
-    const historyMatches = await this.store.searchHistory(conversationKey, args.query, {
-      limit: args.limit,
-      access,
-      gate: this.readGate,
-    });
-    if (historyMatches.length) {
-      return this._withRecallSnapshot(
-        {
-          found: true,
-          source: "history",
-          origin: "local",
-        results: historyMatches.map((message) => ({
-          role: message.role,
-          text: String(message.content ?? "").slice(0, 500),
-        })),
-        },
-        await this._recallSnapshot({
-          historyRows: historyMatches.slice(0, args.limit),
-        }),
-      );
+    if (
+      !this.recallService ||
+      typeof this.recallService.recall !== "function" ||
+      !effectiveAccess
+    ) {
+      return {
+        found: false,
+        source: "none",
+        results: [],
+        partial: true,
+        hint: "回忆服务未启用或缺少授权上下文。",
+      };
     }
-
-    if (event.channel === "onebot" && typeof this.services.fetchHistory === "function") {
-      try {
-        const fetched = await this.services.fetchHistory(event);
-        const remoteMessages =
-          this.readGate && access
-            ? await this.readGate.filterRemoteHistory(access, fetched)
-            : fetched;
-        const remoteMatches = rankMatches(remoteMessages, args.query, {
-          limit: args.limit,
-          textOf: (message) => message.text,
-          compare: (left, right) => (right.time ?? 0) - (left.time ?? 0),
-        });
-        if (remoteMatches.length) {
-          return this._withRecallSnapshot(
-            {
-              found: true,
-              source: "history",
-              origin: "napcat",
-            results: remoteMatches.map((message) => ({
-              role: message.role,
-              text: String(message.text ?? "").slice(0, 500),
-            })),
-            },
-            await this._recallSnapshot({ remoteMessages: remoteMatches }),
-          );
-        }
-      } catch (error) {
-        this._logWarning("聊天记录搜索失败，按未找到处理", error);
-      }
+    const requestedSource =
+      args.source === "history" || args.source === "memory"
+        ? args.source
+        : "auto";
+    const fetchHistory =
+      event.channel === "onebot" &&
+      typeof this.services.fetchHistory === "function"
+        ? (_access, { query }) => this.services.fetchHistory(event, { query })
+        : undefined;
+    try {
+      const result = await this.recallService.recall(effectiveAccess, {
+        query: args.query,
+        source: requestedSource,
+        mode: "explicit",
+        limit: args.limit,
+        memoryKey,
+        conversationKey,
+        ...(fetchHistory ? { platformHistory: fetchHistory } : {}),
+      });
+      if (result && typeof result === "object") return result;
+    } catch (error) {
+      this._logWarning("长期记忆或聊天记录搜索失败，按未找到处理", error);
     }
-
     return {
       found: false,
-      source: "none",
+      source: requestedSource === "memory" ? "memory" : "none",
       results: [],
-      hint: "本地没有找到长期记忆或当前会话聊天记录。如果是私人往事，请如实说忘记了；如果用户问的是公开知识或实时信息，改用 web_search；联网也没有搜到，再如实说不知道，不要猜测、补细节或编造。",
+      partial: true,
+      hint:
+        requestedSource === "memory"
+          ? "没有找到相关长期记忆。可以改用 source=history 搜索当前会话聊天记录；如果是公开知识或实时信息，改用 web_search；私人往事直接说忘记了。"
+          : "本地没有找到长期记忆或当前会话聊天记录。如果是私人往事，请如实说忘记了；如果用户问的是公开知识或实时信息，改用 web_search；联网也没有搜到，再如实说不知道，不要猜测、补细节或编造。",
     };
-  }
-
-  async _recallSnapshot(input) {
-    if (!this.readGate || !this.readGate.captureSnapshot) return null;
-    try {
-      return await this.readGate.captureSnapshot(input);
-    } catch {
-      return null;
-    }
-  }
-
-  _withRecallSnapshot(content, snapshot) {
-    if (snapshot) {
-      Object.defineProperty(content, "__sourceSnapshot", {
-        value: snapshot,
-        enumerable: false,
-        configurable: true,
-        writable: false,
-      });
-    }
-    return content;
-  }
-
-  async _promptMemories(memoryKey, config, access = null) {
-    const memory = config.memory ?? {};
-    if (memory.enabled === false || memory.maxInjected === 0) return [];
-    if (this.readGate && !access) return [];
-    const limit = Number.isInteger(memory.maxInjected) ? memory.maxInjected : 10;
-    if (limit < 1) return [];
-    return this.store.memories(memoryKey, {
-      limit,
-      touch: true,
-      access,
-      gate: this.readGate,
-      extraKeys: access?.legacyMemoryKeys ?? [],
-    });
   }
 
   _scheduleMemory({

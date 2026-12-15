@@ -9,6 +9,8 @@ import { publicConfig, ConfigVersionConflictError } from "./config.js";
 import { redactSecrets } from "./adapters/shared.js";
 import { assertRoute } from "./core/contracts.js";
 import { routeKey } from "./core/keys.js";
+import { makeAccessContext } from "./security/access.js";
+import { createLegacyStoreMemoryService } from "./compat/memory.js";
 import { MEMORY_TYPES } from "./store.js";
 import {
   CONFIG_SCHEMA_VERSION,
@@ -312,7 +314,24 @@ function parseMemoryKey(value, config, { fallbackOwner = true } = {}) {
   return value;
 }
 
-async function memoryScopesWithMeta(store, config) {
+// 控制台记忆操作显式使用 admin_audit 访问：保留本机路由身份，不冒充真实平台绑定。
+function consoleMemoryAccess() {
+  return makeAccessContext({
+    actor: { identityId: OWNER_ID, linkId: null, refs: [] },
+    route: {
+      platform: "local",
+      namespace: "local",
+      botAccountId: "local",
+      conversationType: "private",
+      conversationId: OWNER_ID,
+    },
+    purpose: "admin_audit",
+    identityVersion: 1,
+    permissionVersion: 1,
+  });
+}
+
+async function memoryScopesWithMeta(store, memoryService, access, config) {
   const ownerKey = ownerMemoryKey(config);
   const stored = typeof store.memoryScopes === "function" ? await store.memoryScopes() : [];
   const keys = [...new Set([ownerKey, ...stored])];
@@ -320,7 +339,10 @@ async function memoryScopesWithMeta(store, config) {
   for (const key of keys) {
     const scope = parseMemoryScopeKey(key);
     if (!scope) continue;
-    const memories = await store.memories(key);
+    const result = memoryService
+      ? await memoryService.read(access, { keys: [key], limit: null, includeCandidate: true })
+      : { items: [] };
+    const memories = Array.isArray(result.items) ? result.items : [];
     scopes.push({
       key,
       ...scope,
@@ -573,6 +595,10 @@ export function createWebServer({
   readGate = null,
   storage = null,
   backupManager = null,
+  memoryService = null,
+  profileService = null,
+  memoryCompat = null,
+  profileCompat = null,
   logger = console,
 } = {}) {
   if (typeof root !== "string" || !root) throw new TypeError("root is required");
@@ -584,6 +610,8 @@ export function createWebServer({
   if (typeof saveConfig !== "function") throw new TypeError("saveConfig is required");
   if (!store) throw new TypeError("store is required");
   if (!engine || typeof engine.handle !== "function") throw new TypeError("engine is required");
+  // 旧测试/注入式 store 没有 SqliteStorage 时使用显式兼容适配；生产由 index 注入 MemoryService。
+  const memoryOps = memoryService ?? createLegacyStoreMemoryService(store);
   if (
     governance !== null &&
     (!governance || typeof governance !== "object" || !governance.hub || !governance.identity || !governance.lists)
@@ -1592,10 +1620,12 @@ export function createWebServer({
         if (key !== ownerMemoryKey(config) && !storedScopes.includes(key)) {
           throw new RequestError(404, "记忆范围不存在", "MEMORY_SCOPE_NOT_FOUND");
         }
-        const [memories, scopes] = await Promise.all([
-          store.memories(key),
-          memoryScopesWithMeta(store, config),
+        const access = consoleMemoryAccess();
+        const [listed, scopes] = await Promise.all([
+          memoryOps.read(access, { keys: [key], limit: null, includeCandidate: true }),
+          memoryScopesWithMeta(store, memoryOps, access, config),
         ]);
+        const memories = Array.isArray(listed.items) ? listed.items : [];
         const scope = parseMemoryScopeKey(key);
         sendJson(res, 200, {
           memories,
@@ -1629,12 +1659,32 @@ export function createWebServer({
         if (!Number.isInteger(importance) || importance < 1 || importance > 10) {
           throw new RequestError(400, "记忆重要度必须是 1..10 的整数", "VALIDATION_ERROR");
         }
-        const memory = await store.remember(key, text, {
+        const access = consoleMemoryAccess();
+        const result = await memoryOps.apply(access, {
+          opId: typeof body.opId === "string" && body.opId ? body.opId : `console:memory:${randomUUID()}`,
+          key,
+          memory: { content: text, type, importance, source: "manual" },
+          maxPerScope: config.memory?.maxPerKey ?? 50,
+        });
+        if (result.status !== "applied" && result.status !== "candidate") {
+          throw new RequestError(
+            result.status === "conflict" ? 409 : 400,
+            "记忆写入被拒绝",
+            "MEMORY_WRITE_REJECTED",
+          );
+        }
+        const memory = {
+          id: result.memoryId,
+          memoryId: result.memoryId,
+          key,
+          text,
           type,
           importance,
           source: "manual",
-          maxMemories: config.memory?.maxPerKey ?? 50,
-        });
+          status: result.status === "applied" ? "confirmed" : "candidate",
+          revision: result.revision ?? null,
+          version: result.revision ?? null,
+        };
         sendJson(res, 201, { ok: true, key, memory });
         return;
       }
@@ -1642,10 +1692,23 @@ export function createWebServer({
       if (route === "/api/memories" && req.method === "DELETE") {
         const config = await getConfig();
         const key = parseMemoryKey(requestUrl.searchParams.get("key"), config);
-        if (typeof store.clearMemories !== "function") {
+        if (!memoryOps || typeof memoryOps.clear !== "function") {
           throw new RequestError(503, "记忆清空功能不可用", "MEMORY_UNAVAILABLE");
         }
-        const removed = await store.clearMemories(key);
+        const access = consoleMemoryAccess();
+        const cleared = await memoryOps.clear(access, {
+          opId: `console:clear:${randomUUID()}`,
+          key,
+          reason: "clear",
+        });
+        if (cleared.status !== "applied") {
+          throw new RequestError(
+            cleared.status === "conflict" ? 409 : 400,
+            "记忆清空被拒绝",
+            "MEMORY_CLEAR_REJECTED",
+          );
+        }
+        const removed = Number(cleared.removedCount) || 0;
         const scope = parseMemoryScopeKey(key);
         if (userUnderstanding && typeof userUnderstanding.clearUser === "function") {
           for (const event of understandingEventsForMemoryScope(scope, config)) {
@@ -1666,7 +1729,14 @@ export function createWebServer({
         }
         const config = await getConfig();
         const key = parseMemoryKey(requestUrl.searchParams.get("key"), config);
-        const removed = await store.forget(key, id);
+        const access = consoleMemoryAccess();
+        const result = await memoryOps.forget(access, {
+          opId: `console:forget:${randomUUID()}`,
+          memoryId: id,
+          key,
+          reason: "forget",
+        });
+        const removed = result.status === "applied" || result.removed === true;
         sendJson(
           res,
           removed ? 200 : 404,

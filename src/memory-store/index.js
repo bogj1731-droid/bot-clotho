@@ -44,3 +44,10 @@ export {
 export { classifyLegacyRecord, LegacyMemoryMigrator } from "./legacy.js";
 export { createMemoryStore, MemoryStore } from "./service.js";
 export { MemoryStoreRepository } from "../storage/memory-store-repository.js";
+export {
+  MemoryService,
+  MemoryServiceError,
+  createMemoryService,
+  normalizeMemoryKey,
+  resolveServiceAccess,
+} from "../memory/service.js";

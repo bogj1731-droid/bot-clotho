@@ -1235,7 +1235,7 @@ test("快照、模型视图与旧仓储：只读调用、来源版本合并、�
   assert.equal(wrapped.__recallView.found, true);
   assert.equal(Object.keys(wrapped).includes("__recallView"), false);
 
-  // 旧仓储路径：必须 touch:false，带 gate 快照，按衰减排序。
+  // T03：记忆只经 MemoryService 授权读取（只读、带 gate 快照、按衰减排序），不回落旧 Store。
   let capturedArgs = null;
   let snapshotInput = null;
   const gate = {
@@ -1269,14 +1269,14 @@ test("快照、模型视图与旧仓储：只读调用、来源版本合并、�
     },
   ];
   const rowClone = structuredClone(rows);
-  const store = {
-    memories: async (key, options) => {
-      capturedArgs = { key, options };
-      return rows;
+  const memoryService = {
+    read: async (access, options) => {
+      capturedArgs = { access, options };
+      return { items: rows, partial: false };
     },
   };
   const service = new RecallService({
-    store,
+    memoryService,
     gate,
     now: () => NOW,
   });
@@ -1288,11 +1288,10 @@ test("快照、模型视图与旧仓储：只读调用、来源版本合并、�
     result.results.map((item) => item.id),
     ["m-new", "m-old"],
   );
-  assert.equal(capturedArgs.key, "m:g1");
-  assert.equal(capturedArgs.options.touch, false);
+  assert.deepEqual(capturedArgs.options.keys, ["m:g1"]);
+  assert.equal(capturedArgs.access, G1);
   assert.equal(capturedArgs.options.limit, 50);
-  assert.deepEqual(capturedArgs.options.access, G1);
-  assert.equal(capturedArgs.options.gate, gate);
+  assert.equal("touch" in capturedArgs.options, false);
   assert.deepEqual(rows, rowClone);
   assert.equal(snapshotInput.memoryRows.length, 2);
   assert.ok(

@@ -85,7 +85,7 @@ test("001–017 已注册且 005 迁移 SQL 可重复执行", async (t) => {
     .all()
     .map((row) => row.version);
   assert.deepEqual(versions, [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19,
   ]);
 
   const tables = storage.main
