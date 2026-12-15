@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { routeKey } from "../../core/keys.js";
 import { buildExpressionPlan } from "../../gateway/expression-plan.js";
 import { collectionAllowsRoute } from "../runtime-policy.js";
+import { buildCandidate, personaDescriptor } from "../candidates/catalog.js";
+import { createGateContext } from "../candidates/integration.js";
 
 /**
  * 群参与（S6B）：只消费已由 collection 合法采集的群消息，生成两类
@@ -184,6 +186,7 @@ export class GroupParticipationCoordinator {
   #logger;
   #now;
   #dayFormatter;
+  #candidateService;
   #closed = false;
   #seq = 0;
   #states = new Map();
@@ -203,6 +206,7 @@ export class GroupParticipationCoordinator {
     logger = console,
     now = Date.now,
     timeZone = "Asia/Shanghai",
+    candidateService = null,
   }) {
     if (typeof getConfig !== "function") {
       throw new TypeError("群参与缺少 getConfig");
@@ -243,6 +247,112 @@ export class GroupParticipationCoordinator {
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
+    });
+    this.#candidateService = candidateService;
+    if (candidateService) {
+      candidateService.register({
+        id: "group-participation",
+        capability: "group_participation",
+        produce: (ctx) => this.#produceCandidate(ctx),
+        gateContext: (candidate, ctx) =>
+          this.#candidateGateContext(candidate, ctx),
+      });
+    }
+  }
+
+  async #produceCandidate({ pending, config }) {
+    let persona = null;
+    try {
+      persona = await this.#getPersona({
+        routeId: pending.routeId,
+        route: pending.route,
+        purpose: "group_participation",
+      });
+    } catch {
+      persona = null;
+    }
+    const descriptor = personaDescriptor(persona) ?? {
+      personaId: null,
+      bindingRev: null,
+      packageRev: null,
+      bindingActive: null,
+      personaSource: null,
+    };
+    const dedupeKey = [
+      "group_participation",
+      pending.kind,
+      pending.routeId,
+      pending.sourceEventId ?? pending.createdAt,
+    ].join(":");
+    const evidenceRefs = [];
+    if (typeof pending.sourceEventId === "string" && pending.sourceEventId) {
+      evidenceRefs.push(pending.sourceEventId);
+    }
+    evidenceRefs.push(`group-participation:${pending.kind}:${pending.createdAt}`);
+    const settings = this.#settings(config);
+    return [
+      buildCandidate(
+        {
+          producer: "group-participation",
+          capability: "group_participation",
+          dedupeKey,
+          route: pending.route,
+          accountId: pending.route?.botAccountId ?? null,
+          persona: descriptor,
+          target: {
+            kind: "chat",
+            conversationType: pending.route?.conversationType ?? "group",
+          },
+          intent: {
+            kind: pending.kind,
+            sourceEventId: pending.sourceEventId ?? null,
+            keywordPresent: pending.keyword !== null,
+          },
+          evidenceRefs,
+          sourceKeys: pending.sourceKey ? [pending.sourceKey] : [],
+          templateRef: `group-participation:${pending.kind}`,
+          expiresAt: new Date(Number(pending.expiresAt)).toISOString(),
+          metadata: {
+            kind: pending.kind,
+            routeId: pending.routeId,
+            interestReply: settings?.interestReply === true,
+            bubble: settings?.bubble === true,
+          },
+        },
+        { now: this.#now() },
+      ),
+    ];
+  }
+
+  #candidateGateContext(candidate, { state, pending, config, scene }) {
+    return createGateContext({
+      candidate,
+      context: { now: this.#now(), purpose: "group_participation" },
+      getConfig: this.#getConfig,
+      readGate: this.#readGate,
+      governance: this.#governance,
+      stage3: this.#stage3,
+      getPersona: this.#getPersona,
+      access: scene?.access ?? null,
+      accessRequest: scene?.event
+        ? { event: scene.event, purpose: "chat" }
+        : null,
+      switchEnabled: () => {
+        const settings = this.#settings(config);
+        if (!settings || settings.enabled !== true) return false;
+        if (!this.#groupAllowed(config, pending.route)) return false;
+        const purpose = this.#purpose(state, settings, this.#now());
+        return purpose !== "work" && purpose !== "quiet";
+      },
+      idempotencyCheck: async () => {
+        if (this.#closed || pending.cancelled || state.pending !== pending) {
+          return { ok: false, code: "idempotency_duplicate", reason: "群参与候选已变化" };
+        }
+        if (this.#now() >= Number(pending.expiresAt)) {
+          return { ok: false, code: "CANDIDATE_EXPIRED", reason: "群参与候选已过期" };
+        }
+        return { ok: true, version: pending.createdAt };
+      },
     });
   }
 
@@ -895,30 +1005,60 @@ export class GroupParticipationCoordinator {
         pending.routeId,
         pending.sourceEventId ?? pending.createdAt,
       ].join(":");
-      outcome = await this.#stage3.runWork(
-        {
-          type: "group_participation",
+      const workOptions = {
+        type: "group_participation",
+        event,
+        route: pending.route,
+        access,
+        sourceEventIds: pending.sourceEventId ? [pending.sourceEventId] : [],
+        sourceKeys,
+        sourceSnapshot,
+        collectionAllowed: true,
+        dedupeKey,
+        notBefore: at,
+        expiresAt: Math.max(pending.expiresAt, at + 1),
+      };
+      const work = async (scope) =>
+        this.#send(scope, pending, controller, {
           event,
-          route: pending.route,
+          reply,
+          plan,
           access,
+          sentText,
           sourceEventIds: pending.sourceEventId ? [pending.sourceEventId] : [],
-          sourceKeys,
-          sourceSnapshot,
-          collectionAllowed: true,
-          dedupeKey,
-          notBefore: at,
-          expiresAt: Math.max(pending.expiresAt, at + 1),
-        },
-        async (scope) =>
-          this.#send(scope, pending, controller, {
-            event,
-            reply,
-            plan,
-            access,
-            sentText,
-            sourceEventIds: pending.sourceEventId ? [pending.sourceEventId] : [],
-          }),
-      );
+        });
+      if (this.#candidateService) {
+        const result = await this.#candidateService.run("group-participation", {
+          state,
+          pending,
+          config,
+          scene: { event, access, sourceSnapshot, sourceKeys },
+          workOptions,
+          work,
+        });
+        const first = result?.results?.[0];
+        if (!first) {
+          throw Object.assign(new Error(result?.error?.message ?? "候选未产出"), {
+            code: result?.error?.code ?? "CANDIDATE_NOT_PRODUCED",
+          });
+        }
+        if (!first.executed) {
+          throw Object.assign(new Error(first.reason ?? "候选未放行"), {
+            code: first.code ?? "CANDIDATE_DENIED",
+          });
+        }
+        if (!first.ok) {
+          throw (
+            first.error ??
+            Object.assign(new Error(first.reason ?? "候选执行失败"), {
+              code: first.code ?? "CANDIDATE_FAILED",
+            })
+          );
+        }
+        outcome = first.value ?? { status: "failed", reason: "empty_outcome" };
+      } else {
+        outcome = await this.#stage3.runWork(workOptions, work);
+      }
     } catch (error) {
       outcome = this.#outcomeFromError(error, controller);
     } finally {
@@ -934,7 +1074,14 @@ export class GroupParticipationCoordinator {
     if (
       code === "STAGE3_SLEEP" ||
       code === "STAGE3_BLOCKED" ||
-      code === "DEBUG_SESSION_INVALID"
+      code === "DEBUG_SESSION_INVALID" ||
+      code === "switch_disabled" ||
+      code === "capability_unavailable" ||
+      code === "route_access_denied" ||
+      code === "permission_denied" ||
+      code === "permission_route_mismatch" ||
+      code.startsWith("source_") ||
+      code.startsWith("persona_")
     ) {
       return { status: "suppressed", reason: code };
     }

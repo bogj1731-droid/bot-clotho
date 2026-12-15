@@ -353,6 +353,37 @@ export class Stage3Hub {
     return this.#store.getStore() ?? null;
   }
 
+  /**
+   * 09 候选门前置只读探测：只报告当前预算/平台/恢复/槽位状态，
+   * 不预占、不扣费、不改变任何工作状态。真实放行仍由 runWork 复核。
+   */
+  async candidateBudgetAvailable() {
+    return this.#budgetAvailable();
+  }
+
+  async candidatePlatformAvailable(route) {
+    if (!route || typeof route !== "object") return false;
+    if (!this.#isPlatformReady) return true;
+    try {
+      return (await this.#isPlatformReady(route)) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async candidateRestoreReady() {
+    if (!this.#isRestoreReady) return true;
+    try {
+      return (await this.#isRestoreReady()) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  candidateRouteBusy(routeId) {
+    return Boolean(routeId && this.#routeInflight.has(routeId));
+  }
+
   captureWork(options = {}) {
     if (!isPlainObject(options)) {
       throw new TypeError("captureWork 参数必须是普通对象");

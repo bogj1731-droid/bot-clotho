@@ -6,6 +6,12 @@ import { conversationKeyFor, routeFromConversationKey } from "./core/conversatio
 import { routeKey } from "./core/keys.js";
 import { buildExpressionPlan } from "./gateway/expression-plan.js";
 import { loadPersonaSnapshot } from "./persona/loader.js";
+import { buildCandidate, personaDescriptor } from "./hub/candidates/catalog.js";
+import {
+  createBudgetCheck,
+  createGateContext,
+  createRhythmCheck,
+} from "./hub/candidates/integration.js";
 
 const MAX_FOLLOW_UP_ATTEMPTS = 3;
 
@@ -302,6 +308,9 @@ export class FollowUpScheduler {
     readGate = null,
     activity = null,
     stage3 = null,
+    getPersona = null,
+    governance = null,
+    candidateService = null,
   } = {}) {
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
     if (!state) throw new TypeError("state 不能为空");
@@ -361,6 +370,159 @@ export class FollowUpScheduler {
     this.stopped = true;
     this.queue = Promise.resolve();
     this.inflight = null;
+    this.getPersona = typeof getPersona === "function" ? getPersona : null;
+    this.governance = governance;
+    this.candidateService = candidateService;
+    if (candidateService) {
+      candidateService.register({
+        id: "follow-up",
+        capability: "followup",
+        produce: (context) => this._produceCandidate(context),
+        gateContext: (candidate, context) =>
+          this._candidateGateContext(candidate, context),
+      });
+    }
+  }
+
+  async _produceCandidate({ entry, route, sourceIds }) {
+    let persona = null;
+    if (this.getPersona) {
+      try {
+        persona = await this.getPersona({
+          routeId: routeKey(route),
+          route,
+          purpose: "followup",
+        });
+      } catch {
+        persona = null;
+      }
+    }
+    const descriptor = personaDescriptor(persona) ?? {
+      personaId: null,
+      bindingRev: null,
+      packageRev: null,
+      bindingActive: null,
+      personaSource: null,
+    };
+    let sourceKeys = [];
+    try {
+      const result = await this.readGate?.sourceKeysForEventIds?.(sourceIds);
+      if (Array.isArray(result)) {
+        sourceKeys = result.filter(
+          (key) => typeof key === "string" && key.length > 0,
+        );
+      }
+    } catch {
+      sourceKeys = [];
+    }
+    const expiry = this._expiryFor(entry, settingsFor(this.getConfig() ?? {}));
+    return [
+      buildCandidate(
+        {
+          producer: "follow-up",
+          capability: "followup",
+          dedupeKey: `followup:send:${routeKey(route)}:${
+            entry.followUpAt ?? entry.nextAttemptAt ?? entry.terminatedAt
+          }`,
+          route,
+          accountId: route?.botAccountId ?? null,
+          persona: descriptor,
+          target: {
+            kind: "chat",
+            conversationType: route?.conversationType ?? "private",
+          },
+          intent: {
+            kind: "followup",
+            entryKey: entry.key,
+            sourceEventIds: sourceIds.slice(0, 8),
+          },
+          evidenceRefs: [
+            entry.key,
+            ...sourceIds.slice(0, 8),
+          ].filter((value) => typeof value === "string" && value),
+          sourceKeys,
+          expiresAt:
+            expiry === null ? null : new Date(Number(expiry)).toISOString(),
+          metadata: {
+            key: entry.key,
+            followUpAt: entry.followUpAt ?? null,
+            nextAttemptAt: entry.nextAttemptAt ?? null,
+          },
+        },
+        { now: this._now().getTime() },
+      ),
+    ];
+  }
+
+  _candidateGateContext(candidate, { entry, route, sourceIds, config }) {
+    const settings = settingsFor(config ?? {});
+    const event = {
+      id: `followup-candidate-${entry.key}`,
+      channel: route.platform,
+      scope: "private",
+      userId: route.conversationId,
+      conversationId: route.conversationId,
+      text: "",
+      timestamp: this._now().toISOString(),
+      fact: { route, senderId: route.conversationId, direction: "in" },
+    };
+    return createGateContext({
+      candidate,
+      context: { now: this._now().getTime(), purpose: "followup" },
+      getConfig: this.getConfig,
+      readGate: this.readGate,
+      governance: this.governance,
+      stage3: this.stage3,
+      getPersona: this.getPersona,
+      accessRequest: { event, purpose: "chat" },
+      switchEnabled: () => {
+        if (settings.enabled !== true) return false;
+        if (config?.demo || !config?.ai?.apiKey) return false;
+        if (config?.policy?.paused || config?.policy?.autoActions === false) {
+          return false;
+        }
+        return Boolean(this.isReady(entry));
+      },
+      idempotencyCheck: async () => {
+        const live = await this.state.getEntryByKey(entry.key);
+        if (!live || live.followUpStatus !== "scheduled") {
+          return { ok: false, code: "idempotency_duplicate", reason: "回访状态已变化" };
+        }
+        if (live.terminatedAt !== entry.terminatedAt) {
+          return { ok: false, code: "idempotency_duplicate", reason: "回访已失效" };
+        }
+        const expiry = this._expiryFor(entry, settings);
+        if (expiry !== null && this._now().getTime() > expiry) {
+          return { ok: false, code: "CANDIDATE_EXPIRED", reason: "回访窗口已过期" };
+        }
+        return { ok: true, version: live.lastAttemptAt ?? null };
+      },
+      sourceCheck: async () => {
+        if (!sourceIds.length) {
+          return { ok: false, code: "source_unavailable", reason: "缺少来源" };
+        }
+        if (!this.readGate) {
+          return { ok: false, code: "source_unavailable", reason: "缺少来源服务" };
+        }
+        try {
+          const snapshot = await this.readGate.captureSnapshot({
+            eventIds: sourceIds,
+          });
+          if (!(await this.readGate.snapshotIsCurrent(snapshot))) {
+            return { ok: false, code: "source_stale", reason: "来源已变化" };
+          }
+          return { ok: true, version: snapshot?.digest ?? null };
+        } catch (error) {
+          return {
+            ok: false,
+            code: "source_unavailable",
+            reason: error?.message ?? "来源快照失败",
+          };
+        }
+      },
+      rhythmCheck: createRhythmCheck({ stage3: this.stage3, personaId: "alice" }),
+      budgetCheck: createBudgetCheck({ stage3: this.stage3 }),
+    });
   }
 
   async init() {
@@ -803,19 +965,41 @@ export class FollowUpScheduler {
         );
       };
 
+      const workOptions = {
+        type: "followup",
+        route,
+        sourceEventIds: sourceIds,
+        dedupeKey: `followup:send:${routeKey(route)}:${
+          entry.followUpAt ?? entry.nextAttemptAt ?? entry.terminatedAt
+        }`,
+        joinExisting: false,
+      };
       try {
-        return await this.stage3.runWork(
-          {
-            type: "followup",
+        if (this.candidateService) {
+          const serviceResult = await this.candidateService.run("follow-up", {
+            entry,
             route,
-            sourceEventIds: sourceIds,
-            dedupeKey: `followup:send:${routeKey(route)}:${
-              entry.followUpAt ?? entry.nextAttemptAt ?? entry.terminatedAt
-            }`,
-            joinExisting: false,
-          },
-          execute,
-        );
+            sourceIds,
+            config,
+            now,
+            workOptions,
+            work: execute,
+          });
+          const first = serviceResult?.results?.[0];
+          if (!first) {
+            const error = new Error("回访候选未产生");
+            error.code = "CANDIDATE_NOT_PRODUCED";
+            throw error;
+          }
+          if (!first.executed) {
+            const error = new Error(first.reason ?? "回访候选未通过统一门");
+            error.code = first.code ?? "CANDIDATE_DENIED";
+            throw error;
+          }
+          if (!first.ok) throw first.error ?? new Error(first.reason ?? "回访执行失败");
+          return first.value;
+        }
+        return await this.stage3.runWork(workOptions, execute);
       } catch (error) {
         return this._stage3Skip(entry.key, entry.terminatedAt, error);
       }

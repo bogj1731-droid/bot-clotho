@@ -16,6 +16,12 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { autonomyConfig, readinessReason } from "../../autonomy.js";
+import { buildCandidate, personaDescriptor } from "../candidates/catalog.js";
+import {
+  createBudgetCheck,
+  createGateContext,
+  createRhythmCheck,
+} from "../candidates/integration.js";
 import { buildEnvironmentContext } from "../../weather.js";
 import { collectComments, postKey as qzonePostKey } from "../../qzone-comments.js";
 import { makeAccessContext } from "../../security/access.js";
@@ -472,6 +478,9 @@ export class QzoneScenarioCoordinator {
     friendIds = null,
     weather = null,
     fetchImpl = null,
+    getPersona = null,
+    governance = null,
+    candidateService = null,
   }) {
     if (!storage?.main) throw new TypeError("QzoneScenarioCoordinator 需要 storage");
     if (typeof getConfig !== "function") throw new TypeError("getConfig 必须是函数");
@@ -505,12 +514,228 @@ export class QzoneScenarioCoordinator {
     this.friendIds = friendIds;
     this.weather = weather;
     this.fetchImpl = fetchImpl;
+    this.getPersona = typeof getPersona === "function" ? getPersona : null;
+    this.governance = governance;
+    this.candidateService = candidateService;
     this.store = new QzoneIntentStore({ storage, now: () => this.#nowMs() });
+    if (candidateService) {
+      for (const [id, capability, operation] of [
+        ["qzone-comment", "space_comment", "comment"],
+        ["qzone-like", "space_like", "like"],
+        ["qzone-publish", "space_publish", "publish"],
+      ]) {
+        candidateService.register({
+          id,
+          capability,
+          produce: (context) =>
+            this.#produceQzoneCandidate({ ...context, operation }),
+          gateContext: (candidate, context) =>
+            this.#qzoneGateContext(candidate, {
+              ...context,
+              operation,
+            }),
+        });
+      }
+    }
     this.initialized = false;
     this.stopped = false;
     this.inflight = null;
     this.legacyImportedFor = new Set();
     this.root = root ? path.resolve(root) : null;
+  }
+
+  async #runQzoneWork({ producerId, context, workOptions, work }) {
+    if (!this.candidateService) return this.stage3.runWork(workOptions, work);
+    const serviceResult = await this.candidateService.run(producerId, {
+      ...context,
+      workOptions,
+      work,
+    });
+    const first = serviceResult?.results?.[0];
+    if (!first) {
+      const error = new Error("空间候选未产生");
+      error.code = "CANDIDATE_NOT_PRODUCED";
+      throw error;
+    }
+    if (!first.executed) {
+      const error = new Error(first.reason ?? "空间候选未通过统一门");
+      error.code = first.code ?? "CANDIDATE_DENIED";
+      throw error;
+    }
+    if (!first.ok) throw first.error ?? new Error(first.reason ?? "空间候选执行失败");
+    return first.value;
+  }
+
+  async #produceQzoneCandidate(context) {
+    const operation = context.operation;
+    const capability =
+      operation === "comment"
+        ? "space_comment"
+        : operation === "like"
+          ? "space_like"
+          : "space_publish";
+    const account = this.#account();
+    let persona = null;
+    if (this.getPersona) {
+      try {
+        persona = await this.getPersona({
+          routeId: routeKey(this.route),
+          route: this.route,
+          purpose: capability,
+        });
+      } catch {
+        persona = null;
+      }
+    }
+    const descriptor = personaDescriptor(persona) ?? {
+      personaId: null,
+      bindingRev: null,
+      packageRev: null,
+      bindingActive: null,
+      personaSource: null,
+    };
+    const now = this.#nowMs();
+    const ttl =
+      operation === "comment"
+        ? COMMENT_INTENT_TTL_MS
+        : operation === "like"
+          ? LIKE_INTENT_TTL_MS
+          : 30 * MINUTE_MS;
+    const source = context.source ?? null;
+    const postId =
+      context.tid ?? context.owner ?? context.self ?? context.postId ?? null;
+    const evidenceRefs =
+      operation === "publish"
+        ? [`qzone-publish:${account}:${context.slot ?? ""}`]
+        : [source?.eventId ?? `qzone:${operation}:${account}`];
+    return [
+      buildCandidate(
+        {
+          producer: "qzone-scenario",
+          capability,
+          dedupeKey: context.dedupeKey,
+          route: this.route,
+          accountId: account,
+          persona: descriptor,
+          target: { kind: "space", surface: "qzone", operation },
+          intent: {
+            kind: operation,
+            postId: postId === null ? null : String(postId).slice(0, 128),
+            commentId:
+              context.comment?.id === undefined || context.comment?.id === null
+                ? null
+                : String(context.comment.id).slice(0, 128),
+            slot: context.slot === undefined ? null : String(context.slot).slice(0, 64),
+          },
+          evidenceRefs,
+          sourceKeys: source?.key ? [source.key] : [],
+          templateRef: operation === "like" ? "qzone-like" : null,
+          expiresAt: new Date(now + ttl).toISOString(),
+          metadata: {
+            operation,
+            materialVersion: context.materialVersion ?? null,
+            owner: context.self ?? context.owner ?? null,
+          },
+        },
+        { now },
+      ),
+    ];
+  }
+
+  async #qzoneGateContext(candidate, context) {
+    const config = context.config ?? {};
+    const operation = context.operation;
+    const account = this.#account();
+    const source = context.source ?? null;
+    const access =
+      source?.access ??
+      makeAccessContext({
+        actor: { identityId: `qzone:${account}` },
+        route: this.route,
+        purpose: "chat",
+        identityVersion: 0,
+        permissionVersion: 0,
+        postKey: null,
+      });
+    const policy = config?.policy ?? {};
+    return createGateContext({
+      candidate,
+      context: { now: this.#nowMs(), config, purpose: candidate.capability },
+      getConfig: this.getConfig,
+      readGate: this.readGate,
+      governance: this.governance,
+      stage3: this.stage3,
+      getPersona: this.getPersona,
+      access,
+      switchEnabled: async () => {
+        if (config?.qzone?.enabled !== true) return false;
+        if (policy.paused === true || policy.autoActions === false) return false;
+        if (config?.demo === true) return false;
+        if (typeof this.isReady === "function") {
+          let ready = false;
+          try {
+            ready = this.isReady() === true;
+          } catch {
+            ready = false;
+          }
+          if (!ready) return false;
+        }
+        if (operation === "comment" && config?.qzoneComments?.enabled !== true) {
+          return false;
+        }
+        if (operation === "like") {
+          const capabilities = this.edge.capabilities?.() ?? {};
+          if (capabilities?.feed?.available !== true) return false;
+          if (config?.qzone?.scenario?.browse !== true) return false;
+        }
+        if (operation === "publish") {
+          const autonomy = autonomyConfig(config);
+          if (!(autonomy.enabled === true && config?.qzone?.autoPublish === true)) {
+            return false;
+          }
+        }
+        if (operation === "comment" && context.comment?.uin) {
+          if (!(await this.#authorAllowed(context.comment.uin, config))) return false;
+        }
+        const window = await this.#windowState(config);
+        if (!window.awake) return false;
+        const activity = await this.#activityState();
+        if (activity?.error || activity?.mode === "takeover") return false;
+        return true;
+      },
+      idempotencyCheck: async () => {
+        const row = this.store.get(candidate.dedupeKey);
+        if (row) {
+          return {
+            ok: false,
+            code: "idempotency_duplicate",
+            reason: "空间意图已存在",
+          };
+        }
+        return { ok: true };
+      },
+      sourceCheck: async () => {
+        if (operation === "publish") {
+          return { ok: true, version: context.materialVersion ?? null };
+        }
+        if (!source?.eventId || !source?.key) {
+          return { ok: false, code: "source_unavailable", reason: "缺少空间来源" };
+        }
+        if (
+          this.readGate &&
+          source.snapshot &&
+          !(await this.readGate.snapshotIsCurrent(source.snapshot))
+        ) {
+          return { ok: false, code: "source_stale", reason: "空间来源已变化" };
+        }
+        return { ok: true, version: source.snapshot?.digest ?? source.key };
+      },
+      rhythmCheck: createRhythmCheck({
+        stage3: this.stage3,
+        personaId: this.personaId,
+      }),
+      budgetCheck: createBudgetCheck({ stage3: this.stage3 }),
+    });
   }
 
   #nowMs() {
@@ -1335,18 +1560,16 @@ export class QzoneScenarioCoordinator {
     source,
   }) {
     let claimed = false;
-    try {
-      const outcome = await this.stage3.runWork(
-        {
-          type: "qzone_comment",
-          route: this.route,
-          access: source.access,
-          sourceEventIds: [source.eventId],
-          sourceSnapshot: source.snapshot,
-          dedupeKey,
-          joinExisting: false,
-        },
-        async (scope) => {
+    const workOptions = {
+      type: "qzone_comment",
+      route: this.route,
+      access: source.access,
+      sourceEventIds: [source.eventId],
+      sourceSnapshot: source.snapshot,
+      dedupeKey,
+      joinExisting: false,
+    };
+    const work = async (scope) => {
           const claim = this.store.claim({
             dedupeKey,
             account,
@@ -1506,8 +1729,26 @@ export class QzoneScenarioCoordinator {
             });
             return { status: state, code };
           }
+    };
+    try {
+      const outcome = await this.#runQzoneWork({
+        producerId: "qzone-comment",
+        context: {
+          operation: "comment",
+          dedupeKey,
+          source,
+          config,
+          settings,
+          materialVersion,
+          account,
+          self,
+          tid,
+          mood,
+          comment,
         },
-      );
+        workOptions,
+        work,
+      });
       return outcome ?? { status: "blocked" };
     } catch (error) {
       if (claimed) {
@@ -1614,6 +1855,7 @@ export class QzoneScenarioCoordinator {
         materialVersion,
         dedupeKey: likeKey,
         source,
+        config,
       });
       if (outcome.status === "sent") stats.liked += 1;
       else stats.skipped += 1;
@@ -1663,20 +1905,18 @@ export class QzoneScenarioCoordinator {
     return { key, eventId, snapshot, access };
   }
 
-  async #runLikeIntent({ account, owner, tid, materialVersion, dedupeKey, source }) {
+  async #runLikeIntent({ account, owner, tid, materialVersion, dedupeKey, source, config }) {
     let claimed = false;
-    try {
-      const outcome = await this.stage3.runWork(
-        {
-          type: "qzone_like",
-          route: this.route,
-          access: source.access,
-          sourceEventIds: [source.eventId],
-          sourceSnapshot: source.snapshot,
-          dedupeKey,
-          joinExisting: false,
-        },
-        async (scope) => {
+    const workOptions = {
+      type: "qzone_like",
+      route: this.route,
+      access: source.access,
+      sourceEventIds: [source.eventId],
+      sourceSnapshot: source.snapshot,
+      dedupeKey,
+      joinExisting: false,
+    };
+    const work = async (scope) => {
           const claim = this.store.claim({
             dedupeKey,
             account,
@@ -1755,8 +1995,24 @@ export class QzoneScenarioCoordinator {
             });
             return { status: state, code };
           }
+    };
+    try {
+      const outcome = await this.#runQzoneWork({
+        producerId: "qzone-like",
+        context: {
+          operation: "like",
+          dedupeKey,
+          source,
+          config,
+          settings: config?.qzone?.scenario ?? {},
+          materialVersion,
+          account,
+          owner,
+          tid,
         },
-      );
+        workOptions,
+        work,
+      });
       return outcome ?? { status: "blocked" };
     } catch (error) {
       if (claimed) {
@@ -1807,16 +2063,14 @@ export class QzoneScenarioCoordinator {
     }
     let claimed = false;
     let result = null;
-    try {
-      result = await this.stage3.runWork(
-        {
-          type: "qzone_publish",
-          route: this.route,
-          sourceEventIds: [],
-          dedupeKey,
-          joinExisting: false,
-        },
-        async (scope) => {
+    const workOptions = {
+      type: "qzone_publish",
+      route: this.route,
+      sourceEventIds: [],
+      dedupeKey,
+      joinExisting: false,
+    };
+    const work = async (scope) => {
           const claim = this.store.claim({
             dedupeKey,
             account,
@@ -1920,8 +2174,23 @@ export class QzoneScenarioCoordinator {
             detail: publishResult?.reason ?? null,
           });
           return { status };
+    };
+    try {
+      result = await this.#runQzoneWork({
+        producerId: "qzone-publish",
+        context: {
+          operation: "publish",
+          dedupeKey,
+          source: null,
+          config,
+          autonomy,
+          materialVersion,
+          slot,
+          account,
         },
-      );
+        workOptions,
+        work,
+      });
     } catch (error) {
       if (claimed) {
         const row = this.store.get(dedupeKey);

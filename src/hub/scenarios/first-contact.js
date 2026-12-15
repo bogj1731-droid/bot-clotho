@@ -24,6 +24,8 @@ import { routeKey } from "../../core/keys.js";
 import { firstContactSubject, selfNoticeSubject } from "../../core/notices.js";
 import { buildExpressionPlan } from "../../gateway/expression-plan.js";
 import { canFirstContactEvent } from "../runtime-policy.js";
+import { buildCandidate, personaDescriptor } from "../candidates/catalog.js";
+import { createGateContext } from "../candidates/integration.js";
 
 /** 等待首轮输入的最长时限（与 config 校验一致）。 */
 const MAX_WAIT_MS = 60_000;
@@ -127,6 +129,7 @@ export class FirstContactCoordinator {
   #logger;
   #now;
   #timers;
+  #candidateService;
 
   #closed = false;
   /** id -> {event, fact, route, access, sourceKey, sourceSnapshot, inputVersion, subject} */
@@ -151,6 +154,7 @@ export class FirstContactCoordinator {
     logger = null,
     now = () => Date.now(),
     timers = null,
+    candidateService = null,
   } = {}) {
     if (!storage || typeof storage.transaction !== "function") {
       throw new TypeError("FirstContactCoordinator 需要真实 SQLite storage");
@@ -187,6 +191,95 @@ export class FirstContactCoordinator {
       throw new TypeError("FirstContactCoordinator 需要 setTimeout");
     }
     this.#timers = timerSet;
+    this.#candidateService = candidateService;
+    if (candidateService) {
+      candidateService.register({
+        id: "first-contact",
+        capability: "first_contact",
+        produce: (ctx) => this.#produceCandidate(ctx),
+        gateContext: (candidate, ctx) =>
+          this.#candidateGateContext(candidate, ctx),
+      });
+    }
+  }
+
+  async #produceCandidate({ row, sceneContext }) {
+    let persona = null;
+    try {
+      persona = this.#getPersona
+        ? await this.#getPersona({
+            routeId: sceneContext.access?.routeId ?? row.route_id,
+            route: sceneContext.route,
+            purpose: "first_contact",
+          })
+        : null;
+    } catch {
+      persona = null;
+    }
+    const descriptor = personaDescriptor(persona) ?? {
+      personaId: null,
+      bindingRev: null,
+      packageRev: null,
+      bindingActive: null,
+      personaSource: null,
+    };
+    return [
+      buildCandidate(
+        {
+          producer: "first-contact",
+          capability: "first_contact",
+          dedupeKey: `first_contact:${row.kind}:${row.route_id}`,
+          route: sceneContext.route,
+          accountId: sceneContext.route?.botAccountId ?? null,
+          persona: descriptor,
+          target: {
+            kind: "chat",
+            conversationType: sceneContext.route?.conversationType ?? null,
+          },
+          intent: { kind: "welcome", lifecycleId: row.id, eventId: row.event_id },
+          evidenceRefs: [row.id, row.event_id].filter(
+            (value) => typeof value === "string" && value,
+          ),
+          sourceKeys: [sceneContext.sourceKey],
+          templateRef: `first-contact:${row.kind}`,
+          expiresAt: new Date(Number(row.expires_at)).toISOString(),
+          metadata: {
+            kind: row.kind,
+            subjectKey: row.subject_key,
+            realm: "first_contact",
+          },
+        },
+        { now: this.#now() },
+      ),
+    ];
+  }
+
+  #candidateGateContext(candidate, { row, sceneContext }) {
+    return createGateContext({
+      candidate,
+      context: { now: this.#now(), purpose: "first_contact" },
+      getConfig: this.#getConfig,
+      readGate: this.#readGate,
+      governance: this.#governance,
+      stage3: this.#stage3,
+      getPersona: this.#getPersona,
+      access: sceneContext.access,
+      accessRequest: { event: sceneContext.event, purpose: "chat" },
+      switchEnabled: () => canFirstContactEvent(this.#getConfig(), sceneContext.event),
+      idempotencyCheck: async () => {
+        const current = this.#readRow(row.id);
+        if (!current || current.state !== "pending") {
+          return { ok: false, code: "idempotency_duplicate", reason: "生命周期状态已变化" };
+        }
+        if (this.#now() >= Number(current.expires_at)) {
+          return { ok: false, code: "CANDIDATE_EXPIRED", reason: "初见候选已过期" };
+        }
+        if (await this.#historyExists(row.route_id)) {
+          return { ok: false, code: "idempotency_duplicate", reason: "已有历史" };
+        }
+        return { ok: true, version: current.updated_at };
+      },
+    });
   }
 
   /**
@@ -484,23 +577,50 @@ export class FirstContactCoordinator {
 
     const controller = new AbortController();
     this.#controllers.set(id, controller);
+    const workOptions = {
+      type: "first_contact",
+      event: context.event,
+      access: context.access,
+      route: context.route,
+      sourceKeys: [context.sourceKey],
+      sourceSnapshot: context.sourceSnapshot,
+      collectionAllowed: true,
+      dedupeKey: `first_contact:${row.kind}:${row.route_id}`,
+      notBefore: this.#now(),
+      expiresAt: Math.max(Number(row.expires_at), this.#now() + 1),
+    };
+    const work = (scope) =>
+      this.#deliverGreeting(scope, row, context, controller);
     try {
-      return await this.#stage3.runWork(
-        {
-          type: "first_contact",
-          event: context.event,
-          access: context.access,
-          route: context.route,
-          sourceKeys: [context.sourceKey],
-          sourceSnapshot: context.sourceSnapshot,
-          collectionAllowed: true,
-          dedupeKey: `first_contact:${row.kind}:${row.route_id}`,
-          notBefore: this.#now(),
-          expiresAt: Math.max(Number(row.expires_at), this.#now() + 1),
-        },
-        (scope) =>
-          this.#deliverGreeting(scope, row, context, controller),
-      );
+      if (this.#candidateService) {
+        const outcome = await this.#candidateService.run("first-contact", {
+          row,
+          sceneContext: context,
+          workOptions,
+          work,
+        });
+        const result = outcome?.results?.[0];
+        if (!result) {
+          throw Object.assign(new Error(outcome?.error?.message ?? "候选未产出"), {
+            code: outcome?.error?.code ?? "CANDIDATE_NOT_PRODUCED",
+          });
+        }
+        if (!result.executed) {
+          throw Object.assign(new Error(result.reason ?? "候选未放行"), {
+            code: result.code ?? "CANDIDATE_DENIED",
+          });
+        }
+        if (!result.ok) {
+          throw (
+            result.error ??
+            Object.assign(new Error(result.reason ?? "候选执行失败"), {
+              code: result.code ?? "CANDIDATE_FAILED",
+            })
+          );
+        }
+        return result.value;
+      }
+      return await this.#stage3.runWork(workOptions, work);
     } catch (error) {
       if (this.#closed || controller.signal.aborted) {
         await this.#transition(id, ["pending", "sending"], "cancelled", {
@@ -521,6 +641,22 @@ export class FirstContactCoordinator {
       }
       if (code === "STAGE3_STALE" || code === "CANDIDATE_EXPIRED") {
         await this.#transition(id, ["pending", "sending"], "expired", {
+          reason: code,
+        });
+        return null;
+      }
+      if (
+        typeof code === "string" &&
+        (code === "switch_disabled" ||
+          code === "capability_unavailable" ||
+          code === "route_access_denied" ||
+          code === "permission_denied" ||
+          code === "permission_route_mismatch" ||
+          code === "idempotency_duplicate" ||
+          code.startsWith("source_") ||
+          code.startsWith("persona_"))
+      ) {
+        await this.#transition(id, ["pending", "sending"], "suppressed", {
           reason: code,
         });
         return null;

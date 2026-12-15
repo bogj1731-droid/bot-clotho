@@ -129,6 +129,7 @@ import { applyRelationshipSplit } from "./hub/identity-relationships.js";
 import { BindingCommandRouter } from "./hub/binding-commands.js";
 import { GoodnightPreferenceCommand } from "./hub/goodnight-preference.js";
 import { GoodnightCoordinator } from "./hub/scenarios/goodnight.js";
+import { createCandidateService } from "./hub/candidates/index.js";
 import { FriendRequestService } from "./hub/friend-requests.js";
 import { GovernanceHub } from "./hub/governance.js";
 import { BindingService } from "./identity/binding.js";
@@ -1127,7 +1128,18 @@ async function main() {
       );
       return null;
     }
-    return result.value.snapshot;
+    const resolved = result.value;
+    const snapshot = resolved.snapshot;
+    // 场景候选/门需要在执行前钉住并复核人格版本；保留原 snapshot 字段，
+    // 同时暴露解析结果的版本与来源，避免再解析第二套人格事实。
+    return {
+      ...snapshot,
+      personaId: resolved.personaId ?? snapshot?.personaId ?? null,
+      bindingRev: resolved.bindingRev ?? null,
+      packageRev: resolved.packageRev ?? snapshot?.packageRev ?? null,
+      bindingActive: resolved.bindingActive === true,
+      personaSource: resolved.personaSource ?? null,
+    };
   };
   const sources = new SourceService(storage);
   const sourcesInit = await sources.init();
@@ -2218,6 +2230,11 @@ async function main() {
     isRestoreReady: () => gate.isBusinessReadEnabled() === true,
     logger,
   });
+  // 09-Autonomy：主动生产统一候选信封/门/执行器；各场景生产者可选注入，
+  // 未注入时保留原 Stage3 路径。候选层不新增发送通道或数据库迁移。
+  const candidateService = createCandidateService({
+    stage3: stage3State.instance,
+  });
 
   // 身份合并/拆分是关系主体的治理边界：合并后把旧主体的关系来源移到 survivor；
   // 拆分只用“原始来源可证明归属于被拆 link”的来源键迁移关系，绝不按身份 id
@@ -2386,6 +2403,9 @@ async function main() {
       return decision.ok === true && decision.value.allowed === true;
     },
     weather: capabilityHost.weather,
+    getPersona: resolveScenarioPersona,
+    governance: hub,
+    candidateService,
   });
   qzoneComments.owner = qzoneScenario;
   if (pendingQzoneCleanup.size) {
@@ -2457,6 +2477,9 @@ async function main() {
     readGate,
     activity: stage3Activity,
     logger,
+    getPersona: resolveScenarioPersona,
+    governance: hub,
+    candidateService,
   });
   await followUp.init();
   chatExit.onNeedsTime = (context) => {
@@ -2855,6 +2878,7 @@ async function main() {
     activity: stage3Activity,
     store,
     readGate,
+    candidateService,
     deliver: (args) =>
       replyFlow.deliverPreparedPlan(onebot, args.event, args.reply, {
         plan: args.plan,
@@ -2883,6 +2907,7 @@ async function main() {
     governance: hub,
     activity: stage3Activity,
     store,
+    candidateService,
     deliver: (args) =>
       replyFlow.deliverPreparedPlan(onebot, args.event, args.reply, {
         plan: args.plan,
@@ -2910,6 +2935,7 @@ async function main() {
     activity: stage3Activity,
     store,
     chatExit,
+    candidateService,
     deliver: (args) =>
       replyFlow.deliverPreparedPlan(onebot, args.event, args.reply, {
         plan: args.plan,

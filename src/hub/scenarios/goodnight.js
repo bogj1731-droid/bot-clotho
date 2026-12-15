@@ -27,6 +27,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { routeKey } from "../../core/keys.js";
 import { buildExpressionPlan } from "../../gateway/expression-plan.js";
 import { normalizeContactPreference } from "../../memory/relationships.js";
+import { buildCandidate, personaDescriptor } from "../candidates/catalog.js";
+import { createGateContext } from "../candidates/integration.js";
 
 /** 生命周期状态；sent/unknown 是保留占位的终态。 */
 export const GOODNIGHT_CLAIM_STATES = Object.freeze([
@@ -170,6 +172,7 @@ export class GoodnightCoordinator {
   #now;
   #timeZone;
   #personaId;
+  #candidateService;
   #ticking = false;
   #closed = false;
   #inflight = new Set();
@@ -190,6 +193,7 @@ export class GoodnightCoordinator {
     now = Date.now,
     timeZone = "Asia/Shanghai",
     personaId = "alice",
+    candidateService = null,
   } = {}) {
     if (!storage || typeof storage.transaction !== "function") {
       throw new TypeError("GoodnightCoordinator 需要 SqliteStorage");
@@ -227,6 +231,108 @@ export class GoodnightCoordinator {
     this.#now = typeof now === "function" ? now : Date.now;
     this.#timeZone = timeZone;
     this.#personaId = personaId;
+    this.#candidateService = candidateService;
+    if (candidateService) {
+      candidateService.register({
+        id: "goodnight",
+        capability: "goodnight",
+        produce: (context) => this.#produceCandidate(context),
+        gateContext: (candidate, context) =>
+          this.#candidateGateContext(candidate, context),
+      });
+    }
+  }
+
+  async #produceCandidate({ claim, candidate, ctx, scene }) {
+    const persona = await this.#personaSnapshot({
+      routeId: candidate.routeId ?? routeKey(candidate.route),
+      route: candidate.route,
+    });
+    const descriptor = personaDescriptor(persona) ?? {
+      personaId: null,
+      bindingRev: null,
+      packageRev: null,
+      bindingActive: null,
+      personaSource: null,
+    };
+    const sourceEventId = claim.sourceEventId ?? candidate.userEventId ?? null;
+    const evidenceRefs = [claim.id];
+    if (typeof sourceEventId === "string" && sourceEventId) {
+      evidenceRefs.push(sourceEventId);
+    }
+    const sourceKeys = Array.isArray(scene?.sourceKeys) ? scene.sourceKeys : [];
+    return [
+      buildCandidate(
+        {
+          producer: "goodnight",
+          capability: "goodnight",
+          dedupeKey: `goodnight:${ctx.cycleId}:${candidate.identityId}`,
+          route: candidate.route,
+          accountId: candidate.route?.botAccountId ?? null,
+          persona: descriptor,
+          target: {
+            kind: "chat",
+            conversationType: candidate.route?.conversationType ?? "private",
+          },
+          intent: {
+            kind: "goodnight",
+            sleepCycleId: ctx.cycleId,
+            identityId: candidate.identityId,
+          },
+          evidenceRefs,
+          sourceKeys,
+          templateRef: claim.templateId ?? "goodnight",
+          expiresAt: new Date(Number(ctx.expiresAt)).toISOString(),
+          metadata: {
+            cycleId: ctx.cycleId,
+            personaId: this.#personaId,
+            identityId: candidate.identityId,
+            closeness: candidate.closeness,
+          },
+        },
+        { now: this.#nowMillis() },
+      ),
+    ];
+  }
+
+  #candidateGateContext(candidate, { claim, candidate: sceneCandidate, ctx, scene }) {
+    return createGateContext({
+      candidate,
+      context: { now: this.#nowMillis(), purpose: "goodnight" },
+      getConfig: this.#getConfig,
+      readGate: this.#readGate,
+      stage3: this.#stage3,
+      getPersona: this.#getPersona,
+      access: scene?.access ?? null,
+      accessRequest: scene?.event
+        ? { event: scene.event, purpose: "chat" }
+        : null,
+      switchEnabled: () => {
+        const settings = goodnightSettings(this.#config());
+        const at = this.#nowMillis();
+        const route = this.#db()
+          .prepare(
+            "SELECT kind, enabled FROM routes WHERE id = ? AND kind = 'private' AND enabled = 1",
+          )
+          .get(sceneCandidate.routeId ?? routeKey(sceneCandidate.route));
+        return (
+          settings.enabled === true &&
+          at < Number(ctx.sleepAt) &&
+          at < Number(ctx.expiresAt) &&
+          Boolean(route)
+        );
+      },
+      idempotencyCheck: async () => {
+        const current = this.#readClaim(claim.id);
+        if (!current || current.state !== "pending") {
+          return { ok: false, code: "idempotency_duplicate", reason: "晚安占位状态已变化" };
+        }
+        if (this.#nowMillis() >= Number(ctx.expiresAt)) {
+          return { ok: false, code: "CANDIDATE_EXPIRED", reason: "晚安窗口已结束" };
+        }
+        return { ok: true, version: current.updated_at };
+      },
+    });
   }
 
   #nowMillis() {
@@ -793,36 +899,74 @@ export class GoodnightCoordinator {
       return { status: "suppressed", reason: eligibility.reason };
     }
 
+    const workOptions = {
+      type: "goodnight",
+      route: candidate.route,
+      access,
+      sourceEventIds,
+      sourceKeys,
+      sourceSnapshot,
+      collectionAllowed: true,
+      dedupeKey: `goodnight:${ctx.cycleId}:${candidate.identityId}`,
+      notBefore: now,
+      expiresAt: ctx.expiresAt,
+    };
+    const work = (scope) =>
+      this.#deliverClaim(scope, claim, candidate, {
+        ...ctx,
+        event,
+        access,
+        sourceEventIds,
+        sourceSnapshot,
+      });
     let outcome;
     try {
-      outcome = await this.#stage3.runWork(
-        {
-          type: "goodnight",
-          route: candidate.route,
-          access,
-          sourceEventIds,
-          sourceKeys,
-          sourceSnapshot,
-          collectionAllowed: true,
-          dedupeKey: `goodnight:${ctx.cycleId}:${candidate.identityId}`,
-          notBefore: now,
-          expiresAt: ctx.expiresAt,
-        },
-        (scope) =>
-          this.#deliverClaim(scope, claim, candidate, {
-            ...ctx,
-            event,
-            access,
-            sourceEventIds,
-            sourceSnapshot,
-          }),
-      );
+      if (this.#candidateService) {
+        const result = await this.#candidateService.run("goodnight", {
+          claim,
+          candidate,
+          ctx,
+          scene: { event, access, sourceEventIds, sourceKeys, sourceSnapshot },
+          workOptions,
+          work,
+        });
+        const first = result?.results?.[0];
+        if (!first) {
+          throw Object.assign(new Error(result?.error?.message ?? "候选未产出"), {
+            code: result?.error?.code ?? "CANDIDATE_NOT_PRODUCED",
+          });
+        }
+        if (!first.executed) {
+          throw Object.assign(new Error(first.reason ?? "候选未放行"), {
+            code: first.code ?? "CANDIDATE_DENIED",
+          });
+        }
+        if (!first.ok) {
+          throw (
+            first.error ??
+            Object.assign(new Error(first.reason ?? "候选执行失败"), {
+              code: first.code ?? "CANDIDATE_FAILED",
+            })
+          );
+        }
+        outcome = first.value ?? { status: "failed", reason: "empty_outcome" };
+      } else {
+        outcome = await this.#stage3.runWork(workOptions, work);
+      }
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : null;
       if (
         code === "STAGE3_SLEEP" ||
         code === "STAGE3_BLOCKED" ||
-        code === "DEBUG_SESSION_INVALID"
+        code === "DEBUG_SESSION_INVALID" ||
+        code === "switch_disabled" ||
+        code === "capability_unavailable" ||
+        code === "route_access_denied" ||
+        code === "permission_denied" ||
+        code === "permission_route_mismatch" ||
+        code === "idempotency_duplicate" ||
+        (typeof code === "string" && code.startsWith("source_")) ||
+        (typeof code === "string" && code.startsWith("persona_"))
       ) {
         await this.#transition(claim.id, ["pending", "sending"], "suppressed", {
           reason: code,
