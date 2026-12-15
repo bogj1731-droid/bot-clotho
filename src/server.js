@@ -2191,7 +2191,26 @@ export function createWebServer({
         if (!plainObject(body) || typeof body.paused !== "boolean") {
           throw new RequestError(400, "paused 必须是布尔值", "VALIDATION_ERROR");
         }
-        const saved = await saveConfig(stateRoot, { policy: { paused: body.paused } });
+        if (!Number.isInteger(body.expectedVersion) || body.expectedVersion < 1) {
+          throw new RequestError(
+            400,
+            "expectedVersion 必须是正整数",
+            "VALIDATION_ERROR",
+          );
+        }
+        let saved;
+        try {
+          saved = await saveConfig(
+            stateRoot,
+            { policy: { paused: body.paused } },
+            { expectedVersion: body.expectedVersion },
+          );
+        } catch (error) {
+          if (error instanceof ConfigVersionConflictError) {
+            throw new RequestError(409, error.message, "VERSION_CONFLICT");
+          }
+          throw error;
+        }
         await configChanged?.(saved, { policyOnly: true });
         sendJson(res, 200, { ok: true, paused: saved.policy.paused });
         return;

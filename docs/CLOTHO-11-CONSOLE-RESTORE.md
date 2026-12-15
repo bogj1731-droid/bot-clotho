@@ -9,7 +9,7 @@
 - 配置映射：`providers.httpRestoreEnabled` 为 getter，读取当前生效配置的 `backup.httpRestoreEnabled === true`；缺省或非 `true` 一律关闭。`previewMigration` 已由 T12 接入（见[12-Cutover](CLOTHO-12-CUTOVER-V2.md)）；接口缺失时仍如实返回 `MIGRATION_PREVIEW_UNAVAILABLE`。
 - 路由：`createWebServer` 接受可选 `cutoverService`，存在时用现有 `assertRequestBoundary` + `requireBearer` 作为 `authorize(req)`，复用现有 JSON 读取/大小限制与脱敏 `sendJson`，在 `/api/cutover` 前缀上先于其它 API 匹配调用 `createCutoverRoutes`。无服务时返回 `503` JSON（`CUTOVER_UNAVAILABLE`）。
 - 安全默认值：`POST /api/cutover/restore` 在 `httpRestoreEnabled` 非 `true` 时由路由返回 `403 RESTORE_HTTP_DISABLED`，不会执行恢复。未修改 `src/server/cutover-routes.js`，未放宽 `authorize`、恢复门或切根门。
-- 兼容性：`/api/backups`、`/api/backup*`、`/api/restore/validate`、旧内联 `/api/bridges`、`/api/memories`、`/api/pause` 以及 `bridgeModuleManager` 路由逻辑保持可用；T13 起这些入口统一经过控制台 scope 门，`/api/memories` 与 `/api/console/memory` 复用同一组 memory helper（默认 `createLegacyStoreMemoryService` 适配时才落到旧 Store 方法）。
+- 兼容性：`/api/backups`、`/api/backup*`、`/api/restore/validate`、旧内联 `/api/bridges`、`/api/memories`、`/api/pause` 以及 `bridgeModuleManager` 路由逻辑保持可用；T13 起这些入口统一经过控制台 scope 门，`/api/memories` 与 `/api/console/memory` 复用同一组 memory helper（默认 `createLegacyStoreMemoryService` 适配时才落到旧 Store 方法），`/api/pause` 与 `/api/settings` 一样要求 `expectedVersion` CAS。
 
 ## T13 / T13-R2：统一控制台权限层与受控端点
 
@@ -28,7 +28,7 @@
 - 扩展：`GET /api/console/extensions`（`extension:read`），只调用 `extensionCapabilities.list()`；缺服务或返回非数组 `EXTENSION_UNAVAILABLE`(503)。
 - 配置/备份/校验：`GET/PATCH /api/settings`（`config:read/write`；PATCH 保留 `expectedVersion` CAS 与 `DEBUG_CONFIG_LOCKED` / `RESERVED_FIELD` / `VERSION_CONFLICT` / `VALIDATION_ERROR`）、`GET /api/backups`（`backup:read`）、`POST /api/backup`（`backup:create`）、`POST /api/backup/uploads`（`backup:upload`）、`POST /api/restore/validate`（`restore:validate`，仅校验不恢复）。
 - 切换/恢复：`/api/cutover/status` `cutover:read`；`/api/cutover/backup` GET `backup:read` / POST `backup:create`；`/api/cutover/backup/validate` `restore:validate`；`/api/cutover/restore` `restore:execute`，默认 `httpRestoreEnabled=false` 时仍返回 `403 RESTORE_HTTP_DISABLED`（且不调用 `restoreToNewTarget`）；`preview-migration`/`switch`/`rollback` `cutover:write`。
-- 旧入口兼容：`/api/memories`（`memory:read/write`）、`/api/pause`（`config:write`）、内联 `/api/bridges`（`bridge:read/manage`）继续工作；已退役的 `POST /api/config`、`POST /api/chat`、`GET /api/export`、`POST /api/import` 仍返回 410。`public/` 未改动。
+- 旧入口兼容：`/api/memories`（`memory:read/write`）、`/api/pause`（`config:write`）、内联 `/api/bridges`（`bridge:read/manage`）继续工作；`POST /api/pause` 必须带 `expectedVersion`，版本冲突返回 409 `VERSION_CONFLICT`；已退役的 `POST /api/config`、`POST /api/chat`、`GET /api/export`、`POST /api/import` 仍返回 410。`public/` 未改动。
 - 装配：`src/index.js` 向 `createWebServer` 传入既有 `candidateService`、`extensionCapabilities` 等；生产装配未注入受限 `consoleScopes`（默认全 scope），仅在显式注入时收紧。
 
 ### 测试结果（T13-R2，本机临时目录/回环端口）
@@ -53,7 +53,7 @@
 ## 边界与未覆盖
 
 - T14 已修改 `public/` 前端页面与客户端操作（见上节）；其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
-- 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门，尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
+- 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门（`/api/pause` 已要求 `expectedVersion` CAS），尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
 - T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。
 - 未改 `src/cutover/service.js`、`src/cutover/management.js` 及备份核心算法；本切片依赖其既有安全语义。

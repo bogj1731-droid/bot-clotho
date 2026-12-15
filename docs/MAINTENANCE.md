@@ -545,7 +545,7 @@ releases/                    历史发布包
 | POST | `/api/qzone/login` | 探测登录态。 |
 | POST | `/api/qzone/publish` | 发布空间动态。 |
 | POST | `/api/reconnect` | 重连 QQ/OneBot。 |
-| POST | `/api/pause` | 全局暂停 `{paused}`。 |
+| POST | `/api/pause` | 全局暂停 `{paused, expectedVersion}`；旧兼容入口，保存需 CAS。 |
 | GET | `/api/export` | 已退役，返回 410；改用 `/api/ledger/export` 与备份。 |
 | POST | `/api/import` | 已退役，返回 410；改用隔离迁移 CLI。 |
 

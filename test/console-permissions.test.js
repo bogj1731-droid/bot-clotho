@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { defaultConfig } from "../src/config.js";
+import { defaultConfig, ConfigVersionConflictError } from "../src/config.js";
 import { createWebServer, listenLocal } from "../src/server.js";
 
 const TOKEN = "t13-console-permissions-test-token";
@@ -197,6 +197,9 @@ async function createApp(t, options = {}) {
     token: TOKEN,
     getConfig: () => config,
     saveConfig: async (_root, patch, { expectedVersion } = {}) => {
+      if (expectedVersion !== undefined && expectedVersion !== config.version) {
+        throw new ConfigVersionConflictError(expectedVersion, config.version);
+      }
       calls.saveConfig.push({ patch, expectedVersion });
       config = {
         ...config,
@@ -464,13 +467,30 @@ test("默认全 scope 时新端点调用对应服务，旧 /api/memories 形状�
     false,
   );
 
-  const pause = await api(app.base, "/api/pause", {
+  const pauseMissingVersion = await api(app.base, "/api/pause", {
     method: "POST",
     body: { paused: true },
+  });
+  assert.equal(pauseMissingVersion.status, 400);
+  assert.equal(pauseMissingVersion.json.code, "VALIDATION_ERROR");
+  assert.equal(app.calls.saveConfig.length, 0);
+
+  const pauseStale = await api(app.base, "/api/pause", {
+    method: "POST",
+    body: { paused: true, expectedVersion: 99 },
+  });
+  assert.equal(pauseStale.status, 409);
+  assert.equal(pauseStale.json.code, "VERSION_CONFLICT");
+  assert.equal(app.calls.saveConfig.length, 0);
+
+  const pause = await api(app.base, "/api/pause", {
+    method: "POST",
+    body: { paused: true, expectedVersion: 1 },
   });
   assert.equal(pause.status, 200);
   assert.deepEqual(pause.json, { ok: true, paused: true });
   assert.equal(app.calls.saveConfig.length, 1);
+  assert.equal(app.calls.saveConfig[0].expectedVersion, 1);
   assert.deepEqual(app.calls.saveConfig[0].patch, { policy: { paused: true } });
 
   const settings = await api(app.base, "/api/settings");

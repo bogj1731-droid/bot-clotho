@@ -242,7 +242,9 @@ test("debug HTTP API 必须鉴权；normal config 只读但暂停可用", async 
   assert.equal((await blockedConfig.json()).code, "DEBUG_CONFIG_LOCKED");
   assert.equal(saves, 0);
 
-  const paused = await request("POST", "/api/pause", { body: { paused: true } });
+  const paused = await request("POST", "/api/pause", {
+    body: { paused: true, expectedVersion: 1 },
+  });
   assert.equal(paused.status, 200);
   assert.equal((await paused.json()).paused, true);
   assert.equal(saves, 1);
