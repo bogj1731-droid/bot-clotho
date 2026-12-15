@@ -20,6 +20,11 @@ import {
 import { createConsoleView } from "./console/view.js";
 import { listBridgeModules } from "./bridges/registry.js";
 import { BRIDGE_API_PREFIX, createBridgeRoutes } from "./server/bridge-routes.js";
+import {
+  CUTOVER_API_PREFIX,
+  DEFAULT_MAX_BODY_BYTES,
+  createCutoverRoutes,
+} from "./server/cutover-routes.js";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PUBLIC_DIR = path.resolve(MODULE_DIR, "..", "public");
@@ -602,6 +607,8 @@ export function createWebServer({
   profileCompat = null,
   // Clotho v2：仅当 bridges.controlPlane === "modules" 时挂载新模块管理路由。
   bridgeModuleManager = null,
+  // Clotho v2：CutoverService 由 index 在备份 manager 可用后装配；缺省返回 503。
+  cutoverService = null,
   logger = console,
 } = {}) {
   if (typeof root !== "string" || !root) throw new TypeError("root is required");
@@ -647,6 +654,19 @@ export function createWebServer({
         },
         readJsonBody: (req, limit) => readOptionalJsonBody(req, limit),
         sendJson,
+      })
+    : null;
+  const cutoverRoutes = cutoverService
+    ? createCutoverRoutes({
+        service: cutoverService,
+        authorize: async (req) => {
+          assertRequestBoundary(req);
+          requireBearer(req, token);
+          return true;
+        },
+        readJsonBody: (req, limit) => readOptionalJsonBody(req, limit),
+        sendJson,
+        maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
       })
     : null;
 
@@ -981,6 +1001,28 @@ export function createWebServer({
       assertRequestBoundary(req);
       requireBearer(req, token);
       const route = requestUrl.pathname;
+      if (
+        route === CUTOVER_API_PREFIX ||
+        route.startsWith(`${CUTOVER_API_PREFIX}/`)
+      ) {
+        if (!cutoverRoutes) {
+          sendJson(res, 503, {
+            ok: false,
+            error: {
+              code: "CUTOVER_UNAVAILABLE",
+              message: "恢复/切换管理不可用：服务端未装配 CutoverService",
+            },
+          });
+          return;
+        }
+        const handled = await cutoverRoutes(req, res);
+        if (handled) return;
+        sendJson(res, 404, {
+          ok: false,
+          error: { code: "ROUTE_NOT_FOUND", message: "未知恢复/切换管理路由" },
+        });
+        return;
+      }
       const bridgePlane =
         getConfig()?.bridges?.controlPlane === "modules" ? "modules" : "legacy";
       if (

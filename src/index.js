@@ -79,6 +79,7 @@ import { QzoneCommentsManager } from "./qzone-comments.js";
 import { QzonePublisher } from "./qzone.js";
 import { createQzoneEdge } from "./edges/qzone.js";
 import { createWebServer, listenLocal } from "./server.js";
+import { CutoverService } from "./cutover/service.js";
 import { PersonaService } from "./persona/identity-service.js";
 import { PersonaRuntime } from "./persona/runtime.js";
 import { PersonaSnapshotService } from "./persona/studio/snapshot-service.js";
@@ -1047,6 +1048,27 @@ async function main() {
   } catch (error) {
     if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
     safeLog(logger, "error", "备份 manager 模块尚未落地，/api/backups 暂不可用", error);
+  }
+  // Clotho v2 恢复/切换入口：只有备份 manager 可用时装配，HTTP 恢复默认关闭；
+  // flag 从当前生效配置读取，缺省/非 true 均按关闭处理，避免旧配置被意外开启。
+  let cutoverService = null;
+  if (backupManager) {
+    try {
+      cutoverService = new CutoverService({
+        root: stateRoot,
+        backupManager,
+        providers: {
+          get httpRestoreEnabled() {
+            return getConfig()?.backup?.httpRestoreEnabled === true;
+          },
+        },
+      });
+    } catch (error) {
+      cutoverService = null;
+      safeLog(logger, "error", "CutoverService 构造失败，/api/cutover 暂不可用", error);
+    }
+  } else {
+    safeLog(logger, "error", "备份 manager 不可用，/api/cutover 暂不可用");
   }
   // 增量学习仓库复用主 SQLite；legacy JSON 仅在恢复治理完成后一次性导入。
   const learning = new LearningRepository(storage);
@@ -3959,6 +3981,7 @@ async function main() {
       readGate,
       storage,
       backupManager,
+      cutoverService,
       logger,
     });
 

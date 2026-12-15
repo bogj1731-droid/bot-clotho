@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -27,6 +27,7 @@ test("默认配置带配置版本与三线备份默认值", () => {
     intervalKeep: 5,
     dailyKeep: 7,
     monthlyKeep: 12,
+    httpRestoreEnabled: false,
   });
   assert.equal(Object.isFrozen(defaultConfig), true);
 });
@@ -118,8 +119,36 @@ test("备份配置校验三线保留数与 IANA 时区", async (t) => {
     saveConfig(root, { backup: { timezone: "Mars/Olympus" } }),
     /backup\.timezone/,
   );
+  await assert.rejects(
+    saveConfig(root, { backup: { httpRestoreEnabled: "true" } }),
+    /backup\.httpRestoreEnabled/,
+  );
+  const saved = await saveConfig(root, { backup: { httpRestoreEnabled: true } });
+  assert.equal(saved.backup.httpRestoreEnabled, true);
   const loaded = await loadConfig(root);
   assert.equal(loaded.backup.intervalKeep, 5);
+  assert.equal(loaded.backup.httpRestoreEnabled, true);
+});
+
+test("旧配置缺少 backup.httpRestoreEnabled 时按 false 读取", async (t) => {
+  const root = await tempRoot(t);
+  await mkdir(path.join(root, "data"), { recursive: true });
+  await writeFile(
+    path.join(root, "data", "config.json"),
+    JSON.stringify({
+      version: 1,
+      backup: {
+        enabled: true,
+        timezone: "Asia/Shanghai",
+        intervalMinutes: 30,
+        intervalKeep: 5,
+        dailyKeep: 7,
+        monthlyKeep: 12,
+      },
+    }),
+  );
+  const loaded = await loadConfig(root);
+  assert.equal(loaded.backup.httpRestoreEnabled, false);
 });
 
 test("publicConfig 隐藏嵌套密钥但保留普通字段", () => {

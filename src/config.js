@@ -273,6 +273,8 @@ export const defaultConfig = deepFreeze({
     intervalKeep: 5,
     dailyKeep: 7,
     monthlyKeep: 12,
+    // HTTP 恢复入口默认关闭；只有显式设为 true 才允许经 /api/cutover/restore 恢复。
+    httpRestoreEnabled: false,
   },
   qq: {
     enabled: false,
@@ -1265,6 +1267,9 @@ function validateBackup(backup) {
   if (!isPlainObject(backup)) throw new TypeError("backup 必须是对象");
   if (typeof backup.enabled !== "boolean") {
     throw new TypeError("backup.enabled 必须是布尔值");
+  }
+  if (typeof backup.httpRestoreEnabled !== "boolean") {
+    throw new TypeError("backup.httpRestoreEnabled 必须是布尔值");
   }
   if (typeof backup.timezone !== "string" || !backup.timezone.trim()) {
     throw new TypeError("backup.timezone 必须是非空字符串");
