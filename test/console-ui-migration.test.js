@@ -217,6 +217,13 @@ test("persona draft panel is collapsed by default in the robot persona page and 
     "personaDraftApproveError",
     "personaDraftApproveResult",
     "personaDraftApproveSubmit",
+    "personaDraftPublishForm",
+    "personaDraftPublishDraftId",
+    "personaDraftPublishExpectedVersion",
+    "personaDraftPublishExpectedDraftRev",
+    "personaDraftPublishError",
+    "personaDraftPublishResult",
+    "personaDraftPublishSubmit",
   ]) {
     assert.ok(ids.has(id), `index.html must contain #${id}`);
   }
@@ -233,10 +240,20 @@ test("persona draft panel is collapsed by default in the robot persona page and 
     "persona draft panel must live alongside the existing persona/profile page",
   );
   const draftPanel = sliceBetween(html, 'id="personaDraftPanel"', "</details>");
-  assert.ok(
-    !/<button[^>]*>\s*(?:发布|删除)/.test(draftPanel),
-    "persona draft panel must not expose publish or delete buttons",
+  const draftButtons = [...draftPanel.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
+  assert.equal(
+    draftButtons.filter((match) => /删除/.test(match[1])).length,
+    0,
+    "persona draft panel must not expose delete buttons",
   );
+  const publishButtons = draftButtons.filter((match) => /发布/.test(match[1]));
+  assert.equal(
+    publishButtons.length,
+    1,
+    "persona draft panel must expose exactly one explicit publish button",
+  );
+  assert.match(publishButtons[0][0], /id="personaDraftPublishSubmit"/);
+  assert.match(publishButtons[0][0], /type="submit"/);
   for (const label of [
     "personaDraftFilter",
     "personaDraftCreateId",
@@ -248,6 +265,9 @@ test("persona draft panel is collapsed by default in the robot persona page and 
     "personaDraftEditExpectedRev",
     "personaDraftApproveExpectedRev",
     "personaDraftApproveNote",
+    "personaDraftPublishDraftId",
+    "personaDraftPublishExpectedVersion",
+    "personaDraftPublishExpectedDraftRev",
   ]) {
     assert.match(draftPanel, new RegExp(`<label[^>]*for="${label}"`), `persona draft panel must label ${label}`);
   }
@@ -258,11 +278,22 @@ test("persona draft panel is collapsed by default in the robot persona page and 
       `persona draft edit form must offer ${action}`,
     );
   }
-  for (const id of ["personaDraftEditExpectedRev", "personaDraftApproveExpectedRev"]) {
+  for (const id of [
+    "personaDraftEditExpectedRev",
+    "personaDraftApproveExpectedRev",
+    "personaDraftPublishExpectedVersion",
+    "personaDraftPublishExpectedDraftRev",
+  ]) {
     const input = draftPanel.match(new RegExp(`<input[^>]*id="${id}"[^>]*>`));
     assert.ok(input, `${id} must be rendered as an explicit input`);
     assert.ok(!/\bvalue=/.test(input[0]), `${id} must not be pre-filled from a previous view`);
   }
+  const publishDraftIdInput = draftPanel.match(
+    /<input[^>]*id="personaDraftPublishDraftId"[^>]*>/,
+  );
+  assert.ok(publishDraftIdInput, "publish draft id must be rendered as an explicit input");
+  assert.match(publishDraftIdInput[0], /\breadonly\b/, "publish draft id must be read-only");
+  assert.ok(!/\bvalue=/.test(publishDraftIdInput[0]), "publish draft id must start empty");
   const draftSource = sliceBetween(
     app,
     "const PERSONA_DRAFT_EDIT_ACTIONS",
@@ -276,13 +307,23 @@ test("persona draft panel is collapsed by default in the robot persona page and 
   ]) {
     assert.ok(draftSource.includes(endpoint), `persona draft UI must use ${endpoint}`);
   }
-  assert.match(draftSource, /method: "POST"/, "persona draft create/approve must POST");
+  assert.match(
+    draftSource,
+    /requestJson\("\/api\/console\/persona",\s*\{\s*method: "POST"/,
+    "publish must reuse POST /api/console/persona",
+  );
+  assert.match(draftSource, /method: "POST"/, "persona draft create/approve/publish must POST");
   assert.match(draftSource, /method: "PATCH"/, "persona draft edit must PATCH");
-  assert.match(draftSource, /window\.confirm/, "persona draft approval must confirm first");
+  assert.match(draftSource, /window\.confirm/, "persona draft approval and publish must confirm first");
   assert.match(
     draftSource,
     /不会自动发布会话人格/,
     "persona draft UI must state approval does not publish",
+  );
+  assert.match(
+    draftSource,
+    /发布会改变当前生效人格/,
+    "publish confirmation must say it changes the effective persona",
   );
   assert.ok(!draftSource.includes("/publish"), "persona draft UI must not call a publish endpoint");
   assert.ok(!draftSource.includes("innerHTML"), "persona draft UI must not use innerHTML");
@@ -424,6 +465,7 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
       name: "汐",
       source: "package",
       package: "fallback/xi.json",
+      packageRev: 2,
       packageLoaded: true,
       configVersion: 1,
       warnings: [],
@@ -530,6 +572,8 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   };
   let draftFailure = null;
   let draftGate = null;
+  let publishFailure = null;
+  let publishGate = null;
   const storage = {
     getItem(key) {
       return key === "clotho.console.token" ? "test-token" : null;
@@ -611,7 +655,87 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
       }
       return jsonResponse({ ok: true, ...states.memory, memories: memoryItems, count: memoryItems.length });
     }
-    if (target === "/api/console/persona") return jsonResponse({ ok: true, ...states.persona });
+    if (target === "/api/console/persona") {
+      if (method === "POST") {
+        const body = JSON.parse(init.body);
+        if (publishGate) await publishGate;
+        if (publishFailure) {
+          if (publishFailure.network) throw new TypeError("Failed to fetch");
+          return jsonResponse(publishFailure.payload, publishFailure.status);
+        }
+        const draft = personaDraftItems.find((item) => item.id === body.draftId);
+        if (!draft) {
+          return jsonResponse(
+            { ok: false, code: "DRAFT_NOT_FOUND", message: "草稿不存在" },
+            404,
+          );
+        }
+        if (draft.state !== "approved") {
+          return jsonResponse(
+            { ok: false, code: "PUBLISH_NOT_APPROVED", message: "草稿尚未批准" },
+            409,
+          );
+        }
+        if (
+          !Number.isSafeInteger(body.expectedVersion) ||
+          body.expectedVersion < 0
+        ) {
+          return jsonResponse(
+            { ok: false, code: "INVALID_PUBLISH", message: "expectedVersion 必须是非负整数" },
+            400,
+          );
+        }
+        const previousVersion = states.persona.packageRev ?? 0;
+        if (body.expectedVersion !== previousVersion) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PERSONA_VERSION_CONFLICT",
+              message: `生效人格版本已变化：期望 ${body.expectedVersion}，当前 ${previousVersion}`,
+            },
+            409,
+          );
+        }
+        if (
+          body.expectedDraftRev !== undefined &&
+          body.expectedDraftRev !== draft.draftRev
+        ) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "DRAFT_VERSION_CONFLICT",
+              message: `草稿版本已变化：期望 ${body.expectedDraftRev}，当前 ${draft.draftRev}`,
+            },
+            409,
+          );
+        }
+        const packageRev = previousVersion + 1;
+        draft.state = "published";
+        draft.baseRev = packageRev;
+        draft.updatedAt = "2026-12-15T12:40:00.000Z";
+        states.persona = {
+          ...states.persona,
+          name: `已发布·${draft.id}`,
+          package: draft.packageId,
+          packageRev,
+        };
+        return jsonResponse({
+          ok: true,
+          createdPersona: false,
+          personaId: draft.personaId,
+          displayName: `已发布·${draft.id}`,
+          packageId: draft.packageId,
+          packageRev,
+          previousVersion,
+          contentHash: "hash-synthetic",
+          approvalHash: "approval-synthetic",
+          draftId: draft.id,
+          draftRev: draft.draftRev,
+          affectedAccounts: ["account-synthetic"],
+        });
+      }
+      return jsonResponse({ ok: true, ...states.persona });
+    }
     if (target.startsWith("/api/console/profiles")) {
       if (method === "POST") {
         const body = JSON.parse(init.body);
@@ -951,6 +1075,22 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     handler({ preventDefault() {} });
     await tick(80);
   };
+  const publishPostCount = () =>
+    requests.filter(
+      (entry) =>
+        entry.method === "POST" && entry.url === "/api/console/persona",
+    ).length;
+  const personaGetCount = () =>
+    requests.filter(
+      (entry) =>
+        entry.method === "GET" && entry.url === "/api/console/persona",
+    ).length;
+  const draftDetailReadCount = () =>
+    requests.filter(
+      (entry) =>
+        entry.method === "GET" &&
+        entry.url === "/api/console/persona/drafts/draft-1",
+    ).length;
   const clickDraftNode = async (node, label) => {
     assert.ok(node, `${label} must exist`);
     const handler = node.listeners?.get("click")?.[0];
@@ -1549,6 +1689,33 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     /core\.name/,
     "list rendering must not fetch or show a draft detail",
   );
+  assert.equal(
+    nodes.get("#personaDraftPublishDraftId").value,
+    "",
+    "publish draft id must start empty before any draft is selected",
+  );
+  nodes.get("#personaDraftPublishExpectedVersion").value = "2";
+  const unselectedPublishPosts = publishPostCount();
+  const unselectedPublishConfirms = confirmCalls.length;
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(
+    publishPostCount(),
+    unselectedPublishPosts,
+    "publish without a selected draft must not POST",
+  );
+  assert.equal(
+    confirmCalls.length,
+    unselectedPublishConfirms,
+    "publish without a selected draft must not ask for confirmation",
+  );
+  assert.match(
+    nodes.get("#personaDraftPublishError").textContent,
+    /未选择草稿/,
+    "publish without a selected draft must prompt the user to select one first",
+  );
+  assert.equal(nodes.get("#personaDraftPublishResult").hidden, true);
+  assert.equal(nodes.get("#personaDraftPublishExpectedVersion").value, "2");
+  nodes.get("#personaDraftPublishExpectedVersion").value = "";
 
   nodes.get("#personaDraftFilter").value = "fallback/xi.json";
   await click("#personaDraftLoadButton");
@@ -1579,6 +1746,11 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     "material text must stay plain text",
   );
   assert.equal(nodes.get("#personaDraftDetailReason").textContent, "已选择草稿：draft-1");
+  assert.equal(
+    nodes.get("#personaDraftPublishDraftId").value,
+    "draft-1",
+    "publish draft id must mirror the selected draft",
+  );
 
   draftFailure = {
     op: "list",
@@ -1884,6 +2056,386 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     !requests.some((entry) => entry.url.includes("/publish")),
     "persona draft UI must never call a publish endpoint",
   );
+  assert.equal(
+    publishPostCount(),
+    0,
+    "approving a draft must not automatically publish it",
+  );
+
+  const publishDraftIdNode = nodes.get("#personaDraftPublishDraftId");
+  const publishVersionNode = nodes.get("#personaDraftPublishExpectedVersion");
+  const publishDraftRevNode = nodes.get("#personaDraftPublishExpectedDraftRev");
+  const publishErrorNode = nodes.get("#personaDraftPublishError");
+  const publishResultNode = nodes.get("#personaDraftPublishResult");
+  const publishSubmitNode = nodes.get("#personaDraftPublishSubmit");
+  let publishPostsBefore = publishPostCount();
+  let publishConfirmsBefore = confirmCalls.length;
+
+  publishDraftRevNode.value = "4";
+  for (const invalid of ["", "-1", "1.5", "abc", "9007199254740992"]) {
+    publishVersionNode.value = invalid;
+    publishPostsBefore = publishPostCount();
+    publishConfirmsBefore = confirmCalls.length;
+    await submitDraftForm("#personaDraftPublishForm");
+    assert.equal(
+      publishPostCount(),
+      publishPostsBefore,
+      `invalid expectedVersion ${invalid} must not POST publish`,
+    );
+    assert.equal(
+      confirmCalls.length,
+      publishConfirmsBefore,
+      `invalid expectedVersion ${invalid} must not ask for confirmation`,
+    );
+    assert.match(
+      publishErrorNode.textContent,
+      /expectedVersion 必须是非负整数/,
+      "invalid expectedVersion must show a readable validation error",
+    );
+    assert.equal(publishErrorNode.hidden, false);
+    assert.equal(publishResultNode.hidden, true);
+    assert.equal(publishVersionNode.value, invalid);
+    assert.equal(publishDraftRevNode.value, "4");
+    assert.equal(publishDraftIdNode.value, "draft-1");
+  }
+
+  publishVersionNode.value = "2";
+  for (const invalid of ["0", "-1", "1.5", "abc", "9007199254740992"]) {
+    publishDraftRevNode.value = invalid;
+    publishPostsBefore = publishPostCount();
+    publishConfirmsBefore = confirmCalls.length;
+    await submitDraftForm("#personaDraftPublishForm");
+    assert.equal(
+      publishPostCount(),
+      publishPostsBefore,
+      `invalid expectedDraftRev ${invalid} must not POST publish`,
+    );
+    assert.equal(
+      confirmCalls.length,
+      publishConfirmsBefore,
+      `invalid expectedDraftRev ${invalid} must not ask for confirmation`,
+    );
+    assert.match(
+      publishErrorNode.textContent,
+      /expectedDraftRev 必须是正整数/,
+      "invalid expectedDraftRev must show a readable validation error",
+    );
+    assert.equal(publishErrorNode.hidden, false);
+    assert.equal(publishResultNode.hidden, true);
+    assert.equal(publishVersionNode.value, "2");
+    assert.equal(publishDraftRevNode.value, invalid);
+    assert.equal(publishDraftIdNode.value, "draft-1");
+  }
+  publishDraftRevNode.value = "4";
+
+  publishFailure = {
+    status: 400,
+    payload: {
+      ok: false,
+      code: "PUBLISH_INVALID",
+      message: "发布参数无效",
+    },
+  };
+  publishPostsBefore = publishPostCount();
+  publishConfirmsBefore = confirmCalls.length;
+  let publishReadsBefore = personaGetCount();
+  let publishDraftReadsBefore = draftDetailReadCount();
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(
+    publishPostCount(),
+    publishPostsBefore + 1,
+    "a valid publish form must POST once",
+  );
+  assert.equal(
+    confirmCalls.length,
+    publishConfirmsBefore + 1,
+    "publish must ask for confirmation before POST",
+  );
+  assert.match(confirmCalls.at(-1), /draftId=draft-1/);
+  assert.match(confirmCalls.at(-1), /expectedVersion=2/);
+  assert.match(confirmCalls.at(-1), /expectedDraftRev=4/);
+  assert.match(confirmCalls.at(-1), /发布会改变当前生效人格/);
+  assert.match(publishErrorNode.textContent, /发布参数无效/);
+  assert.match(publishErrorNode.textContent, /PUBLISH_INVALID/);
+  assert.equal(publishErrorNode.hidden, false);
+  assert.equal(publishResultNode.hidden, true);
+  assert.equal(publishSubmitNode.disabled, false);
+  assert.equal(publishVersionNode.value, "2");
+  assert.equal(publishDraftRevNode.value, "4");
+  assert.equal(publishDraftIdNode.value, "draft-1");
+  assert.equal(
+    personaGetCount(),
+    publishReadsBefore,
+    "400 publish failure must not refresh effective persona",
+  );
+  assert.equal(
+    draftDetailReadCount(),
+    publishDraftReadsBefore,
+    "400 publish failure must not refresh draft detail",
+  );
+  assert.doesNotMatch(listText("#personaDraftList"), /published/);
+  publishFailure = null;
+
+  publishVersionNode.value = "0";
+  publishDraftRevNode.value = "";
+  publishPostsBefore = publishPostCount();
+  publishConfirmsBefore = confirmCalls.length;
+  publishReadsBefore = personaGetCount();
+  publishDraftReadsBefore = draftDetailReadCount();
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(
+    publishPostCount(),
+    publishPostsBefore + 1,
+    "expectedVersion 0 is valid client input and must reach the server",
+  );
+  assert.equal(
+    confirmCalls.length,
+    publishConfirmsBefore + 1,
+    "expectedVersion 0 must confirm before POST",
+  );
+  assert.doesNotMatch(confirmCalls.at(-1), /expectedDraftRev=/);
+  const zeroVersionRequest = lastRequest(
+    (entry) =>
+      entry.method === "POST" && entry.url === "/api/console/persona",
+  );
+  assert.equal(zeroVersionRequest.url, "/api/console/persona");
+  assert.deepEqual(JSON.parse(zeroVersionRequest.body), {
+    draftId: "draft-1",
+    expectedVersion: 0,
+  });
+  assert.ok(
+    !Object.hasOwn(JSON.parse(zeroVersionRequest.body), "expectedDraftRev"),
+    "an empty expectedDraftRev must not be sent",
+  );
+  assert.ok(
+    !Object.hasOwn(JSON.parse(zeroVersionRequest.body), "access"),
+    "publish must not send access",
+  );
+  assert.match(publishErrorNode.textContent, /生效人格版本已变化/);
+  assert.match(publishErrorNode.textContent, /PERSONA_VERSION_CONFLICT/);
+  assert.match(publishErrorNode.textContent, /重新读取/);
+  assert.match(publishErrorNode.textContent, /不会自动覆盖或重试/);
+  assert.equal(publishErrorNode.hidden, false);
+  assert.equal(publishResultNode.hidden, true);
+  assert.equal(publishSubmitNode.disabled, false);
+  assert.equal(publishVersionNode.value, "0");
+  assert.equal(publishDraftRevNode.value, "");
+  assert.equal(publishDraftIdNode.value, "draft-1");
+  assert.equal(
+    personaGetCount(),
+    publishReadsBefore,
+    "409 publish failure must not refresh effective persona",
+  );
+  assert.equal(
+    draftDetailReadCount(),
+    publishDraftReadsBefore,
+    "409 publish failure must not refresh draft detail",
+  );
+  assert.doesNotMatch(listText("#personaDraftList"), /published/);
+
+  publishVersionNode.value = "2";
+  publishDraftRevNode.value = "5";
+  publishFailure = {
+    status: 409,
+    payload: {
+      ok: false,
+      code: "DRAFT_VERSION_CONFLICT",
+      message: "草稿版本已变化：期望 5，当前 4",
+    },
+  };
+  publishPostsBefore = publishPostCount();
+  publishConfirmsBefore = confirmCalls.length;
+  publishReadsBefore = personaGetCount();
+  publishDraftReadsBefore = draftDetailReadCount();
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(
+    publishPostCount(),
+    publishPostsBefore + 1,
+    "expectedDraftRev mismatch must reach the server and must not retry",
+  );
+  assert.equal(confirmCalls.length, publishConfirmsBefore + 1);
+  assert.match(publishErrorNode.textContent, /草稿版本已变化/);
+  assert.match(publishErrorNode.textContent, /DRAFT_VERSION_CONFLICT/);
+  assert.match(publishErrorNode.textContent, /不会自动覆盖或重试/);
+  assert.equal(publishErrorNode.hidden, false);
+  assert.equal(publishResultNode.hidden, true);
+  assert.equal(publishSubmitNode.disabled, false);
+  assert.equal(publishDraftIdNode.value, "draft-1");
+  assert.equal(publishVersionNode.value, "2");
+  assert.equal(publishDraftRevNode.value, "5");
+  assert.equal(
+    personaGetCount(),
+    publishReadsBefore,
+    "draft-version 409 must not refresh effective persona",
+  );
+  assert.equal(
+    draftDetailReadCount(),
+    publishDraftReadsBefore,
+    "draft-version 409 must not refresh draft detail",
+  );
+  assert.doesNotMatch(listText("#personaDraftList"), /published/);
+  publishFailure = null;
+
+  publishVersionNode.value = "2";
+  publishDraftRevNode.value = "4";
+  publishFailure = {
+    status: 503,
+    payload: {
+      ok: false,
+      code: "PERSONA_PUBLISH_UNAVAILABLE",
+      message: "人格发布暂不可用",
+    },
+  };
+  publishPostsBefore = publishPostCount();
+  publishConfirmsBefore = confirmCalls.length;
+  publishReadsBefore = personaGetCount();
+  publishDraftReadsBefore = draftDetailReadCount();
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(
+    publishPostCount(),
+    publishPostsBefore + 1,
+    "503 test must POST publish once without retrying",
+  );
+  assert.equal(confirmCalls.length, publishConfirmsBefore + 1);
+  assert.match(publishErrorNode.textContent, /人格发布暂不可用/);
+  assert.match(publishErrorNode.textContent, /PERSONA_PUBLISH_UNAVAILABLE/);
+  assert.equal(publishErrorNode.hidden, false);
+  assert.equal(publishResultNode.hidden, true);
+  assert.equal(publishSubmitNode.disabled, false);
+  assert.equal(publishVersionNode.value, "2");
+  assert.equal(publishDraftRevNode.value, "4");
+  assert.equal(publishDraftIdNode.value, "draft-1");
+  assert.equal(
+    personaGetCount(),
+    publishReadsBefore,
+    "503 publish failure must not refresh effective persona",
+  );
+  assert.equal(
+    draftDetailReadCount(),
+    publishDraftReadsBefore,
+    "503 publish failure must not refresh draft detail",
+  );
+  assert.doesNotMatch(listText("#personaDraftList"), /published/);
+  publishFailure = null;
+
+  publishFailure = { network: true };
+  publishPostsBefore = publishPostCount();
+  publishConfirmsBefore = confirmCalls.length;
+  publishReadsBefore = personaGetCount();
+  publishDraftReadsBefore = draftDetailReadCount();
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(
+    publishPostCount(),
+    publishPostsBefore + 1,
+    "network failure must POST once without automatic retry",
+  );
+  assert.equal(confirmCalls.length, publishConfirmsBefore + 1);
+  assert.match(publishErrorNode.textContent, /无法连接本地控制台/);
+  assert.match(publishErrorNode.textContent, /NETWORK_ERROR/);
+  assert.equal(publishErrorNode.hidden, false);
+  assert.equal(publishResultNode.hidden, true);
+  assert.equal(publishSubmitNode.disabled, false);
+  assert.equal(publishVersionNode.value, "2");
+  assert.equal(publishDraftRevNode.value, "4");
+  assert.equal(publishDraftIdNode.value, "draft-1");
+  assert.equal(personaGetCount(), publishReadsBefore);
+  assert.equal(draftDetailReadCount(), publishDraftReadsBefore);
+  assert.doesNotMatch(listText("#personaDraftList"), /published/);
+  publishFailure = null;
+
+  confirmResult = false;
+  publishPostsBefore = publishPostCount();
+  publishConfirmsBefore = confirmCalls.length;
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(confirmCalls.length, publishConfirmsBefore + 1);
+  assert.equal(
+    publishPostCount(),
+    publishPostsBefore,
+    "a canceled publish confirmation must not POST",
+  );
+  assert.match(publishResultNode.textContent, /已取消发布，未发送请求/);
+  assert.equal(publishErrorNode.hidden, true);
+  assert.equal(publishVersionNode.value, "2");
+  assert.equal(publishDraftRevNode.value, "4");
+  assert.equal(publishDraftIdNode.value, "draft-1");
+  confirmResult = true;
+
+  publishReadsBefore = personaGetCount();
+  publishDraftReadsBefore = draftDetailReadCount();
+  let releasePublishGate;
+  publishGate = new Promise((resolve) => {
+    releasePublishGate = resolve;
+  });
+  publishPostsBefore = publishPostCount();
+  publishConfirmsBefore = confirmCalls.length;
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(publishPostCount(), publishPostsBefore + 1, "publish must POST once");
+  assert.equal(confirmCalls.length, publishConfirmsBefore + 1);
+  assert.equal(
+    publishSubmitNode.disabled,
+    true,
+    "publish must disable its submit button while busy",
+  );
+  const publishConfirmsWhileBusy = confirmCalls.length;
+  await submitDraftForm("#personaDraftPublishForm");
+  assert.equal(
+    publishPostCount(),
+    publishPostsBefore + 1,
+    "a duplicate publish submit while busy must not POST again",
+  );
+  assert.equal(
+    confirmCalls.length,
+    publishConfirmsWhileBusy,
+    "a duplicate publish submit while busy must not confirm again",
+  );
+  releasePublishGate();
+  publishGate = null;
+  await tick(240);
+  assert.equal(
+    publishSubmitNode.disabled,
+    false,
+    "publish must re-enable its submit button after completion",
+  );
+  const publishRequest = lastRequest(
+    (entry) =>
+      entry.method === "POST" && entry.url === "/api/console/persona",
+  );
+  assert.equal(publishRequest.url, "/api/console/persona");
+  const publishBody = JSON.parse(publishRequest.body);
+  assert.deepEqual(publishBody, {
+    draftId: "draft-1",
+    expectedVersion: 2,
+    expectedDraftRev: 4,
+  });
+  assert.ok(!Object.hasOwn(publishBody, "access"));
+  assert.match(publishResultNode.textContent, /草稿已发布/);
+  assert.match(publishResultNode.textContent, /createdPersona=否/);
+  assert.match(publishResultNode.textContent, /personaId=fallback\/xi\.json/);
+  assert.match(publishResultNode.textContent, /packageRev=3/);
+  assert.match(publishResultNode.textContent, /previousVersion=2/);
+  assert.match(publishResultNode.textContent, /draftId=draft-1/);
+  assert.match(publishResultNode.textContent, /draftRev=4/);
+  assert.equal(publishResultNode.hidden, false);
+  assert.equal(publishErrorNode.hidden, true);
+  assert.equal(
+    personaGetCount(),
+    publishReadsBefore + 1,
+    "publish success must refresh the effective persona once",
+  );
+  assert.match(
+    flattenText(nodes.get("#personaEffectiveHost")),
+    /已发布·draft-1/,
+    "publish success must render the refreshed effective persona",
+  );
+  assert.ok(
+    draftDetailReadCount() > publishDraftReadsBefore,
+    "publish success must refresh the selected draft detail",
+  );
+  assert.match(listText("#personaDraftList"), /published/);
+  assert.match(listText("#personaDraftList"), /draftRev=4/);
+  assert.equal(publishDraftIdNode.value, "draft-1");
+  assert.equal(publishVersionNode.value, "2");
+  assert.equal(publishDraftRevNode.value, "4");
 
   // 7) A 403 profile write surfaces the readable token message and retains inputs.
   // This runs last because requestResponse clears the console token on 401/403.
@@ -1897,9 +2449,10 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   };
   const forbiddenPostsBefore = profilePostCount();
 
-  // A 403 clears the session token, so start the draft edit and profile write
-  // in the same turn while the token is still valid; both must fail cleanly.
-  assert.match(listText("#personaDraftList"), /approved/);
+  // A 403 clears the session token, so start the draft edit, publish, and
+  // profile write in the same turn while the token is still valid; all must
+  // fail cleanly.
+  assert.match(listText("#personaDraftList"), /published/);
   assert.match(listText("#personaDraftList"), /draftRev=4/);
   nodes.get("#personaDraftEditAction").value = "edit";
   nodes.get("#personaDraftEditPath").value = "core.tone";
@@ -1925,6 +2478,26 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     ?.listeners.get("submit")?.[0];
   assert.ok(forbiddenEditHandler, "#personaDraftEditForm must have a submit handler");
   forbiddenEditHandler({ preventDefault() {} });
+
+  publishFailure = {
+    status: 403,
+    payload: {
+      ok: false,
+      code: "FORBIDDEN_SCOPE",
+      message: "当前控制台令牌不具备该操作权限",
+    },
+  };
+  const forbiddenPublishPostsBefore = publishPostCount();
+  publishVersionNode.value = "2";
+  publishDraftRevNode.value = "4";
+  const forbiddenPublishHandler = nodes
+    .get("#personaDraftPublishForm")
+    ?.listeners.get("submit")?.[0];
+  assert.ok(
+    forbiddenPublishHandler,
+    "#personaDraftPublishForm must have a submit handler",
+  );
+  forbiddenPublishHandler({ preventDefault() {} });
 
   await submitProfileForm();
   assert.equal(profilePostCount(), forbiddenPostsBefore + 1, "403 test must issue a profile POST");
@@ -1955,6 +2528,30 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   );
 
   assert.equal(
+    publishPostCount(),
+    forbiddenPublishPostsBefore + 1,
+    "403 publish must issue one POST without automatic retry",
+  );
+  assert.match(
+    publishErrorNode.textContent,
+    /控制台 token 已过期或无效/,
+  );
+  assert.match(publishErrorNode.textContent, /FORBIDDEN_SCOPE/);
+  assert.equal(publishErrorNode.hidden, false);
+  assert.equal(publishResultNode.hidden, true);
+  assert.equal(publishSubmitNode.disabled, false);
+  assert.equal(publishDraftIdNode.value, "draft-1");
+  assert.equal(publishVersionNode.value, "2");
+  assert.equal(publishDraftRevNode.value, "4");
+  assert.match(listText("#personaDraftList"), /published/);
+  assert.match(listText("#personaDraftList"), /draftRev=4/);
+  assert.equal(
+    publishPostCount(),
+    forbiddenPublishPostsBefore + 1,
+    "403 publish failure must not be retried automatically",
+  );
+
+  assert.equal(
     personaPatchCount(),
     forbiddenEditPatchesBefore + 1,
     "403 draft edit must issue one PATCH",
@@ -1971,7 +2568,7 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   assert.equal(nodes.get("#personaDraftEditValue").value, "保留的权限失败值");
   assert.equal(nodes.get("#personaDraftEditExpectedRev").value, "4");
   assert.match(nodes.get("#personaDraftDetailReason").textContent, /draft-1/);
-  assert.match(listText("#personaDraftList"), /approved/);
+  assert.match(listText("#personaDraftList"), /published/);
   assert.match(listText("#personaDraftList"), /draftRev=4/);
   assert.equal(
     requests.filter(
@@ -1983,4 +2580,5 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     "403 must preserve draft inputs and selection without an automatic refresh",
   );
   draftFailure = null;
+  publishFailure = null;
 });

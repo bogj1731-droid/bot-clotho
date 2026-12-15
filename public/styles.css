@@ -7657,6 +7657,11 @@ table {
   resize: vertical;
 }
 
+.persona-draft-form input[readonly] {
+  color: var(--ink-soft);
+  background: var(--surface-muted);
+}
+
 .persona-draft-pre {
   margin: 0 0 12px;
   padding: 12px;

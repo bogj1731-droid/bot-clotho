@@ -671,9 +671,9 @@
                 </details>
               </section>
               <details class="console-panel persona-draft-details" id="personaDraftPanel" hidden>
-                <summary>人格草稿（查看、创建、单条编辑与批准；不自动发布）</summary>
+                <summary>人格草稿（查看、创建、单条编辑、批准与人工发布）</summary>
                 <div class="persona-draft-body">
-                  <p class="field-note">这里只调用已有的人格草稿接口。读取列表、创建草稿、查看详情与素材、提交单条字段修改以及批准都在人工触发下进行；expectedRev 按列表中的 draftRev 手动填写，不会从旧视图自动补全。批准只是草稿批准，不等于 publish，也不会自动发布会话人格。</p>
+                  <p class="field-note">这里只调用已有的人格草稿与发布接口。读取列表、创建草稿、查看详情与素材、提交单条字段修改、批准以及发布都在人工触发下进行；expectedRev 与 expectedVersion 按当前显示手动填写，不会从旧视图自动补全。批准只是草稿批准，不等于 publish，也不会自动发布会话人格；发布只由下方表单人工确认后调用，并会改变当前生效人格。</p>
 
                   <div class="persona-draft-section">
                     <h4>草稿列表</h4>
@@ -777,6 +777,32 @@
                       <p class="profile-write-result" id="personaDraftApproveResult" role="status" hidden></p>
                       <div class="action-row">
                         <button class="primary-button" id="personaDraftApproveSubmit" type="submit">确认批准草稿</button>
+                      </div>
+                    </form>
+                  </div>
+
+                  <div class="persona-draft-section">
+                    <h4>发布已批准草稿</h4>
+                    <p class="field-note">仅发布上方当前选中的草稿，且该草稿须已批准。提交前会用确认框明确确认；发布会改变当前生效人格，请按当前生效版本手动填写 expectedVersion（新人格填 0），不会从旧视图自动补全。expectedDraftRev 可选，填写时必须与当前草稿 draftRev 一致，留空不发送。只调用现有 POST /api/console/persona，不发送 access，也不会自动触发发布。</p>
+                    <form id="personaDraftPublishForm" class="persona-draft-form" novalidate>
+                      <div class="persona-draft-grid">
+                        <label class="field" for="personaDraftPublishDraftId">
+                          <span>当前选中草稿 ID（只读）</span>
+                          <input id="personaDraftPublishDraftId" type="text" readonly autocomplete="off" placeholder="尚未选择草稿，请先在草稿列表选择" />
+                        </label>
+                        <label class="field" for="personaDraftPublishExpectedVersion">
+                          <span>expectedVersion（非负整数，必填）</span>
+                          <input id="personaDraftPublishExpectedVersion" type="text" inputmode="numeric" autocomplete="off" placeholder="新人格填 0；已有人格按当前生效版本手动填写" />
+                        </label>
+                        <label class="field" for="personaDraftPublishExpectedDraftRev">
+                          <span>expectedDraftRev（正整数，可选）</span>
+                          <input id="personaDraftPublishExpectedDraftRev" type="text" inputmode="numeric" autocomplete="off" placeholder="留空不发送；填写当前 draftRev" />
+                        </label>
+                      </div>
+                      <div class="inline-error" id="personaDraftPublishError" role="alert" hidden></div>
+                      <p class="profile-write-result" id="personaDraftPublishResult" role="status" hidden></p>
+                      <div class="action-row">
+                        <button class="primary-button" id="personaDraftPublishSubmit" type="submit">发布已批准草稿</button>
                       </div>
                     </form>
                   </div>

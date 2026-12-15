@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18 / T19 / T20 / T21）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18 / T19 / T20 / T21 / T22）
 
 本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
@@ -121,10 +121,20 @@
 - 测试：扩展 `test/console-ui-migration.test.js`（新增第 3 个顶层静态测试，保留原有顶层测试与断言），覆盖静态面板/必需控件/安全渲染、假 DOM 下列表、创建并刷新、详情/素材、PATCH 单条编辑、批准确认与取消、繁忙防重复、503/409/403 错误保留输入与选择、无自动 publish。验证：`node --check public/app.js` 通过（exit 0）；`node --test test/console-ui-migration.test.js test/stage8-ui.test.js` 共 18 项通过（18 pass / 0 fail / 0 skip，exit 0）。
 - 边界：仅改 `public/index.html`、`public/app.js`、`public/styles.css`、`test/console-ui-migration.test.js` 与本文件；未改 `src/`、服务端路由、权限 scope、其他测试/文档、`README.md`、`AGENTS.md` 或包/锁文件。未运行全量测试、`npm`、`git`，未启动真实服务、真实浏览器或访问网络，未读取真实数据/凭据；真实浏览器交互、可访问性/视觉实测、真实后端权限 token 与并发交互仍未验证。
 
+## T22：人格草稿发布前端切片
+
+- 入口：仅扩展现有 `#personaDraftPanel`，新增最小“发布已批准草稿”表单 `#personaDraftPublishForm`；仍无新路由/导航/页面/后端 API，批准仍绝不自动发布。
+- 字段与校验：只读 `#personaDraftPublishDraftId` 显示当前选中草稿，未选择草稿时提示先选草稿并阻止请求；`expectedVersion` 必填且必须由用户手动填非负安全整数（新人格填 0，已有人格按当前生效版本），不预填、不猜测；`expectedDraftRev` 可选，仅填写时校验为正安全整数并随请求发送。客户端校验失败显示可读错误、不发请求、不弹确认。
+- 确认与请求：提交前调用 `window.confirm`，明确列出 draftId、expectedVersion、发布会改变当前生效人格（填写 expectedDraftRev 时一并列出）；取消时不发请求并保留输入。确认后仅复用现有 `POST /api/console/persona`，body 恰为 `{draftId, expectedVersion}`，仅在填写 `expectedDraftRev` 时附带该字段；不发送空值或 `access`。发布中禁用提交按钮并忽略重复提交。
+- 成功与失败：成功显示纯文本安全摘要（`createdPersona`/`personaId`/`packageRev`/`previousVersion`/`draftId`/`draftRev` 等），随后调用现有 `loadPersonaEffective` 刷新当前生效人格，再刷新草稿列表并重选当前草稿详情。400/409/403/503 与网络失败保留全部输入和当前选择，显示可读 code/message，不自动重试/覆盖/发布；403 沿用现有 token 失效提示。批准只刷新草稿，仍不调用 publish。
+- 安全与样式：所有动态内容沿用现有安全文本 helper/`textContent` 渲染，不引入 `innerHTML` 动态拼接、依赖、字体或 CDN；`public/styles.css` 仅追加只读输入的最小样式。
+- 测试：扩展 `test/console-ui-migration.test.js`（保留原顶层测试与既有断言），覆盖静态只读与安全渲染、未选择草稿、expectedVersion/expectedDraftRev 校验、取消不请求、确认文案与请求路径/body（含 expectedVersion 0 与省略 expectedDraftRev）、发布中防重入、成功摘要与刷新、400/409/403/503/网络失败保留输入且不假成功（含生效人格版本冲突与 expectedDraftRev 草稿版本冲突两种 409）、批准不自动 publish。验证：`node --check public/app.js` exit 0；`node --test test/console-ui-migration.test.js test/stage8-ui.test.js` 18 项通过（18 pass / 0 fail / 0 skip，exit 0）。仅假 DOM/假 fetch/本机 Node；未运行全量、`npm`、`git`，未启动真实服务/浏览器/网络，未读取真实数据/凭据。另记录一次在错误工作目录执行 `node --check public/app.js` 的 `MODULE_NOT_FOUND`（exit 1），随后在仓库根按批准命令复跑通过。
+- 边界：仅改 `public/index.html`、`public/app.js`、`public/styles.css`、`test/console-ui-migration.test.js`、本文件与 T22 产物；未改 `src/`、服务端、其他测试/文档、`README.md`、`AGENTS.md` 或包/锁文件。真实浏览器交互、可访问性/视觉、真实后端权限 token 与并发发布行为仍未验证。
+
 ## 边界与未覆盖
 
-- T14 已修改 `public/` 前端页面与客户端操作，T19 已增加四个已知扩展的启停按钮，T20 已补画像写入表单，T21 已补人格草稿最小前端面板（见上节）；T17 新增人格草稿 API、T18 新增扩展启停 API，T21 现已提供对应草稿前端入口。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
-- 仍未实现人格草稿的版本回滚/历史/导出/复制等更广管理能力、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18/T19/T20/T21 范围内。
+- T14 已修改 `public/` 前端页面与客户端操作，T19 已增加四个已知扩展的启停按钮，T20 已补画像写入表单，T21 已补人格草稿最小前端面板，T22 已补批准草稿的手动发布表单（见上节）；T17 新增人格草稿 API、T18 新增扩展启停 API，T21/T22 现已提供对应草稿前端入口。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
+- 仍未实现人格草稿的版本回滚/历史/导出/复制等更广管理能力、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18/T19/T20/T21/T22 范围内。
 - 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门（`/api/pause` 已要求 `expectedVersion` CAS），尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
 - T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。
