@@ -182,6 +182,113 @@ test("profile read/write panel and read-only candidate panel live in existing ro
   assert.ok(html.indexOf('id="profilePanel"') < maintenanceIndex);
 });
 
+test("persona draft panel is collapsed by default in the robot persona page and uses only existing draft APIs", () => {
+  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
+  for (const id of [
+    "personaDraftPanel",
+    "personaDraftFilter",
+    "personaDraftLoadButton",
+    "personaDraftListError",
+    "personaDraftListReason",
+    "personaDraftList",
+    "personaDraftCreateForm",
+    "personaDraftCreateId",
+    "personaDraftCreatePersonaId",
+    "personaDraftCreateMaterials",
+    "personaDraftCreateError",
+    "personaDraftCreateResult",
+    "personaDraftCreateSubmit",
+    "personaDraftFields",
+    "personaDraftDetailError",
+    "personaDraftDetailReason",
+    "personaDraftMaterialsError",
+    "personaDraftMaterials",
+    "personaDraftEditForm",
+    "personaDraftEditPath",
+    "personaDraftEditAction",
+    "personaDraftEditValue",
+    "personaDraftEditExpectedRev",
+    "personaDraftEditError",
+    "personaDraftEditResult",
+    "personaDraftEditSubmit",
+    "personaDraftApproveForm",
+    "personaDraftApproveExpectedRev",
+    "personaDraftApproveNote",
+    "personaDraftApproveError",
+    "personaDraftApproveResult",
+    "personaDraftApproveSubmit",
+  ]) {
+    assert.ok(ids.has(id), `index.html must contain #${id}`);
+  }
+  const panelTag = html.match(/<details[^>]*id="personaDraftPanel"[^>]*>/);
+  assert.ok(panelTag, "persona draft panel must be a details element");
+  assert.ok(!/\sopen(?:\s|=|>)/.test(panelTag[0]), "persona draft panel must be collapsed by default");
+  const robotIndex = html.indexOf('id="view-robot"');
+  const maintenanceIndex = html.indexOf('id="view-maintenance"');
+  const draftPanelIndex = html.indexOf('id="personaDraftPanel"');
+  assert.ok(draftPanelIndex > robotIndex, "persona draft panel must stay in the existing robot view");
+  assert.ok(draftPanelIndex < maintenanceIndex, "persona draft panel must not create a new view");
+  assert.ok(
+    html.indexOf('id="profilePanel"') < draftPanelIndex,
+    "persona draft panel must live alongside the existing persona/profile page",
+  );
+  const draftPanel = sliceBetween(html, 'id="personaDraftPanel"', "</details>");
+  assert.ok(
+    !/<button[^>]*>\s*(?:发布|删除)/.test(draftPanel),
+    "persona draft panel must not expose publish or delete buttons",
+  );
+  for (const label of [
+    "personaDraftFilter",
+    "personaDraftCreateId",
+    "personaDraftCreatePersonaId",
+    "personaDraftCreateMaterials",
+    "personaDraftEditPath",
+    "personaDraftEditAction",
+    "personaDraftEditValue",
+    "personaDraftEditExpectedRev",
+    "personaDraftApproveExpectedRev",
+    "personaDraftApproveNote",
+  ]) {
+    assert.match(draftPanel, new RegExp(`<label[^>]*for="${label}"`), `persona draft panel must label ${label}`);
+  }
+  for (const action of ["accept", "reject", "unknown", "edit"]) {
+    assert.match(
+      draftPanel,
+      new RegExp(`<option value="${action}"`),
+      `persona draft edit form must offer ${action}`,
+    );
+  }
+  for (const id of ["personaDraftEditExpectedRev", "personaDraftApproveExpectedRev"]) {
+    const input = draftPanel.match(new RegExp(`<input[^>]*id="${id}"[^>]*>`));
+    assert.ok(input, `${id} must be rendered as an explicit input`);
+    assert.ok(!/\bvalue=/.test(input[0]), `${id} must not be pre-filled from a previous view`);
+  }
+  const draftSource = sliceBetween(
+    app,
+    "const PERSONA_DRAFT_EDIT_ACTIONS",
+    "function candidateLabel",
+  );
+  for (const endpoint of [
+    "/api/console/persona/drafts",
+    "/api/console/persona/drafts/${encodeURIComponent(built.draftId)}",
+    "/approve",
+    "/materials",
+  ]) {
+    assert.ok(draftSource.includes(endpoint), `persona draft UI must use ${endpoint}`);
+  }
+  assert.match(draftSource, /method: "POST"/, "persona draft create/approve must POST");
+  assert.match(draftSource, /method: "PATCH"/, "persona draft edit must PATCH");
+  assert.match(draftSource, /window\.confirm/, "persona draft approval must confirm first");
+  assert.match(
+    draftSource,
+    /不会自动发布会话人格/,
+    "persona draft UI must state approval does not publish",
+  );
+  assert.ok(!draftSource.includes("/publish"), "persona draft UI must not call a publish endpoint");
+  assert.ok(!draftSource.includes("innerHTML"), "persona draft UI must not use innerHTML");
+  assert.match(draftSource, /personaDraftFailureText/, "draft UI must handle structured API errors");
+});
+
 function makeStubNode() {
   const listeners = new Map();
   const attributes = new Map();
@@ -394,6 +501,35 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
       ],
     },
   };
+  let personaDraftItems = [
+    {
+      id: "draft-1",
+      personaId: "fallback/xi.json",
+      baseRev: 2,
+      draftRev: 1,
+      state: "draft",
+      packageId: "fallback/xi.json",
+      fields: [
+        { path: "core.name", value: "汐", origin: "package", decision: "pending" },
+        { path: "core.tone", value: { style: "温和" }, origin: "package", decision: "pending" },
+      ],
+      materialsRef: [{ id: "draft-1-m1", kind: "text" }],
+      createdAt: "2026-12-15T11:00:00.000Z",
+      updatedAt: "2026-12-15T11:00:00.000Z",
+    },
+  ];
+  const personaDraftMaterialItems = {
+    "draft-1": [
+      {
+        id: "draft-1-m1",
+        kind: "text",
+        content: "素材一\n<script>不应执行</script>",
+        createdAt: "2026-12-15T11:01:00.000Z",
+      },
+    ],
+  };
+  let draftFailure = null;
+  let draftGate = null;
   const storage = {
     getItem(key) {
       return key === "clotho.console.token" ? "test-token" : null;
@@ -579,6 +715,166 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
       }
       return jsonResponse({ ok: true, ...states.extensions });
     }
+    if (target.startsWith("/api/console/persona/drafts")) {
+      const parsed = new URL(target, "http://127.0.0.1");
+      const suffix = parsed.pathname
+        .slice("/api/console/persona/drafts".length)
+        .split("/")
+        .filter(Boolean);
+      const op =
+        suffix.length === 0
+          ? method === "GET" ? "list" : "create"
+          : suffix.length === 1
+            ? method === "PATCH" ? "edit" : "detail"
+            : suffix[1] === "materials" ? "materials" : "approve";
+      const draftId = suffix[0] ? decodeURIComponent(suffix[0]) : "";
+      const draft = personaDraftItems.find((item) => item.id === draftId);
+      if (draftGate && draftGate.op === op) await draftGate.promise;
+      if (draftFailure && draftFailure.op === op) {
+        if (draftFailure.network) throw new TypeError("Failed to fetch");
+        return jsonResponse(draftFailure.payload, draftFailure.status);
+      }
+      if (op === "list") {
+        const personaId = parsed.searchParams.get("personaId");
+        return jsonResponse({
+          ok: true,
+          value: personaDraftItems
+            .filter((item) => !personaId || item.personaId === personaId)
+            .map((item) => ({
+              id: item.id,
+              personaId: item.personaId,
+              baseRev: item.baseRev,
+              draftRev: item.draftRev,
+              state: item.state,
+              createdAt: item.createdAt,
+              updatedAt: item.updatedAt,
+            })),
+        });
+      }
+      if (op === "create") {
+        const body = JSON.parse(init.body);
+        const id = body.id ?? "draft-2";
+        if (personaDraftItems.some((item) => item.id === id)) {
+          return jsonResponse(
+            { ok: false, code: "DRAFT_DUPLICATE", message: "草稿已存在" },
+            409,
+          );
+        }
+        const materials = Array.isArray(body.materials) ? body.materials : [];
+        if (materials.some((entry) => typeof entry !== "string" || !entry.trim())) {
+          return jsonResponse(
+            { ok: false, code: "DRAFT_INVALID", message: "素材文本无效" },
+            400,
+          );
+        }
+        const created = {
+          id,
+          personaId: body.personaId ?? "fallback/xi.json",
+          baseRev: 1,
+          draftRev: 1,
+          state: "draft",
+          packageId: body.personaId ?? "fallback/xi.json",
+          fields: [],
+          materialsRef: materials.map((_, index) => ({
+            id: `${id}-m${index + 1}`,
+            kind: "text",
+          })),
+          createdAt: "2026-12-15T12:30:00.000Z",
+          updatedAt: "2026-12-15T12:30:00.000Z",
+        };
+        personaDraftItems.push(created);
+        personaDraftMaterialItems[id] = materials.map((content, index) => ({
+          id: `${id}-m${index + 1}`,
+          kind: "text",
+          content,
+          createdAt: "2026-12-15T12:30:01.000Z",
+        }));
+        return jsonResponse({ ok: true, ...created });
+      }
+      if (!draft) {
+        return jsonResponse(
+          { ok: false, code: "DRAFT_NOT_FOUND", message: "草稿不存在" },
+          404,
+        );
+      }
+      if (op === "detail") return jsonResponse({ ok: true, ...draft });
+      if (op === "materials") {
+        return jsonResponse({
+          ok: true,
+          value: personaDraftMaterialItems[draft.id] ?? [],
+        });
+      }
+      if (op === "edit") {
+        const body = JSON.parse(init.body);
+        if (body.expectedRev !== draft.draftRev) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "DRAFT_VERSION_CONFLICT",
+              message: `草稿版本已变化：期望 ${body.expectedRev}，当前 ${draft.draftRev}`,
+            },
+            409,
+          );
+        }
+        const edits = Array.isArray(body.edits) ? body.edits : [];
+        for (const edit of edits) {
+          const field = draft.fields.find((item) => item.path === edit.path);
+          if (edit.action === "edit") {
+            if (!field) {
+              return jsonResponse(
+                { ok: false, code: "DRAFT_INVALID", message: "字段不存在" },
+                400,
+              );
+            }
+            field.value = edit.value;
+            field.decision = "edited";
+          } else if (["accept", "reject", "unknown"].includes(edit.action)) {
+            if (!field) {
+              return jsonResponse(
+                { ok: false, code: "DRAFT_INVALID", message: "字段不存在" },
+                400,
+              );
+            }
+            field.decision = edit.action;
+          } else {
+            return jsonResponse(
+              { ok: false, code: "DRAFT_INVALID", message: "未知 action" },
+              400,
+            );
+          }
+        }
+        draft.draftRev += 1;
+        draft.updatedAt = "2026-12-15T12:31:00.000Z";
+        return jsonResponse({ ok: true, ...draft });
+      }
+      if (op === "approve") {
+        const body = JSON.parse(init.body);
+        if (body.expectedRev !== draft.draftRev) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "DRAFT_VERSION_CONFLICT",
+              message: `草稿版本已变化：期望 ${body.expectedRev}，当前 ${draft.draftRev}`,
+            },
+            409,
+          );
+        }
+        draft.state = "approved";
+        draft.draftRev += 1;
+        return jsonResponse({
+          ok: true,
+          draftId: draft.id,
+          draftRev: draft.draftRev,
+          state: draft.state,
+          contentHash: "hash-synthetic",
+          compiledPackage: { id: draft.packageId, fields: draft.fields },
+        });
+      }
+      return jsonResponse(
+        { ok: false, code: "DRAFT_INVALID", message: "unsupported" },
+        400,
+      );
+    }
     if (target === "/api/console") return jsonResponse(states.console);
     if (target === "/api/status") return jsonResponse(states.status);
     if (target === "/api/runtime") return jsonResponse(states.runtime);
@@ -648,6 +944,42 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
       if (!found && node.tagName === "ARTICLE" && flattenText(node).includes(needle)) found = node;
     });
     return found;
+  };
+  const submitDraftForm = async (selector) => {
+    const handler = nodes.get(selector)?.listeners.get("submit")?.[0];
+    assert.ok(handler, `${selector} must have a submit handler`);
+    handler({ preventDefault() {} });
+    await tick(80);
+  };
+  const clickDraftNode = async (node, label) => {
+    assert.ok(node, `${label} must exist`);
+    const handler = node.listeners?.get("click")?.[0];
+    assert.ok(handler, `${label} must have a click handler`);
+    handler();
+    await tick(80);
+  };
+  const draftSelectButton = (draftId) => {
+    let button = null;
+    walk(nodes.get("#personaDraftList"), (node) => {
+      if (
+        !button &&
+        node.tagName === "ARTICLE" &&
+        flattenText(node).includes(draftId)
+      ) {
+        walk(node, (child) => {
+          if (!button && child.tagName === "BUTTON") button = child;
+        });
+      }
+    });
+    return button;
+  };
+  const openDraftPanel = async () => {
+    const panel = nodes.get("#personaDraftPanel");
+    panel.open = true;
+    const handler = panel.listeners.get("toggle")?.[0];
+    assert.ok(handler, "personaDraftPanel must have a toggle handler");
+    handler();
+    await tick(100);
   };
 
   // 1) Persona route loads the unified persona snapshot and shows the empty read-only profile panel.
@@ -1192,6 +1524,367 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
   await tick();
   assert.ok(!requests.some((entry) => entry.url.startsWith("/api/memories")), "no legacy memory calls");
 
+  // 6b) Persona draft panel: default collapsed, manual read, detail/materials, create/edit/approve.
+  await fireRoute("#/robot/persona");
+  const draftPanel = nodes.get("#personaDraftPanel");
+  assert.equal(draftPanel.hidden, false, "persona draft panel must be visible on the persona page");
+  assert.ok(!draftPanel.open, "persona draft panel must start collapsed");
+  assert.ok(
+    !requests.some((entry) => entry.url.startsWith("/api/console/persona/drafts")),
+    "a collapsed panel must not request drafts automatically",
+  );
+  await openDraftPanel();
+  assert.equal(draftPanel.open, true);
+  const initialDraftList = lastRequest(
+    (entry) =>
+      entry.method === "GET" &&
+      entry.url === "/api/console/persona/drafts",
+  );
+  assert.ok(initialDraftList, "expanding the panel must GET the draft list");
+  assert.match(listText("#personaDraftList"), /draft-1/);
+  assert.match(listText("#personaDraftList"), /draftRev=1/);
+  assert.match(listText("#personaDraftList"), /fallback\/xi\.json/);
+  assert.doesNotMatch(
+    flattenText(nodes.get("#personaDraftFields")),
+    /core\.name/,
+    "list rendering must not fetch or show a draft detail",
+  );
+
+  nodes.get("#personaDraftFilter").value = "fallback/xi.json";
+  await click("#personaDraftLoadButton");
+  assert.equal(
+    lastRequest((entry) => entry.url.startsWith("/api/console/persona/drafts?")).url,
+    "/api/console/persona/drafts?personaId=fallback%2Fxi.json",
+  );
+  nodes.get("#personaDraftFilter").value = "";
+  await click("#personaDraftLoadButton");
+
+  await clickDraftNode(draftSelectButton("draft-1"), "draft-1 select button");
+  assert.ok(
+    lastRequest((entry) => entry.url === "/api/console/persona/drafts/draft-1"),
+    "selecting a draft must GET its detail",
+  );
+  assert.ok(
+    lastRequest((entry) => entry.url === "/api/console/persona/drafts/draft-1/materials"),
+    "selecting a draft must GET its materials",
+  );
+  assert.match(flattenText(nodes.get("#personaDraftFields")), /path=core\.name/);
+  assert.match(flattenText(nodes.get("#personaDraftFields")), /value=汐/);
+  assert.match(flattenText(nodes.get("#personaDraftFields")), /decision=pending/);
+  assert.match(flattenText(nodes.get("#personaDraftMaterials")), /draft-1-m1/);
+  assert.match(flattenText(nodes.get("#personaDraftMaterials")), /素材一/);
+  assert.match(
+    flattenText(nodes.get("#personaDraftMaterials")),
+    /<script>不应执行<\/script>/,
+    "material text must stay plain text",
+  );
+  assert.equal(nodes.get("#personaDraftDetailReason").textContent, "已选择草稿：draft-1");
+
+  draftFailure = {
+    op: "list",
+    status: 503,
+    payload: { ok: false, code: "DRAFT_UNAVAILABLE", message: "人格草稿服务不可用" },
+  };
+  await click("#personaDraftLoadButton");
+  assert.match(nodes.get("#personaDraftListError").textContent, /人格草稿服务不可用/);
+  assert.match(nodes.get("#personaDraftListError").textContent, /DRAFT_UNAVAILABLE/);
+  assert.equal(nodes.get("#personaDraftListError").hidden, false);
+  assert.match(
+    listText("#personaDraftList"),
+    /draft-1/,
+    "a failed refresh must keep prior draft rows",
+  );
+  draftFailure = null;
+
+  draftFailure = {
+    op: "materials",
+    status: 503,
+    payload: { ok: false, code: "DRAFT_MATERIALS_UNAVAILABLE", message: "草稿素材暂时不可用" },
+  };
+  await clickDraftNode(draftSelectButton("draft-1"), "draft-1 retry select button");
+  assert.match(nodes.get("#personaDraftMaterialsError").textContent, /草稿素材暂时不可用/);
+  assert.equal(nodes.get("#personaDraftMaterialsError").hidden, false);
+  assert.match(nodes.get("#personaDraftDetailReason").textContent, /draft-1/);
+  assert.match(
+    flattenText(nodes.get("#personaDraftFields")),
+    /path=core\.name/,
+    "detail must still load when only materials fail",
+  );
+  draftFailure = null;
+
+  const createCount = () =>
+    requests.filter(
+      (entry) =>
+        entry.url === "/api/console/persona/drafts" && entry.method === "POST",
+    ).length;
+  const personaPatchCount = () =>
+    requests.filter(
+      (entry) =>
+        entry.method === "PATCH" &&
+        entry.url.startsWith("/api/console/persona/drafts/"),
+    ).length;
+  const approveCount = () =>
+    requests.filter(
+      (entry) =>
+        entry.method === "POST" && entry.url.endsWith("/approve"),
+    ).length;
+
+  nodes.get("#personaDraftCreateId").value = "";
+  nodes.get("#personaDraftCreatePersonaId").value = "fallback/xi.json";
+  nodes.get("#personaDraftCreateMaterials").value = "素材甲\n\n 素材乙 \n";
+  let releaseCreateGate;
+  draftGate = {
+    op: "create",
+    promise: new Promise((resolve) => {
+      releaseCreateGate = resolve;
+    }),
+  };
+  const createsBefore = createCount();
+  await submitDraftForm("#personaDraftCreateForm");
+  assert.equal(createCount(), createsBefore + 1, "create must POST once");
+  assert.equal(nodes.get("#personaDraftCreateSubmit").disabled, true, "create must disable while busy");
+  await submitDraftForm("#personaDraftCreateForm");
+  assert.equal(
+    createCount(),
+    createsBefore + 1,
+    "a duplicate create submit while busy must not send another request",
+  );
+  releaseCreateGate();
+  draftGate = null;
+  await tick(160);
+  assert.equal(nodes.get("#personaDraftCreateSubmit").disabled, false, "create must re-enable after completion");
+  const createRequest = lastRequest(
+    (entry) => entry.url === "/api/console/persona/drafts" && entry.method === "POST",
+  );
+  assert.deepEqual(JSON.parse(createRequest.body), {
+    personaId: "fallback/xi.json",
+    materials: ["素材甲", "素材乙"],
+  });
+  assert.ok(!Object.hasOwn(JSON.parse(createRequest.body), "access"));
+  assert.equal(nodes.get("#personaDraftCreateId").value, "");
+  assert.equal(nodes.get("#personaDraftCreatePersonaId").value, "fallback/xi.json");
+  assert.equal(nodes.get("#personaDraftCreateMaterials").value, "素材甲\n\n 素材乙 \n");
+  assert.match(nodes.get("#personaDraftCreateResult").textContent, /id=draft-2/);
+  assert.match(nodes.get("#personaDraftDetailReason").textContent, /draft-2/);
+  assert.match(listText("#personaDraftList"), /draft-2/);
+  assert.match(flattenText(nodes.get("#personaDraftMaterials")), /素材甲/);
+  assert.match(flattenText(nodes.get("#personaDraftMaterials")), /素材乙/);
+
+  nodes.get("#personaDraftCreateId").value = "draft-bad";
+  nodes.get("#personaDraftCreatePersonaId").value = "fallback/xi.json";
+  nodes.get("#personaDraftCreateMaterials").value = "失败保留";
+  draftFailure = {
+    op: "create",
+    status: 400,
+    payload: { ok: false, code: "DRAFT_INVALID", message: "素材文本无效" },
+  };
+  let createsBeforeFailure = createCount();
+  await submitDraftForm("#personaDraftCreateForm");
+  assert.equal(createCount(), createsBeforeFailure + 1);
+  assert.match(nodes.get("#personaDraftCreateError").textContent, /素材文本无效/);
+  assert.match(nodes.get("#personaDraftCreateError").textContent, /DRAFT_INVALID/);
+  assert.equal(nodes.get("#personaDraftCreateResult").hidden, true);
+  assert.equal(nodes.get("#personaDraftCreateSubmit").disabled, false);
+  assert.equal(nodes.get("#personaDraftCreateId").value, "draft-bad");
+  assert.equal(nodes.get("#personaDraftCreatePersonaId").value, "fallback/xi.json");
+  assert.equal(nodes.get("#personaDraftCreateMaterials").value, "失败保留");
+  draftFailure = { op: "create", network: true };
+  createsBeforeFailure = createCount();
+  await submitDraftForm("#personaDraftCreateForm");
+  assert.equal(createCount(), createsBeforeFailure + 1);
+  assert.match(nodes.get("#personaDraftCreateError").textContent, /无法连接本地控制台/);
+  assert.match(nodes.get("#personaDraftCreateError").textContent, /NETWORK_ERROR/);
+  assert.equal(nodes.get("#personaDraftCreateId").value, "draft-bad");
+  assert.equal(nodes.get("#personaDraftCreateMaterials").value, "失败保留");
+  draftFailure = null;
+
+  await clickDraftNode(draftSelectButton("draft-1"), "draft-1 select button for editing");
+  nodes.get("#personaDraftEditPath").value = "core.name";
+  nodes.get("#personaDraftEditAction").value = "edit";
+  nodes.get("#personaDraftEditValue").value = "";
+  nodes.get("#personaDraftEditExpectedRev").value = "1";
+  let patchesBefore = personaPatchCount();
+  await submitDraftForm("#personaDraftEditForm");
+  assert.equal(personaPatchCount(), patchesBefore, "edit with an empty value must not PATCH");
+  assert.match(nodes.get("#personaDraftEditError").textContent, /value 必填/);
+  nodes.get("#personaDraftEditValue").value = "新名字";
+  for (const invalid of ["", "0", "-1", "abc", "1.5"]) {
+    nodes.get("#personaDraftEditExpectedRev").value = invalid;
+    await submitDraftForm("#personaDraftEditForm");
+    assert.equal(personaPatchCount(), patchesBefore, `invalid expectedRev ${invalid} must not PATCH`);
+    assert.match(nodes.get("#personaDraftEditError").textContent, /expectedRev 必须是正整数/);
+    assert.equal(nodes.get("#personaDraftEditValue").value, "新名字");
+    assert.equal(nodes.get("#personaDraftEditPath").value, "core.name");
+  }
+  nodes.get("#personaDraftEditExpectedRev").value = "1";
+  await submitDraftForm("#personaDraftEditForm");
+  assert.equal(personaPatchCount(), patchesBefore + 1, "edit must PATCH once");
+  const editRequest = lastRequest(
+    (entry) =>
+      entry.method === "PATCH" &&
+      entry.url.startsWith("/api/console/persona/drafts/"),
+  );
+  assert.equal(editRequest.url, "/api/console/persona/drafts/draft-1");
+  assert.deepEqual(JSON.parse(editRequest.body), {
+    expectedRev: 1,
+    edits: [{ path: "core.name", action: "edit", value: "新名字" }],
+  });
+  assert.match(nodes.get("#personaDraftEditResult").textContent, /draftRev=2/);
+  assert.match(flattenText(nodes.get("#personaDraftFields")), /value=新名字/);
+  assert.match(listText("#personaDraftList"), /draftRev=2/);
+  assert.equal(nodes.get("#personaDraftEditPath").value, "core.name");
+  assert.equal(nodes.get("#personaDraftEditValue").value, "新名字");
+  assert.equal(nodes.get("#personaDraftEditSubmit").disabled, false);
+
+  nodes.get("#personaDraftEditAction").value = "reject";
+  nodes.get("#personaDraftEditPath").value = "core.tone";
+  nodes.get("#personaDraftEditValue").value = "should-not-send";
+  nodes.get("#personaDraftEditExpectedRev").value = "2";
+  patchesBefore = personaPatchCount();
+  await submitDraftForm("#personaDraftEditForm");
+  assert.equal(personaPatchCount(), patchesBefore + 1, "reject must PATCH once");
+  const rejectRequest = lastRequest(
+    (entry) =>
+      entry.method === "PATCH" &&
+      entry.url.startsWith("/api/console/persona/drafts/"),
+  );
+  assert.deepEqual(JSON.parse(rejectRequest.body), {
+    expectedRev: 2,
+    edits: [{ path: "core.tone", action: "reject" }],
+  });
+  assert.ok(!Object.hasOwn(JSON.parse(rejectRequest.body).edits[0], "value"));
+  assert.match(nodes.get("#personaDraftEditResult").textContent, /draftRev=3/);
+  nodes.get("#personaDraftEditExpectedRev").value = "3";
+
+  draftFailure = {
+    op: "edit",
+    status: 409,
+    payload: {
+      ok: false,
+      code: "DRAFT_VERSION_CONFLICT",
+      message: "草稿版本已变化：期望 3，当前 3",
+    },
+  };
+  const editReadsBeforeConflict = requests.filter(
+    (entry) =>
+      entry.method === "GET" &&
+      entry.url === "/api/console/persona/drafts/draft-1",
+  ).length;
+  patchesBefore = personaPatchCount();
+  await submitDraftForm("#personaDraftEditForm");
+  assert.equal(personaPatchCount(), patchesBefore + 1);
+  assert.match(nodes.get("#personaDraftEditError").textContent, /草稿版本已变化/);
+  assert.match(nodes.get("#personaDraftEditError").textContent, /DRAFT_VERSION_CONFLICT/);
+  assert.match(nodes.get("#personaDraftEditError").textContent, /重新读取/);
+  assert.match(nodes.get("#personaDraftEditError").textContent, /不会自动覆盖或重试/);
+  assert.equal(nodes.get("#personaDraftEditResult").hidden, true);
+  assert.equal(nodes.get("#personaDraftEditSubmit").disabled, false);
+  assert.equal(nodes.get("#personaDraftEditPath").value, "core.tone");
+  assert.equal(nodes.get("#personaDraftEditAction").value, "reject");
+  assert.equal(nodes.get("#personaDraftEditExpectedRev").value, "3");
+  assert.equal(
+    requests.filter(
+      (entry) =>
+        entry.method === "GET" &&
+        entry.url === "/api/console/persona/drafts/draft-1",
+    ).length,
+    editReadsBeforeConflict,
+    "409 must preserve inputs and not auto-refresh or retry",
+  );
+  draftFailure = null;
+
+  nodes.get("#personaDraftApproveExpectedRev").value = "0";
+  nodes.get("#personaDraftApproveNote").value = "人工确认";
+  let approvesBefore = approveCount();
+  let confirmsBefore = confirmCalls.length;
+  await submitDraftForm("#personaDraftApproveForm");
+  assert.equal(approvesBefore, approveCount(), "invalid expectedRev must not POST approve");
+  assert.equal(confirmCalls.length, confirmsBefore, "invalid rev must not ask for confirmation");
+  assert.match(nodes.get("#personaDraftApproveError").textContent, /expectedRev 必须是正整数/);
+
+  nodes.get("#personaDraftApproveExpectedRev").value = "3";
+  draftFailure = {
+    op: "approve",
+    status: 503,
+    payload: { ok: false, code: "DRAFT_APPROVE_UNAVAILABLE", message: "批准服务暂不可用" },
+  };
+  confirmResult = true;
+  confirmsBefore = confirmCalls.length;
+  await submitDraftForm("#personaDraftApproveForm");
+  assert.equal(approveCount(), approvesBefore + 1, "503 test must POST approve once");
+  assert.equal(confirmCalls.length, confirmsBefore + 1, "approve must confirm before POST");
+  assert.match(confirmCalls.at(-1), /draft-1/);
+  assert.match(confirmCalls.at(-1), /publish/);
+  assert.match(nodes.get("#personaDraftApproveError").textContent, /批准服务暂不可用/);
+  assert.match(nodes.get("#personaDraftApproveError").textContent, /DRAFT_APPROVE_UNAVAILABLE/);
+  assert.equal(nodes.get("#personaDraftApproveError").hidden, false);
+  assert.equal(nodes.get("#personaDraftApproveResult").hidden, true);
+  assert.equal(nodes.get("#personaDraftApproveSubmit").disabled, false);
+  assert.equal(nodes.get("#personaDraftApproveExpectedRev").value, "3");
+  assert.equal(nodes.get("#personaDraftApproveNote").value, "人工确认");
+  assert.match(nodes.get("#personaDraftDetailReason").textContent, /draft-1/);
+  assert.match(listText("#personaDraftList"), /draftRev=3/);
+  assert.doesNotMatch(listText("#personaDraftList"), /approved/);
+  draftFailure = null;
+  approvesBefore = approveCount();
+
+  confirmResult = false;
+  const cancelsBefore = confirmCalls.length;
+  await submitDraftForm("#personaDraftApproveForm");
+  assert.equal(confirmCalls.length, cancelsBefore + 1);
+  assert.equal(approveCount(), approvesBefore, "canceled approval must not POST");
+  assert.match(nodes.get("#personaDraftApproveResult").textContent, /已取消批准，未发送请求/);
+  assert.equal(nodes.get("#personaDraftApproveError").hidden, true);
+  assert.equal(nodes.get("#personaDraftApproveExpectedRev").value, "3");
+  assert.equal(nodes.get("#personaDraftApproveNote").value, "人工确认");
+  confirmResult = true;
+
+  let releaseApproveGate;
+  draftGate = {
+    op: "approve",
+    promise: new Promise((resolve) => {
+      releaseApproveGate = resolve;
+    }),
+  };
+  await submitDraftForm("#personaDraftApproveForm");
+  assert.equal(approveCount(), approvesBefore + 1, "approve must POST once");
+  assert.equal(nodes.get("#personaDraftApproveSubmit").disabled, true, "approve must disable while busy");
+  const confirmsWhileBusy = confirmCalls.length;
+  await submitDraftForm("#personaDraftApproveForm");
+  assert.equal(
+    approveCount(),
+    approvesBefore + 1,
+    "a duplicate approve submit while busy must not send another request",
+  );
+  assert.equal(confirmCalls.length, confirmsWhileBusy, "busy approve must not ask to confirm again");
+  releaseApproveGate();
+  draftGate = null;
+  await tick(160);
+  assert.equal(nodes.get("#personaDraftApproveSubmit").disabled, false, "approve must re-enable after completion");
+  const approveRequest = lastRequest(
+    (entry) => entry.method === "POST" && entry.url.endsWith("/approve"),
+  );
+  assert.equal(approveRequest.url, "/api/console/persona/drafts/draft-1/approve");
+  assert.deepEqual(JSON.parse(approveRequest.body), {
+    expectedRev: 3,
+    note: "人工确认",
+  });
+  assert.match(nodes.get("#personaDraftApproveResult").textContent, /draftId=draft-1/);
+  assert.match(nodes.get("#personaDraftApproveResult").textContent, /draftRev=4/);
+  assert.match(nodes.get("#personaDraftApproveResult").textContent, /state=approved/);
+  assert.match(
+    nodes.get("#personaDraftApproveResult").textContent,
+    /不会自动发布会话人格/,
+  );
+  assert.match(listText("#personaDraftList"), /approved/);
+  assert.match(listText("#personaDraftList"), /draftRev=4/);
+  assert.equal(nodes.get("#personaDraftApproveExpectedRev").value, "3");
+  assert.equal(nodes.get("#personaDraftApproveNote").value, "人工确认");
+  assert.ok(
+    !requests.some((entry) => entry.url.includes("/publish")),
+    "persona draft UI must never call a publish endpoint",
+  );
+
   // 7) A 403 profile write surfaces the readable token message and retains inputs.
   // This runs last because requestResponse clears the console token on 401/403.
   await fireRoute("#/robot/persona");
@@ -1203,6 +1896,36 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     payload: { ok: false, error: "forbidden", code: "FORBIDDEN" },
   };
   const forbiddenPostsBefore = profilePostCount();
+
+  // A 403 clears the session token, so start the draft edit and profile write
+  // in the same turn while the token is still valid; both must fail cleanly.
+  assert.match(listText("#personaDraftList"), /approved/);
+  assert.match(listText("#personaDraftList"), /draftRev=4/);
+  nodes.get("#personaDraftEditAction").value = "edit";
+  nodes.get("#personaDraftEditPath").value = "core.tone";
+  nodes.get("#personaDraftEditValue").value = "保留的权限失败值";
+  nodes.get("#personaDraftEditExpectedRev").value = "4";
+  draftFailure = {
+    op: "edit",
+    status: 403,
+    payload: {
+      ok: false,
+      code: "FORBIDDEN_SCOPE",
+      message: "当前控制台令牌不具备该操作权限",
+    },
+  };
+  const forbiddenEditReadsBefore = requests.filter(
+    (entry) =>
+      entry.method === "GET" &&
+      entry.url === "/api/console/persona/drafts/draft-1",
+  ).length;
+  const forbiddenEditPatchesBefore = personaPatchCount();
+  const forbiddenEditHandler = nodes
+    .get("#personaDraftEditForm")
+    ?.listeners.get("submit")?.[0];
+  assert.ok(forbiddenEditHandler, "#personaDraftEditForm must have a submit handler");
+  forbiddenEditHandler({ preventDefault() {} });
+
   await submitProfileForm();
   assert.equal(profilePostCount(), forbiddenPostsBefore + 1, "403 test must issue a profile POST");
   assert.match(
@@ -1230,4 +1953,34 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
       ),
     "profile writes must use only POST /api/console/profiles",
   );
+
+  assert.equal(
+    personaPatchCount(),
+    forbiddenEditPatchesBefore + 1,
+    "403 draft edit must issue one PATCH",
+  );
+  assert.match(
+    nodes.get("#personaDraftEditError").textContent,
+    /控制台 token 已过期或无效/,
+  );
+  assert.match(nodes.get("#personaDraftEditError").textContent, /FORBIDDEN_SCOPE/);
+  assert.equal(nodes.get("#personaDraftEditResult").hidden, true);
+  assert.equal(nodes.get("#personaDraftEditSubmit").disabled, false);
+  assert.equal(nodes.get("#personaDraftEditAction").value, "edit");
+  assert.equal(nodes.get("#personaDraftEditPath").value, "core.tone");
+  assert.equal(nodes.get("#personaDraftEditValue").value, "保留的权限失败值");
+  assert.equal(nodes.get("#personaDraftEditExpectedRev").value, "4");
+  assert.match(nodes.get("#personaDraftDetailReason").textContent, /draft-1/);
+  assert.match(listText("#personaDraftList"), /approved/);
+  assert.match(listText("#personaDraftList"), /draftRev=4/);
+  assert.equal(
+    requests.filter(
+      (entry) =>
+        entry.method === "GET" &&
+        entry.url === "/api/console/persona/drafts/draft-1",
+    ).length,
+    forbiddenEditReadsBefore,
+    "403 must preserve draft inputs and selection without an automatic refresh",
+  );
+  draftFailure = null;
 });

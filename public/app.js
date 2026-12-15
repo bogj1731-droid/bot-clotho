@@ -464,6 +464,38 @@ const taskElements = {
   profileWriteError: document.querySelector("#profileWriteError"),
   profileWriteResult: document.querySelector("#profileWriteResult"),
   profileWriteSubmit: document.querySelector("#profileWriteSubmit"),
+  personaDraftPanel: document.querySelector("#personaDraftPanel"),
+  personaDraftFilter: document.querySelector("#personaDraftFilter"),
+  personaDraftLoadButton: document.querySelector("#personaDraftLoadButton"),
+  personaDraftListError: document.querySelector("#personaDraftListError"),
+  personaDraftListReason: document.querySelector("#personaDraftListReason"),
+  personaDraftList: document.querySelector("#personaDraftList"),
+  personaDraftCreateForm: document.querySelector("#personaDraftCreateForm"),
+  personaDraftCreateId: document.querySelector("#personaDraftCreateId"),
+  personaDraftCreatePersonaId: document.querySelector("#personaDraftCreatePersonaId"),
+  personaDraftCreateMaterials: document.querySelector("#personaDraftCreateMaterials"),
+  personaDraftCreateError: document.querySelector("#personaDraftCreateError"),
+  personaDraftCreateResult: document.querySelector("#personaDraftCreateResult"),
+  personaDraftCreateSubmit: document.querySelector("#personaDraftCreateSubmit"),
+  personaDraftDetailReason: document.querySelector("#personaDraftDetailReason"),
+  personaDraftDetailError: document.querySelector("#personaDraftDetailError"),
+  personaDraftFields: document.querySelector("#personaDraftFields"),
+  personaDraftMaterialsError: document.querySelector("#personaDraftMaterialsError"),
+  personaDraftMaterials: document.querySelector("#personaDraftMaterials"),
+  personaDraftEditForm: document.querySelector("#personaDraftEditForm"),
+  personaDraftEditPath: document.querySelector("#personaDraftEditPath"),
+  personaDraftEditAction: document.querySelector("#personaDraftEditAction"),
+  personaDraftEditValue: document.querySelector("#personaDraftEditValue"),
+  personaDraftEditExpectedRev: document.querySelector("#personaDraftEditExpectedRev"),
+  personaDraftEditError: document.querySelector("#personaDraftEditError"),
+  personaDraftEditResult: document.querySelector("#personaDraftEditResult"),
+  personaDraftEditSubmit: document.querySelector("#personaDraftEditSubmit"),
+  personaDraftApproveForm: document.querySelector("#personaDraftApproveForm"),
+  personaDraftApproveExpectedRev: document.querySelector("#personaDraftApproveExpectedRev"),
+  personaDraftApproveNote: document.querySelector("#personaDraftApproveNote"),
+  personaDraftApproveError: document.querySelector("#personaDraftApproveError"),
+  personaDraftApproveResult: document.querySelector("#personaDraftApproveResult"),
+  personaDraftApproveSubmit: document.querySelector("#personaDraftApproveSubmit"),
   candidateTasksPanel: document.querySelector("#candidateTasksPanel"),
   refreshCandidateTasksButton: document.querySelector("#refreshCandidateTasksButton"),
   candidateTasksError: document.querySelector("#candidateTasksError"),
@@ -646,6 +678,31 @@ const taskState = {
   personaEffective: { loading: false, seq: 0, payload: null, error: "" },
   profile: { loading: false, seq: 0, payload: null, error: "", subjectKey: "" },
   profileWrite: { busy: false, error: "", notice: "", action: "ingest" },
+  personaDrafts: {
+    listLoading: false,
+    listSeq: 0,
+    listLoaded: false,
+    listError: "",
+    items: [],
+    selectedId: "",
+    detailLoading: false,
+    detailSeq: 0,
+    detailError: "",
+    detail: null,
+    materialsLoading: false,
+    materialsSeq: 0,
+    materialsError: "",
+    materials: [],
+    createBusy: false,
+    createError: "",
+    createNotice: "",
+    editBusy: false,
+    editError: "",
+    editNotice: "",
+    approveBusy: false,
+    approveError: "",
+    approveNotice: "",
+  },
   candidateTasks: { loading: false, seq: 0, payload: null, error: "" },
   extensions: {
     loading: false,
@@ -6992,6 +7049,642 @@ async function submitProfileWrite() {
   }
 }
 
+const PERSONA_DRAFT_EDIT_ACTIONS = new Set(["accept", "reject", "unknown", "edit"]);
+
+function personaDraftText(value, fallback = "未返回") {
+  if (value === undefined || value === null || value === "") return fallback;
+  const text =
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+      ? String(value)
+      : summarizeValue(value, fallback);
+  return safeServerText(text, fallback);
+}
+
+function personaDraftErrorMessage(error) {
+  let message = getErrorMessage(error);
+  if (error instanceof ApiError && error.code) {
+    const code = safeServerText(error.code, "");
+    if (code && !message.includes(code)) message = `${message}（code=${code}）`;
+  }
+  return message;
+}
+
+function personaDraftFailureText(error) {
+  let message = personaDraftErrorMessage(error);
+  if (error instanceof ApiError && error.status === 409) {
+    message += "（已保留当前输入与选择；请重新读取当前草稿核对最新版本后再提交，不会自动覆盖或重试。）";
+  }
+  return message;
+}
+
+function personaDraftResponseObject(payload, label) {
+  if (!isPlainObject(payload)) {
+    throw new ApiError(`${label}返回格式无效。`, 502, "BAD_PAYLOAD");
+  }
+  if (payload.ok === false) {
+    const rawMessage = firstDefined(
+      payload.message,
+      typeof payload.error === "string" ? payload.error : "",
+      `${label}失败。`,
+    );
+    const code =
+      typeof payload.code === "string" && payload.code.trim()
+        ? payload.code
+        : "DRAFT_FAILED";
+    throw new ApiError(safeServerText(rawMessage, `${label}失败。`), 400, code);
+  }
+  if (payload.ok !== true) {
+    throw new ApiError(`${label}返回格式无效。`, 502, "BAD_PAYLOAD");
+  }
+  return payload;
+}
+
+function personaDraftObjectFromPayload(payload, label) {
+  const object = personaDraftResponseObject(payload, label);
+  if (
+    typeof object.id !== "string" ||
+    !object.id.trim() ||
+    !Number.isSafeInteger(object.draftRev) ||
+    object.draftRev < 1 ||
+    !Array.isArray(object.fields)
+  ) {
+    throw new ApiError(`${label}返回格式无效。`, 502, "BAD_PAYLOAD");
+  }
+  return object;
+}
+
+function personaDraftListFromPayload(payload) {
+  const object = personaDraftResponseObject(payload, "草稿列表");
+  if (!Array.isArray(object.value)) {
+    throw new ApiError("草稿列表返回格式无效。", 502, "BAD_PAYLOAD");
+  }
+  return object.value.filter(isPlainObject);
+}
+
+function personaDraftMaterialsFromPayload(payload) {
+  const object = personaDraftResponseObject(payload, "草稿素材");
+  if (!Array.isArray(object.value)) {
+    throw new ApiError("草稿素材返回格式无效。", 502, "BAD_PAYLOAD");
+  }
+  return object.value.filter(isPlainObject);
+}
+
+function personaDraftResultText(label, payload, note = "") {
+  const parts = [];
+  for (const key of ["id", "draftId", "draftRev", "state", "contentHash"]) {
+    const value = payload[key];
+    if (value === undefined || value === null || value === "") continue;
+    parts.push(`${key}=${personaDraftText(value)}`);
+  }
+  const summary = parts.length ? parts.join(" · ") : "服务端已返回成功";
+  return `${label}：${summary}。${note}`;
+}
+
+function parsePersonaDraftExpectedRev(input) {
+  const raw = String(input?.value ?? "").trim();
+  if (!/^\d+$/.test(raw)) {
+    return {
+      error: "expectedRev 必须是正整数；请重新读取草稿并按当前 draftRev 手动填写。",
+    };
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    return {
+      error: "expectedRev 必须是正整数；请重新读取草稿并按当前 draftRev 手动填写。",
+    };
+  }
+  return { value };
+}
+
+function setPersonaDraftResult(node, text) {
+  if (!node) return;
+  node.textContent = text;
+  node.hidden = !text;
+}
+
+function personaDraftDetailText(draft) {
+  const lines = [
+    `id=${personaDraftText(draft.id)}`,
+    `personaId=${personaDraftText(draft.personaId)}`,
+    `baseRev=${personaDraftText(draft.baseRev)}`,
+    `draftRev=${personaDraftText(draft.draftRev)}`,
+    `state=${personaDraftText(draft.state)}`,
+    `packageId=${personaDraftText(draft.packageId)}`,
+    `createdAt=${personaDraftText(draft.createdAt)}`,
+    `updatedAt=${personaDraftText(draft.updatedAt)}`,
+  ];
+  const fields = Array.isArray(draft.fields)
+    ? draft.fields.filter(isPlainObject)
+    : [];
+  lines.push(`fields=${fields.length}`);
+  if (!fields.length) {
+    lines.push("（该草稿没有字段）");
+    return lines.join("\n");
+  }
+  fields.forEach((field, index) => {
+    const parts = [];
+    const preferred = ["path", "value", "origin", "decision"];
+    for (const key of preferred) {
+      if (Object.prototype.hasOwnProperty.call(field, key)) {
+        parts.push(`${key}=${personaDraftText(field[key], "未返回")}`);
+      }
+    }
+    for (const key of Object.keys(field)) {
+      if (preferred.includes(key)) continue;
+      parts.push(`${key}=${personaDraftText(field[key], "未返回")}`);
+    }
+    lines.push(`[${index + 1}] ${parts.join(" · ")}`);
+  });
+  return lines.join("\n");
+}
+
+function renderPersonaDraftList() {
+  const snapshot = taskState.personaDrafts;
+  const listNode = taskElements.personaDraftList;
+  setInlineError(taskElements.personaDraftListError, snapshot.listError);
+  if (!listNode) return;
+  listNode.replaceChildren();
+  if (snapshot.listLoading) {
+    setNodeText(taskElements.personaDraftListReason, "正在读取草稿列表…");
+    listNode.append(
+      createEmptyState(
+        "正在读取人格草稿",
+        "列表只返回摘要，不包含草稿正文。",
+      ),
+    );
+    return;
+  }
+  if (snapshot.listError && !snapshot.listLoaded) {
+    setNodeText(taskElements.personaDraftListReason, "读取失败；未显示草稿列表。");
+    listNode.append(createEmptyState("无法读取人格草稿", snapshot.listError));
+    return;
+  }
+  if (!snapshot.listLoaded) {
+    setNodeText(taskElements.personaDraftListReason, "");
+    listNode.append(
+      createEmptyState(
+        "尚未读取人格草稿",
+        "展开本面板或点击“读取草稿列表”读取已有草稿；也可以在下方创建草稿。",
+      ),
+    );
+    return;
+  }
+  if (!snapshot.items.length) {
+    setNodeText(
+      taskElements.personaDraftListReason,
+      snapshot.listError ? "列表刷新失败，保留上一次成功结果（当前为空）。" : "当前没有人格草稿。",
+    );
+    listNode.append(
+      createEmptyState(
+        "没有草稿",
+        "可在下方创建草稿；创建不会自动发布。",
+      ),
+    );
+    return;
+  }
+  setNodeText(
+    taskElements.personaDraftListReason,
+    snapshot.listError
+      ? "列表刷新失败，以下为上一次成功读取的草稿。"
+      : snapshot.selectedId
+        ? `已选择草稿：${safeServerText(snapshot.selectedId)}`
+        : "",
+  );
+  for (const item of snapshot.items) {
+    const draftId =
+      typeof item.id === "string" && item.id.trim() ? item.id.trim() : "";
+    const entry = document.createElement("article");
+    entry.className = "console-item persona-draft-item";
+    const header = document.createElement("div");
+    header.className = "persona-draft-item-head";
+    const title = document.createElement("strong");
+    title.textContent = draftId ? safeServerText(draftId) : "（缺少草稿 ID）";
+    const badge = document.createElement("span");
+    badge.className = "persona-draft-badge";
+    badge.textContent = personaDraftText(item.state, "状态未返回");
+    header.append(title, badge);
+    entry.append(header);
+    const facts = document.createElement("p");
+    facts.className = "persona-draft-facts";
+    facts.textContent = [
+      `personaId=${personaDraftText(item.personaId)}`,
+      `baseRev=${personaDraftText(item.baseRev)}`,
+      `draftRev=${personaDraftText(item.draftRev)}`,
+      `updatedAt=${personaDraftText(item.updatedAt)}`,
+    ].join(" · ");
+    entry.append(facts);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary-button small-button";
+    button.textContent =
+      draftId && draftId === snapshot.selectedId
+        ? "已选中（重新读取）"
+        : "选择并读取详情/素材";
+    if (draftId) {
+      button.setAttribute(
+        "aria-label",
+        `选择草稿 ${safeServerText(draftId)} 并读取详情与素材`,
+      );
+      button.addEventListener("click", () => {
+        selectPersonaDraft(draftId);
+      });
+    } else {
+      button.disabled = true;
+      button.setAttribute("aria-disabled", "true");
+    }
+    entry.append(button);
+    listNode.append(entry);
+  }
+}
+
+function renderPersonaDraftDetail() {
+  const snapshot = taskState.personaDrafts;
+  setInlineError(taskElements.personaDraftDetailError, snapshot.detailError);
+  setInlineError(taskElements.personaDraftMaterialsError, snapshot.materialsError);
+  const selectedId = snapshot.selectedId;
+  setNodeText(
+    taskElements.personaDraftDetailReason,
+    selectedId ? `已选择草稿：${safeServerText(selectedId)}` : "",
+  );
+  const fieldsNode = taskElements.personaDraftFields;
+  if (fieldsNode) {
+    if (!selectedId) {
+      fieldsNode.textContent = "尚未选择草稿。请先从上方草稿列表选择。";
+    } else if (snapshot.detailLoading) {
+      fieldsNode.textContent = "正在读取草稿详情…";
+    } else if (snapshot.detailError) {
+      fieldsNode.textContent = "读取失败；未显示草稿详情。";
+    } else if (snapshot.detail) {
+      fieldsNode.textContent = personaDraftDetailText(snapshot.detail);
+    } else {
+      fieldsNode.textContent = "尚未读取草稿详情。";
+    }
+  }
+  const materialsNode = taskElements.personaDraftMaterials;
+  if (!materialsNode) return;
+  materialsNode.replaceChildren();
+  if (!selectedId) {
+    materialsNode.append(
+      createEmptyState("尚未选择草稿", "从上方草稿列表选择后，会读取详情与素材。"),
+    );
+    return;
+  }
+  if (snapshot.materialsLoading) {
+    materialsNode.append(
+      createEmptyState("正在读取草稿素材", "素材正文只按所选草稿读取。"),
+    );
+    return;
+  }
+  if (snapshot.materialsError) {
+    materialsNode.append(
+      createEmptyState("无法读取草稿素材", snapshot.materialsError),
+    );
+    return;
+  }
+  if (!snapshot.materials.length) {
+    materialsNode.append(
+      createEmptyState("暂无素材", "该草稿没有返回素材内容。"),
+    );
+    return;
+  }
+  for (const material of snapshot.materials) {
+    const entry = document.createElement("article");
+    entry.className = "console-item persona-draft-material";
+    const header = document.createElement("div");
+    header.className = "persona-draft-item-head";
+    const title = document.createElement("strong");
+    title.textContent = personaDraftText(material.id, "（素材缺少 ID）");
+    const kind = document.createElement("span");
+    kind.className = "persona-draft-badge";
+    kind.textContent = personaDraftText(material.kind, "kind 未返回");
+    header.append(title, kind);
+    entry.append(header);
+    const content = document.createElement("pre");
+    content.className = "persona-draft-material-content";
+    content.textContent = safeServerText(material.content, "（空素材）");
+    entry.append(content);
+    const createdAt = document.createElement("p");
+    createdAt.className = "persona-draft-facts";
+    createdAt.textContent = `createdAt=${personaDraftText(material.createdAt)}`;
+    entry.append(createdAt);
+    materialsNode.append(entry);
+  }
+}
+
+function renderPersonaDrafts() {
+  const snapshot = taskState.personaDrafts;
+  renderPersonaDraftList();
+  renderPersonaDraftDetail();
+  setInlineError(taskElements.personaDraftCreateError, snapshot.createError);
+  setPersonaDraftResult(taskElements.personaDraftCreateResult, snapshot.createNotice);
+  setBusy(taskElements.personaDraftCreateSubmit, snapshot.createBusy);
+  setInlineError(taskElements.personaDraftEditError, snapshot.editError);
+  setPersonaDraftResult(taskElements.personaDraftEditResult, snapshot.editNotice);
+  setBusy(taskElements.personaDraftEditSubmit, snapshot.editBusy);
+  setBusy(taskElements.personaDraftEditAction, snapshot.editBusy);
+  setInlineError(taskElements.personaDraftApproveError, snapshot.approveError);
+  setPersonaDraftResult(
+    taskElements.personaDraftApproveResult,
+    snapshot.approveNotice,
+  );
+  setBusy(taskElements.personaDraftApproveSubmit, snapshot.approveBusy);
+  setBusy(taskElements.personaDraftLoadButton, snapshot.listLoading);
+}
+
+async function loadPersonaDraftList() {
+  const snapshot = taskState.personaDrafts;
+  if (snapshot.listLoading) return;
+  const filter = String(taskElements.personaDraftFilter?.value ?? "").trim();
+  snapshot.listLoading = true;
+  snapshot.listError = "";
+  snapshot.listSeq += 1;
+  const seq = snapshot.listSeq;
+  renderPersonaDrafts();
+  try {
+    const path = filter
+      ? `/api/console/persona/drafts?personaId=${encodeURIComponent(filter)}`
+      : "/api/console/persona/drafts";
+    const response = await requestJson(path, { method: "GET" });
+    const items = personaDraftListFromPayload(response);
+    if (seq !== snapshot.listSeq) return;
+    snapshot.items = items;
+    snapshot.listLoaded = true;
+  } catch (error) {
+    if (seq !== snapshot.listSeq) return;
+    snapshot.listError = personaDraftErrorMessage(error);
+    if (!snapshot.listLoaded) snapshot.items = [];
+  } finally {
+    if (seq === snapshot.listSeq) {
+      snapshot.listLoading = false;
+      renderPersonaDrafts();
+    }
+  }
+}
+
+async function selectPersonaDraft(rawId) {
+  const snapshot = taskState.personaDrafts;
+  const draftId = String(rawId ?? "").trim();
+  if (!draftId) {
+    snapshot.detailError = "缺少草稿 ID，无法读取。";
+    renderPersonaDrafts();
+    return;
+  }
+  if (snapshot.selectedId !== draftId) {
+    snapshot.editError = "";
+    snapshot.editNotice = "";
+    snapshot.approveError = "";
+    snapshot.approveNotice = "";
+  }
+  snapshot.selectedId = draftId;
+  snapshot.detailLoading = true;
+  snapshot.detailError = "";
+  snapshot.detail = null;
+  snapshot.materialsLoading = true;
+  snapshot.materialsError = "";
+  snapshot.materials = [];
+  snapshot.detailSeq += 1;
+  snapshot.materialsSeq += 1;
+  const detailSeq = snapshot.detailSeq;
+  const materialsSeq = snapshot.materialsSeq;
+  renderPersonaDrafts();
+  const encodedId = encodeURIComponent(draftId);
+  await Promise.all([
+    (async () => {
+      try {
+        const response = await requestJson(
+          `/api/console/persona/drafts/${encodedId}`,
+          { method: "GET" },
+        );
+        const draft = personaDraftObjectFromPayload(response, "草稿详情");
+        if (detailSeq !== snapshot.detailSeq) return;
+        snapshot.detail = draft;
+      } catch (error) {
+        if (detailSeq !== snapshot.detailSeq) return;
+        snapshot.detail = null;
+        snapshot.detailError = personaDraftErrorMessage(error);
+      } finally {
+        if (detailSeq === snapshot.detailSeq) {
+          snapshot.detailLoading = false;
+          renderPersonaDrafts();
+        }
+      }
+    })(),
+    (async () => {
+      try {
+        const response = await requestJson(
+          `/api/console/persona/drafts/${encodedId}/materials`,
+          { method: "GET" },
+        );
+        const materials = personaDraftMaterialsFromPayload(response);
+        if (materialsSeq !== snapshot.materialsSeq) return;
+        snapshot.materials = materials;
+      } catch (error) {
+        if (materialsSeq !== snapshot.materialsSeq) return;
+        snapshot.materials = [];
+        snapshot.materialsError = personaDraftErrorMessage(error);
+      } finally {
+        if (materialsSeq === snapshot.materialsSeq) {
+          snapshot.materialsLoading = false;
+          renderPersonaDrafts();
+        }
+      }
+    })(),
+  ]);
+}
+
+async function submitPersonaDraftCreate() {
+  const snapshot = taskState.personaDrafts;
+  if (snapshot.createBusy) return;
+  const draftId = String(taskElements.personaDraftCreateId?.value ?? "").trim();
+  const personaId = String(
+    taskElements.personaDraftCreatePersonaId?.value ?? "",
+  ).trim();
+  const materials = String(
+    taskElements.personaDraftCreateMaterials?.value ?? "",
+  )
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const payload = {};
+  if (draftId) payload.id = draftId;
+  if (personaId) payload.personaId = personaId;
+  if (materials.length) payload.materials = materials;
+  snapshot.createBusy = true;
+  snapshot.createError = "";
+  snapshot.createNotice = "";
+  renderPersonaDrafts();
+  try {
+    const response = await requestJson("/api/console/persona/drafts", {
+      method: "POST",
+      body: payload,
+    });
+    const created = personaDraftObjectFromPayload(response, "创建草稿");
+    const newId = String(created.id).trim();
+    snapshot.createNotice = personaDraftResultText(
+      "草稿已创建",
+      created,
+      "创建不会自动发布。",
+    );
+    await loadPersonaDraftList();
+    await selectPersonaDraft(newId);
+  } catch (error) {
+    snapshot.createNotice = "";
+    snapshot.createError = personaDraftFailureText(error);
+  } finally {
+    snapshot.createBusy = false;
+    renderPersonaDrafts();
+  }
+}
+
+function buildPersonaDraftEditPayload() {
+  const snapshot = taskState.personaDrafts;
+  const draftId = String(snapshot.selectedId ?? "").trim();
+  if (!draftId) {
+    return { error: "请先从草稿列表选择要编辑的草稿。" };
+  }
+  const path = String(taskElements.personaDraftEditPath?.value ?? "").trim();
+  if (!path) return { error: "请填写要处理的字段 path。" };
+  const action = String(taskElements.personaDraftEditAction?.value ?? "").trim();
+  if (!PERSONA_DRAFT_EDIT_ACTIONS.has(action)) {
+    return {
+      error: "请选择有效的 action（accept / reject / unknown / edit）。",
+    };
+  }
+  const value = String(taskElements.personaDraftEditValue?.value ?? "");
+  if (action === "edit" && !value.trim()) {
+    return { error: "action 为 edit 时 value 必填。" };
+  }
+  const expectedRev = parsePersonaDraftExpectedRev(
+    taskElements.personaDraftEditExpectedRev,
+  );
+  if (expectedRev.error) return { error: expectedRev.error };
+  const edit = { path, action };
+  if (action === "edit") edit.value = value;
+  return {
+    draftId,
+    payload: { expectedRev: expectedRev.value, edits: [edit] },
+  };
+}
+
+async function submitPersonaDraftEdit() {
+  const snapshot = taskState.personaDrafts;
+  if (snapshot.editBusy) return;
+  const built = buildPersonaDraftEditPayload();
+  if (built.error) {
+    snapshot.editError = built.error;
+    snapshot.editNotice = "";
+    renderPersonaDrafts();
+    return;
+  }
+  snapshot.editBusy = true;
+  snapshot.editError = "";
+  snapshot.editNotice = "";
+  renderPersonaDrafts();
+  try {
+    const response = await requestJson(
+      `/api/console/persona/drafts/${encodeURIComponent(built.draftId)}`,
+      { method: "PATCH", body: built.payload },
+    );
+    const updated = personaDraftObjectFromPayload(response, "编辑草稿");
+    snapshot.editNotice = personaDraftResultText(
+      "单条编辑已提交",
+      updated,
+      "后续仍需人工批准；不会自动发布。",
+    );
+    await loadPersonaDraftList();
+    await selectPersonaDraft(built.draftId);
+  } catch (error) {
+    snapshot.editNotice = "";
+    snapshot.editError = personaDraftFailureText(error);
+  } finally {
+    snapshot.editBusy = false;
+    renderPersonaDrafts();
+  }
+}
+
+async function submitPersonaDraftApprove() {
+  const snapshot = taskState.personaDrafts;
+  if (snapshot.approveBusy) return;
+  const draftId = String(snapshot.selectedId ?? "").trim();
+  if (!draftId) {
+    snapshot.approveError = "请先从草稿列表选择要批准的草稿。";
+    snapshot.approveNotice = "";
+    renderPersonaDrafts();
+    return;
+  }
+  const expectedRev = parsePersonaDraftExpectedRev(
+    taskElements.personaDraftApproveExpectedRev,
+  );
+  if (expectedRev.error) {
+    snapshot.approveError = expectedRev.error;
+    snapshot.approveNotice = "";
+    renderPersonaDrafts();
+    return;
+  }
+  const note = String(taskElements.personaDraftApproveNote?.value ?? "").trim();
+  const payload = { expectedRev: expectedRev.value };
+  if (note) payload.note = note;
+  if (typeof window.confirm !== "function") {
+    snapshot.approveError = "当前环境无法显示确认对话框，未提交批准。";
+    snapshot.approveNotice = "";
+    renderPersonaDrafts();
+    return;
+  }
+  const confirmation = `确认批准人格草稿？draftId=${safeServerText(draftId)} · expectedRev=${expectedRev.value}。批准只是草稿批准，不等于 publish，不会自动发布会话人格。`;
+  let confirmed = false;
+  try {
+    confirmed = Boolean(window.confirm(confirmation));
+  } catch {
+    snapshot.approveError = "当前环境无法显示确认对话框，未提交批准。";
+    snapshot.approveNotice = "";
+    renderPersonaDrafts();
+    return;
+  }
+  if (!confirmed) {
+    snapshot.approveError = "";
+    snapshot.approveNotice = "已取消批准，未发送请求。";
+    renderPersonaDrafts();
+    return;
+  }
+  snapshot.approveBusy = true;
+  snapshot.approveError = "";
+  snapshot.approveNotice = "";
+  renderPersonaDrafts();
+  try {
+    const response = await requestJson(
+      `/api/console/persona/drafts/${encodeURIComponent(draftId)}/approve`,
+      { method: "POST", body: payload },
+    );
+    const result = personaDraftResponseObject(response, "批准草稿");
+    const resultId = firstDefined(result.id, result.draftId);
+    if (
+      typeof resultId !== "string" ||
+      !resultId.trim() ||
+      typeof result.state !== "string" ||
+      !result.state.trim() ||
+      !Number.isSafeInteger(result.draftRev) ||
+      result.draftRev < 1
+    ) {
+      throw new ApiError("批准草稿返回格式无效。", 502, "BAD_PAYLOAD");
+    }
+    snapshot.approveNotice = personaDraftResultText(
+      "草稿已批准",
+      result,
+      "批准不等于 publish，不会自动发布会话人格。",
+    );
+    await loadPersonaDraftList();
+    await selectPersonaDraft(draftId);
+  } catch (error) {
+    snapshot.approveNotice = "";
+    snapshot.approveError = personaDraftFailureText(error);
+  } finally {
+    snapshot.approveBusy = false;
+    renderPersonaDrafts();
+  }
+}
+
 function candidateLabel(candidate) {
   if (typeof candidate === "string" || typeof candidate === "number") {
     return safeServerText(candidate, "未返回候选");
@@ -7772,6 +8465,21 @@ function renderPurposePage(purpose) {
       renderProfileWrite();
     }
   }
+  if (taskElements.personaDraftPanel) {
+    taskElements.personaDraftPanel.hidden = safePurpose !== "persona";
+    if (safePurpose === "persona") {
+      renderPersonaDrafts();
+      const snapshot = taskState.personaDrafts;
+      if (
+        taskElements.personaDraftPanel.open &&
+        state.token &&
+        !snapshot.listLoaded &&
+        !snapshot.listLoading
+      ) {
+        loadPersonaDraftList();
+      }
+    }
+  }
   renderPurposeDraftBanner();
 }
 
@@ -8347,6 +9055,40 @@ function bindEvents() {
     taskElements.profileWriteForm.addEventListener("submit", (event) => {
       event.preventDefault();
       submitProfileWrite();
+    });
+  }
+  if (taskElements.personaDraftPanel) {
+    taskElements.personaDraftPanel.addEventListener("toggle", () => {
+      if (!taskElements.personaDraftPanel.open) return;
+      const snapshot = taskState.personaDrafts;
+      if (state.token && !snapshot.listLoaded && !snapshot.listLoading) {
+        loadPersonaDraftList();
+      } else {
+        renderPersonaDrafts();
+      }
+    });
+  }
+  if (taskElements.personaDraftLoadButton) {
+    taskElements.personaDraftLoadButton.addEventListener("click", () => {
+      loadPersonaDraftList();
+    });
+  }
+  if (taskElements.personaDraftCreateForm) {
+    taskElements.personaDraftCreateForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitPersonaDraftCreate();
+    });
+  }
+  if (taskElements.personaDraftEditForm) {
+    taskElements.personaDraftEditForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitPersonaDraftEdit();
+    });
+  }
+  if (taskElements.personaDraftApproveForm) {
+    taskElements.personaDraftApproveForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitPersonaDraftApprove();
     });
   }
 

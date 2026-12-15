@@ -670,6 +670,118 @@
                   </form>
                 </details>
               </section>
+              <details class="console-panel persona-draft-details" id="personaDraftPanel" hidden>
+                <summary>人格草稿（查看、创建、单条编辑与批准；不自动发布）</summary>
+                <div class="persona-draft-body">
+                  <p class="field-note">这里只调用已有的人格草稿接口。读取列表、创建草稿、查看详情与素材、提交单条字段修改以及批准都在人工触发下进行；expectedRev 按列表中的 draftRev 手动填写，不会从旧视图自动补全。批准只是草稿批准，不等于 publish，也不会自动发布会话人格。</p>
+
+                  <div class="persona-draft-section">
+                    <h4>草稿列表</h4>
+                    <div class="action-row">
+                      <label class="field" for="personaDraftFilter">
+                        <span>按 personaId 过滤（可选）</span>
+                        <input id="personaDraftFilter" type="text" autocomplete="off" placeholder="留空读取全部" />
+                      </label>
+                      <button class="secondary-button" id="personaDraftLoadButton" type="button">读取草稿列表</button>
+                    </div>
+                    <div class="inline-error" id="personaDraftListError" role="alert" hidden></div>
+                    <p class="panel-reason" id="personaDraftListReason"></p>
+                    <div class="object-list" id="personaDraftList"></div>
+                  </div>
+
+                  <div class="persona-draft-section">
+                    <h4>创建草稿</h4>
+                    <p class="field-note">草稿 ID 与 personaId 均可留空：ID 留空由服务端生成，personaId 为空时不发送；素材每非空行作为一条文本提交。不会发送 access 等服务端不应由前端控制的字段，创建后不会自动发布。</p>
+                    <form id="personaDraftCreateForm" class="persona-draft-form" novalidate>
+                      <div class="persona-draft-grid">
+                        <label class="field" for="personaDraftCreateId">
+                          <span>草稿 ID（可选）</span>
+                          <input id="personaDraftCreateId" type="text" autocomplete="off" placeholder="留空由服务端生成" />
+                        </label>
+                        <label class="field" for="personaDraftCreatePersonaId">
+                          <span>personaId（可选）</span>
+                          <input id="personaDraftCreatePersonaId" type="text" autocomplete="off" placeholder="例如 fallback/xi.json" />
+                        </label>
+                      </div>
+                      <label class="field" for="personaDraftCreateMaterials">
+                        <span>素材（可选，每非空行一条）</span>
+                        <textarea id="personaDraftCreateMaterials" rows="4" placeholder="每行一条素材文本"></textarea>
+                      </label>
+                      <div class="inline-error" id="personaDraftCreateError" role="alert" hidden></div>
+                      <p class="profile-write-result" id="personaDraftCreateResult" role="status" hidden></p>
+                      <div class="action-row">
+                        <button class="primary-button" id="personaDraftCreateSubmit" type="submit">创建草稿</button>
+                      </div>
+                    </form>
+                  </div>
+
+                  <div class="persona-draft-section">
+                    <h4>详情与素材（只读）</h4>
+                    <p class="panel-reason" id="personaDraftDetailReason"></p>
+                    <div class="inline-error" id="personaDraftDetailError" role="alert" hidden></div>
+                    <pre class="persona-draft-pre" id="personaDraftFields"></pre>
+                    <div class="inline-error" id="personaDraftMaterialsError" role="alert" hidden></div>
+                    <div class="object-list" id="personaDraftMaterials"></div>
+                  </div>
+
+                  <div class="persona-draft-section">
+                    <h4>单条字段编辑</h4>
+                    <p class="field-note">先在上方列表选择草稿，再填写要处理的字段。action 为 edit 时 value 必填；expectedRev 必须填写正整数（请按列表或详情显示的 draftRev 手动填写）。提交失败会保留已填内容；409 时请重新读取当前版本，不会自动覆盖或重试。</p>
+                    <form id="personaDraftEditForm" class="persona-draft-form" novalidate>
+                      <div class="persona-draft-grid">
+                        <label class="field" for="personaDraftEditPath">
+                          <span>path（必填）</span>
+                          <input id="personaDraftEditPath" type="text" autocomplete="off" placeholder="字段 path" />
+                        </label>
+                        <label class="field" for="personaDraftEditAction">
+                          <span>action（必填）</span>
+                          <select id="personaDraftEditAction" name="action">
+                            <option value="accept">accept · 接受</option>
+                            <option value="reject">reject · 拒绝</option>
+                            <option value="unknown">unknown · 保留未知</option>
+                            <option value="edit">edit · 修改 value</option>
+                          </select>
+                        </label>
+                        <label class="field" for="personaDraftEditExpectedRev">
+                          <span>expectedRev（正整数，必填）</span>
+                          <input id="personaDraftEditExpectedRev" type="text" inputmode="numeric" autocomplete="off" placeholder="按当前 draftRev 手动填写" />
+                        </label>
+                      </div>
+                      <label class="field" for="personaDraftEditValue">
+                        <span>value（action 为 edit 时必填）</span>
+                        <textarea id="personaDraftEditValue" rows="3" placeholder="仅 edit 时提交"></textarea>
+                      </label>
+                      <div class="inline-error" id="personaDraftEditError" role="alert" hidden></div>
+                      <p class="profile-write-result" id="personaDraftEditResult" role="status" hidden></p>
+                      <div class="action-row">
+                        <button class="primary-button" id="personaDraftEditSubmit" type="submit">提交单条编辑</button>
+                      </div>
+                    </form>
+                  </div>
+
+                  <div class="persona-draft-section">
+                    <h4>批准草稿</h4>
+                    <p class="field-note">提交前会用确认框再次确认。批准只是草稿批准，不等于 publish，也不会自动发布；请按当前 draftRev 手动填写 expectedRev。</p>
+                    <form id="personaDraftApproveForm" class="persona-draft-form" novalidate>
+                      <div class="persona-draft-grid">
+                        <label class="field" for="personaDraftApproveExpectedRev">
+                          <span>expectedRev（正整数，必填）</span>
+                          <input id="personaDraftApproveExpectedRev" type="text" inputmode="numeric" autocomplete="off" placeholder="按当前 draftRev 手动填写" />
+                        </label>
+                      </div>
+                      <label class="field" for="personaDraftApproveNote">
+                        <span>note（可选）</span>
+                        <textarea id="personaDraftApproveNote" rows="2" placeholder="批准备注"></textarea>
+                      </label>
+                      <div class="inline-error" id="personaDraftApproveError" role="alert" hidden></div>
+                      <p class="profile-write-result" id="personaDraftApproveResult" role="status" hidden></p>
+                      <div class="action-row">
+                        <button class="primary-button" id="personaDraftApproveSubmit" type="submit">确认批准草稿</button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              </details>
               <div data-compose="robot-header"></div>
               <div id="purposeSpaceHost" hidden></div>
               <div data-compose="purpose-config"></div>

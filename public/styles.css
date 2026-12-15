@@ -7601,3 +7601,116 @@ table {
   margin-top: 4px;
   overflow-wrap: anywhere;
 }
+
+/* Persona draft panel */
+.persona-draft-details {
+  margin-top: 16px;
+}
+
+.persona-draft-details > summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.persona-draft-details[open] > summary {
+  margin-bottom: 12px;
+}
+
+.persona-draft-body {
+  display: grid;
+  gap: 16px;
+}
+
+.persona-draft-section {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.persona-draft-section:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.persona-draft-section h4 {
+  margin: 0 0 8px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.persona-draft-form {
+  display: grid;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.persona-draft-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.persona-draft-form textarea {
+  min-height: 64px;
+  resize: vertical;
+}
+
+.persona-draft-pre {
+  margin: 0 0 12px;
+  padding: 12px;
+  max-height: 360px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink-soft);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.persona-draft-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.persona-draft-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  color: var(--ink-soft);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.persona-draft-facts {
+  margin: 6px 0 8px;
+  overflow-wrap: anywhere;
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.persona-draft-material-content {
+  margin: 8px 0;
+  padding: 10px 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink-soft);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+}

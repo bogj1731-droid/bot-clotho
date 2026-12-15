@@ -1,4 +1,4 @@
-# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18 / T19 / T20）
+# Clotho 11 — 控制台恢复/切换最小接线（T11 / T13 / T13-R2 / T14 / T15 / T16 / T17 / T18 / T19 / T20 / T21）
 
 本文件记录 `11-ConsoleRestore` 已落盘的前端/后端切片，不代表 11 阶段全量完成。
 
@@ -112,10 +112,19 @@
 - 测试：扩展 `test/console-ui-migration.test.js`（仍为 3 个顶层测试，原静态/假 DOM 断言未删除或削弱）：覆盖表单与 label/action 选项存在、`expectedRev` 无预填、字段随 action 显示隐藏、ingest/correct/forget 请求体与不传 access、缺失 fieldId/fieldKey 与非法 expectedRev 不发请求、confirm 取消/确认、繁忙禁用防重复、400/409/403/503 可读错误与输入保留、成功显示结果并刷新当前 subject。验证：`node --check public/app.js` 通过（exit 0）；`node --test test/console-ui-migration.test.js test/stage8-ui.test.js` 共 17 项通过（17 pass / 0 fail / 0 skip，exit 0）。
 - 边界：仅改 `public/index.html`、`public/app.js`、`public/styles.css`、`test/console-ui-migration.test.js` 与本文档；未改 `src/`、服务端、权限 scope 或其它页面。测试只在假 DOM/假 fetch 与本机 Node 内进行，未运行真实浏览器、真实后端/服务、真实账号/网络/数据根，未运行全量测试，未 Git 提交/推送；真实浏览器交互、可访问性实操与运行时行为仍未验证。
 
+## T21：人格草稿最小前端切片
+
+- 入口：在既有 `robot/persona` 页（`#personaEffectiveHost` 与画像面板下方）新增默认折叠且仅在该用途页显示的 `<details>` 面板 `#personaDraftPanel`；保留 4 个任务根、原路由/导航与旧入口，不新增页面、路由、依赖或外部资源。面板文案明确“批准只是草稿批准，不等于 publish”。
+- 接口与表单：仅复用现有 `GET/POST /api/console/persona/drafts`、`GET /:draftId`、`GET /:draftId/materials`、`PATCH /:draftId`、`POST /:draftId/approve`，走现有 `requestJson`/Bearer 与权限边界。列表支持可选 `personaId` 过滤并纯文本显示摘要；创建只把非空行作为字符串数组 `materials`，按需发送 `id`/`personaId`，不发送 `access` 或服务端控制字段，成功后刷新列表并选中新草稿；`expectedRev` 由用户按 `draftRev` 手动填写。
+- 详情/编辑/批准：字段（path/value/decision 等）与素材（id/kind/content）以只读纯文本安全渲染，不使用 `innerHTML` 拼接动态数据。单条编辑支持 `accept`/`reject`/`unknown`/`edit`，`edit` 必填 `value`；失败保留表单值并在面板内显示 code/message，409 提示重新读取当前版本且不自动覆盖或重试。批准前用 `window.confirm` 明确确认（批准不等于发布），取消不发请求；成功后刷新列表/详情/素材并显示结果，不调用任何 publish 端点。
+- 忙碌态与错误：进行中禁用对应操作按钮并忽略重复提交；400/409/403/503 与网络失败使用现有安全错误展示并保留用户输入和当前选择（403 沿用现有 token 失效提示）。
+- 测试：扩展 `test/console-ui-migration.test.js`（新增第 3 个顶层静态测试，保留原有顶层测试与断言），覆盖静态面板/必需控件/安全渲染、假 DOM 下列表、创建并刷新、详情/素材、PATCH 单条编辑、批准确认与取消、繁忙防重复、503/409/403 错误保留输入与选择、无自动 publish。验证：`node --check public/app.js` 通过（exit 0）；`node --test test/console-ui-migration.test.js test/stage8-ui.test.js` 共 18 项通过（18 pass / 0 fail / 0 skip，exit 0）。
+- 边界：仅改 `public/index.html`、`public/app.js`、`public/styles.css`、`test/console-ui-migration.test.js` 与本文件；未改 `src/`、服务端路由、权限 scope、其他测试/文档、`README.md`、`AGENTS.md` 或包/锁文件。未运行全量测试、`npm`、`git`，未启动真实服务、真实浏览器或访问网络，未读取真实数据/凭据；真实浏览器交互、可访问性/视觉实测、真实后端权限 token 与并发交互仍未验证。
+
 ## 边界与未覆盖
 
-- T14 已修改 `public/` 前端页面与客户端操作，T19 已增加四个已知扩展的启停按钮，T20 已补画像写入表单（见上节）；T17 仅新增人格草稿 API、T18 仅新增扩展启停 API，未新增对应前端 UI。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
-- 仍未实现人格草稿的审批列表/版本回滚/历史/导出/复制与前端草稿 UI（T17 仅提供草稿 HTTP 路由）、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18/T19/T20 范围内。
+- T14 已修改 `public/` 前端页面与客户端操作，T19 已增加四个已知扩展的启停按钮，T20 已补画像写入表单，T21 已补人格草稿最小前端面板（见上节）；T17 新增人格草稿 API、T18 新增扩展启停 API，T21 现已提供对应草稿前端入口。其余控制台 API 入口/统一视觉导航仍以既有实现为准，11 阶段未做真实浏览器验收。
+- 仍未实现人格草稿的版本回滚/历史/导出/复制等更广管理能力、账号绑定/导入子路由、任务取消、扩展安装/卸载/执行等更广管理子路由、旧入口退役与真实恢复；这些不在 T16/T17/T18/T19/T20/T21 范围内。
 - 旧入口 `/api/memories`、`/api/pause`、内联 `/api/bridges` 仅保持兼容并加 scope 门（`/api/pause` 已要求 `expectedVersion` CAS），尚未按迁移计划退役/删除；`/api/memories` 在未注入真实 `memoryService` 时仍由 `createLegacyStoreMemoryService` 适配到旧 Store 方法。
 - T12 已接入 `createMigrationPreviewProvider`（`src/index.js`）；未执行或验证真实备份、恢复、切换、回滚；`backup.httpRestoreEnabled` 仍默认 `false`，未启用 HTTP restore，未验证真实备份目录、治理日志、活动根切换。
 - 未启动或重启正式服务，未做真实浏览器、真实账号、外部网络、真实数据根验收；测试只在临时回环端口与合成服务内进行。
