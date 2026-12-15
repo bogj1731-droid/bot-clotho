@@ -178,6 +178,7 @@ export class BridgeFleet {
     this.instances = new Map();
     this.owners = new Map();
     this._onEvent = null;
+    this._standardEventSink = null;
     this._onOwnerChange = null;
     this._onFence = null;
     this._running = false;
@@ -255,6 +256,10 @@ export class BridgeFleet {
         generation: entry.adapter.connectionGeneration,
         epoch: entry.adapter.processEpoch,
       };
+    }
+    if (typeof this._standardEventSink === "function") {
+      await this._standardEventSink(event);
+      return;
     }
     if (this._onEvent) await this._onEvent(event);
   }
@@ -497,9 +502,27 @@ export class BridgeFleet {
     entry.started = false;
   }
 
+  setStandardEventSink(sink) {
+    if (
+      sink !== null &&
+      sink !== undefined &&
+      typeof sink !== "function"
+    ) {
+      throw new TypeError("standard event sink 必须是函数或 null");
+    }
+    this._standardEventSink = typeof sink === "function" ? sink : null;
+    return this;
+  }
+
   async start(onEvent) {
-    if (typeof onEvent !== "function") throw new TypeError("onEvent must be a function");
-    this._onEvent = onEvent;
+    const hasSink = typeof this._standardEventSink === "function";
+    if (onEvent !== null && onEvent !== undefined && typeof onEvent !== "function") {
+      throw new TypeError("onEvent must be a function");
+    }
+    if (!hasSink && typeof onEvent !== "function") {
+      throw new TypeError("onEvent must be a function");
+    }
+    this._onEvent = typeof onEvent === "function" ? onEvent : null;
     this._running = true;
     await this.sync({ start: true });
   }

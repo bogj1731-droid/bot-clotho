@@ -2,7 +2,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createBridgeManager } from "./bridges/manager.js";
-import { QQAdapter } from "./adapters/qq.js";
+import { OneBotClientModule } from "./bridges/modules/onebot-client.js";
+import { QqOfficialModule } from "./bridges/modules/qq-official.js";
+import { feedLegacyBatcher } from "./compat/bridge-ingress.js";
 import { chat as aiChat } from "./ai.js";
 import { Autonomy } from "./autonomy.js";
 import { ChatActivityTracker, IdleExitScheduler } from "./chat-activity.js";
@@ -87,6 +89,7 @@ import {
   runWithRuntimeContext,
 } from "./hub/runtime-context.js";
 import { IngressService } from "./hub/ingress.js";
+import { IngressRouteDispatcher } from "./hub/ingress-router.js";
 import { FirstContactCoordinator } from "./hub/scenarios/first-contact.js";
 import { GroupParticipationCoordinator } from "./hub/scenarios/group-participation.js";
 import {
@@ -1421,7 +1424,7 @@ async function main() {
       // 可核验 external_self 只登记平台事件信封（正文为空、无用户文本），
       // 用于来源追溯；程序自身回声不登记，避免重复 assistant 事实。
       if (
-        event?.kind === "message_sent" &&
+        (event?.kind === "message_sent" || event?.kind === "message") &&
         event?.metadata?.selfMessage === true &&
         event?.direction === "out"
       ) {
@@ -1429,6 +1432,16 @@ async function main() {
       }
       if (canCollectTrustedNotice(getConfig(), event)) return true;
       return canCollectEvent(getConfig(), event);
+    },
+  });
+  const router = new IngressRouteDispatcher({
+    onError: (error, context) => {
+      safeLog(
+        logger,
+        "warn",
+        `ingress route handler failed: ${context?.kind ?? "unknown"}`,
+        error,
+      );
     },
   });
   const webSearch = createBudgetedWebSearch({
@@ -1525,7 +1538,20 @@ async function main() {
     }
     return { allowed: true, reason: "governed" };
   };
-  const qq = new QQAdapter({ getConfig, logger, guardSend: sendGuard });
+  // 事件入口统一为 Bridge 模块 → Manager/Fleet → Ingress → Router；
+  // 模块包装现有 adapter，持有同一连接，不建立第二条连接/第二权威。
+  const qqModule = new QqOfficialModule({
+    getConfig,
+    logger,
+    guardSend: sendGuard,
+    bridgeId: "qq-official",
+    instanceId: "legacy-qq",
+    platform: "qq",
+    ingress,
+    router,
+    onLegacyEvent: (legacyEvent) =>
+      handleLegacyFallbackEvent(qqModule.adapter, legacyEvent),
+  });
   // 唯一 OneBot 传输由 BridgeManager 持有；旧 config.onebot 在这里投影为
   // legacy-napcat 实例，其余消费者继续拿同一个 adapter，避免第二客户端/第二权威。
   const bridges = createBridgeManager({
@@ -1533,6 +1559,16 @@ async function main() {
     logger,
     guardSend: sendGuard,
     guardAction: actionGuard,
+  });
+  const onebotModule = new OneBotClientModule({
+    manager: bridges,
+    bridgeId: "onebot-bridge",
+    instanceId: "legacy-napcat",
+    platform: "onebot",
+    ingress,
+    router,
+    onLegacyEvent: (legacyEvent) =>
+      handleLegacyFallbackEvent(bridges.primary, legacyEvent),
   });
   const onebot = bridges.primary;
   // 空间/定时工作没有入站事件，只能使用真实 bot 账号构造的合法 qzone route；
@@ -1663,7 +1699,7 @@ async function main() {
   if (!friendInit.ok) {
     throw new Error("好友申请恢复失败");
   }
-  onebot.setFriendRequestHandler(async (fact) => {
+  onebotModule.setFriendRequestHandler(async (fact) => {
     const result = await friendRequests.ingest(fact);
     if (!result.ok) {
       safeLog(logger, "warn", `friend request pending: ${result.code}`);
@@ -2152,7 +2188,9 @@ async function main() {
   const messageSent = createMessageSentHandler({
     journal,
     registry: sentRegistry,
-    ingress,
+    // 标准入口已在 Ingress 完成唯一账本登记；处理器只做回声分类/接管，
+    // 不再二次 ingress.accept。
+    ingress: null,
     takeover: routeTakeover,
     logger,
   });
@@ -2209,8 +2247,7 @@ async function main() {
     }
   }
 
-  async function receive(adapter, event) {
-    if (event?.fact?.kind === "recall") {
+  async function handleRecallEvent(adapter, event) {
       const recalledRouteId = routeIdForEvent(event);
       const platformEventId = event.fact?.platformEventId ?? null;
       // 感知与年库统一 ledger 事件 ID；平台消息 ID 先经来源登记解析。
@@ -2261,8 +2298,9 @@ async function main() {
       }
       safeLog(logger, "debug", "recall perception", decision);
       return { status: "handled", recall: handled.value.status };
-    }
-    if (event?.fact?.kind === "message_sent") {
+  }
+
+  async function handleMessageSentEvent(adapter, event) {
       // 本程序/本账号发送回声：先归类，绝不作为新的用户指令或聊天轮次。
       let outcome;
       try {
@@ -2271,34 +2309,25 @@ async function main() {
         safeLog(logger, "warn", "message_sent handling failed", error);
         return { status: "handled", selfMessage: "uncertain", reason: "handler_failed" };
       }
-      const acceptedEventId = outcome?.ingress?.eventId ?? null;
-      if (acceptedEventId) await markProcessed(acceptedEventId, "handled");
+      const acceptedEventId =
+        outcome?.ingress?.eventId ?? event?.ledgerEventId ?? null;
+      // 标准入口已把回声登记入账；只在确认是外发回声时标记已处理。
+      if (acceptedEventId) {
+        await markProcessed(
+          acceptedEventId,
+          outcome?.selfMessage === "external_self" ? "handled" : "suppressed",
+        );
+      }
       return outcome;
-    }
-    if (event?.fact && isTrustedNoticeFact(event.fact)) {
-      // 可信通知不是用户聊天文本：只按窄信任门登记来源，交初见场景或
-      // 自涉取消；绝不进入 batcher/Engine、不 noteUser、不重置关系。
-      let accepted;
-      try {
-        accepted = await ingress.accept(event.fact);
-      } catch (error) {
-        safeLog(logger, "warn", "trusted notice ingress failed", error);
-        return { status: "failed" };
-      }
-      if (!accepted?.ok) {
-        safeLog(logger, "warn", "trusted notice rejected", accepted?.message);
-        return { status: "failed" };
-      }
-      if (accepted.value.status === "not_collected") {
-        return { status: "suppressed" };
-      }
-      if (accepted.value.status === "duplicate") {
-        return { status: "duplicate" };
-      }
+  }
+
+  async function handleTrustedNoticeEvent(adapter, event) {
+      // 可信通知不是用户聊天文本：账本已由标准 Ingress 唯一登记；这里只交
+      // 初见场景或自涉取消，绝不进入 batcher/Engine、不 noteUser、不重置关系。
       const noticeEvent = {
         ...event,
-        ledgerEventId: accepted.value.eventId,
-        sourceEventIds: [accepted.value.eventId],
+        ledgerEventId: event?.ledgerEventId ?? null,
+        sourceEventIds: [event?.ledgerEventId],
       };
       let outcome;
       try {
@@ -2324,33 +2353,16 @@ async function main() {
         status: "handled",
         firstContact: outcome?.ok ? outcome.value : { error: outcome?.code },
       };
-    }
-    if (event?.fact?.kind === "poke") {
-      // poke 不是聊天消息：先按采集门登记真实事实，只有真正采集到
+  }
+
+  async function handlePokeEvent(adapter, event) {
+      // poke 不是聊天消息：账本已由标准 Ingress 唯一登记；只有真正采集到
       // ledger/source 的 poke 才能进入轻互动；未采集不洗白、不拍回。
-      let pokeEvent = event;
-      try {
-        const accepted = await ingress.accept(event.fact);
-        if (!accepted?.ok) {
-          safeLog(logger, "warn", "poke ingress rejected", accepted?.message);
-          return { status: "failed" };
-        }
-        if (accepted.value.status === "duplicate") return { status: "duplicate" };
-        if (accepted.value.status === "not_collected") {
-          return {
-            status: "suppressed",
-            interaction: { status: "skipped", reason: "not_collected" },
-          };
-        }
-        pokeEvent = {
-          ...event,
-          ledgerEventId: accepted.value.eventId,
-          sourceEventIds: [accepted.value.eventId],
-        };
-      } catch (error) {
-        safeLog(logger, "warn", "poke ingress failed", error);
-        return { status: "failed" };
-      }
+      const pokeEvent = {
+        ...event,
+        ledgerEventId: event?.ledgerEventId ?? null,
+        sourceEventIds: [event?.ledgerEventId],
+      };
       let interaction;
       try {
         interaction = await interactions.handlePoke({ adapter, event: pokeEvent });
@@ -2365,8 +2377,9 @@ async function main() {
         );
       }
       return { status: "handled", interaction };
-    }
-    if (event?.fact?.kind === "message" && event.fact.direction === "in") {
+  }
+
+  async function handleMessageInPreHooks(adapter, event) {
       // 等待期真实用户先说话：独立欢迎立即取消，只走既有正常首轮一次。
       try {
         await firstContact.cancelForInput(event);
@@ -2396,33 +2409,12 @@ async function main() {
       ) {
         return { status: "suppressed" };
       }
-    }
+      return null;
+  }
 
-    let ledgerEventId = null;
+  async function handleGenericEvent(adapter, event) {
+    const ledgerEventId = event?.ledgerEventId ?? null;
     if (event?.fact) {
-      let accepted;
-      try {
-        accepted = await ingress.accept(event.fact);
-      } catch (error) {
-        safeLog(logger, "warn", "ledger ingress failed", error);
-        return { status: "failed" };
-      }
-      if (!accepted?.ok) {
-        safeLog(logger, "warn", "ledger ingress rejected", accepted?.message);
-        return { status: "failed" };
-      }
-      if (accepted.value.status === "not_collected") {
-        return { status: "suppressed" };
-      }
-      if (accepted.value.status === "duplicate") {
-        return { status: "duplicate" };
-      }
-      ledgerEventId = accepted.value.eventId;
-      event = {
-        ...event,
-        ledgerEventId,
-        sourceEventIds: [ledgerEventId],
-      };
       if (event.fact.kind === "message") {
         const observed = await hub.observeInbound({
           fact: event.fact,
@@ -2497,7 +2489,13 @@ async function main() {
     }
 
     if (event.channel !== "local") {
-      const result = batcher.enqueue(event, { adapter });
+      // 过渡期：标准入口 accepted 后由兼容处理器喂现有 batcher，保持键/合并/打断。
+      const result = feedLegacyBatcher({
+        batcher,
+        legacyEvent: event,
+        adapter,
+        status: "accepted",
+      });
       if (["batched", "supplemented"].includes(result.status)) {
         try {
           await activity.noteUser(event);
@@ -2546,9 +2544,134 @@ async function main() {
     }
   }
 
-  async function startAdapter(adapter, name, eventAdapter = adapter) {
+  // 缺少原生 platformEventId 的消息不能合成标准键：留在旧路径，
+  // 先经旧 ingress 采集门，再由兼容处理器喂 batcher（保持旧账本键/幂等）。
+  function adapterForLegacyEvent(event) {
+    return event?.channel === "qq" ? qqModule.adapter : bridges.primary;
+  }
+
+  function admittedLegacyEvent(context) {
+    return {
+      ...context.legacyEvent,
+      ...(context.eventId
+        ? {
+            ledgerEventId: context.eventId,
+            sourceEventIds: [context.eventId],
+          }
+        : {}),
+    };
+  }
+
+  async function handleLegacyFallbackEvent(adapter, legacyEvent) {
+    const richEvent = {
+      ...legacyEvent,
+      fact: legacyEvent.fact ?? legacyEvent,
+      channel: legacyEvent.channel ?? adapter.channel,
+      interactionEligible: legacyEvent.interactionEligible !== false,
+    };
+    const factKind = richEvent.fact?.kind;
+    if (
+      factKind === "message" &&
+      richEvent.fact.direction === "in" &&
+      ["onebot", "qq"].includes(richEvent.fact.route?.platform)
+    ) {
+      const preHooks = await handleMessageInPreHooks(adapter, richEvent);
+      if (preHooks) return preHooks;
+    }
+    // 旧路径：canCollect/not_collected/duplicate 仍由旧 ingress 判定。
+    let accepted;
     try {
-      await adapter.start((event) => receive(eventAdapter, event));
+      accepted = await ingress.accept(richEvent.fact);
+    } catch (error) {
+      safeLog(logger, "warn", "legacy ledger ingress failed", error);
+      return { status: "failed" };
+    }
+    if (!accepted?.ok) {
+      safeLog(logger, "warn", "legacy ledger ingress rejected", accepted?.message);
+      return { status: "failed" };
+    }
+    if (accepted.value.status === "not_collected") {
+      return { status: "suppressed" };
+    }
+    if (accepted.value.status === "duplicate") {
+      return { status: "duplicate" };
+    }
+    const event = {
+      ...richEvent,
+      ledgerEventId: accepted.value.eventId,
+      sourceEventIds: [accepted.value.eventId],
+    };
+    if (factKind === "recall") return handleRecallEvent(adapter, event);
+    if (factKind === "message_sent") return handleMessageSentEvent(adapter, event);
+    if (factKind === "poke") return handlePokeEvent(adapter, event);
+    if (event.fact && isTrustedNoticeFact(event.fact)) {
+      return handleTrustedNoticeEvent(adapter, event);
+    }
+    return handleGenericEvent(adapter, event);
+  }
+
+  // 装配：Bridge 模块 → Manager/Fleet → Ingress（唯一账本）→ Router（只接
+  // accepted；同 route 串行、跨 route 并行）→ 现有 Hub/Core/Gateway。
+  router.register("message.received", async (context) => {
+    const adapter = adapterForLegacyEvent(context.legacyEvent);
+    const preHooks = await handleMessageInPreHooks(
+      adapter,
+      admittedLegacyEvent(context),
+    );
+    if (preHooks) {
+      if (
+        context.eventId &&
+        ["handled", "suppressed"].includes(preHooks.status)
+      ) {
+        await markProcessed(context.eventId, preHooks.status);
+      }
+      return;
+    }
+    return handleGenericEvent(adapter, admittedLegacyEvent(context));
+  });
+
+  router.register("message.sent", async (context) => {
+    const adapter = adapterForLegacyEvent(context.legacyEvent);
+    const event = admittedLegacyEvent(context);
+    // 用原始富事件（fact.kind 仍为 message_sent）做回声分类/接管；
+    // 账本事件可能是标准转换后的 message/out，不用于分类。
+    if (context.legacyEvent?.fact?.kind === "message_sent") {
+      return handleMessageSentEvent(adapter, event);
+    }
+    return handleGenericEvent(adapter, event);
+  });
+
+  router.register("message.recalled", async (context) => {
+    const adapter = adapterForLegacyEvent(context.legacyEvent);
+    return handleRecallEvent(adapter, admittedLegacyEvent(context));
+  });
+
+  router.register("poke", async (context) => {
+    const adapter = adapterForLegacyEvent(context.legacyEvent);
+    return handlePokeEvent(adapter, admittedLegacyEvent(context));
+  });
+
+  for (const kind of ["friend.added", "group.member"]) {
+    router.register(kind, async (context) => {
+      const adapter = adapterForLegacyEvent(context.legacyEvent);
+      const event = admittedLegacyEvent(context);
+      if (event.fact && isTrustedNoticeFact(event.fact)) {
+        return handleTrustedNoticeEvent(adapter, event);
+      }
+      return handleGenericEvent(adapter, event);
+    });
+  }
+
+  for (const kind of ["friend.request", "presence.typing", "reaction"]) {
+    router.register(kind, async (context) => {
+      const adapter = adapterForLegacyEvent(context.legacyEvent);
+      return handleGenericEvent(adapter, admittedLegacyEvent(context));
+    });
+  }
+
+  async function startModule(module, name) {
+    try {
+      await module.start();
     } catch (error) {
       safeLog(logger, "error", `${name} adapter failed to start`, error);
     }
@@ -2556,10 +2679,10 @@ async function main() {
 
   async function reconnect() {
     typing.stopAll();
-    await Promise.allSettled([qq.stop(), bridges.stop()]);
+    await Promise.allSettled([qqModule.stop(), onebotModule.stop()]);
     const results = await Promise.allSettled([
-      qq.start((event) => receive(qq, event)),
-      bridges.start((event) => receive(onebot, event)),
+      qqModule.start(),
+      onebotModule.start(),
     ]);
     const errors = results
       .map((result, index) =>
@@ -2577,7 +2700,7 @@ async function main() {
     return {
       status: errors.length ? "partial" : "ok",
       errors,
-      qq: await qq.status(),
+      qq: await qqModule.status(),
       onebot: await bridges.status(),
     };
   }
@@ -2625,7 +2748,7 @@ async function main() {
       saveConfig: persistConfig,
       store,
       engine: runtimeEngine,
-      adapters: { qq, onebot: bridges },
+      adapters: { qq: qqModule, onebot: bridges },
       qzone,
       qzoneComments,
       autonomy,
@@ -2669,7 +2792,10 @@ async function main() {
     console.log("控制台仅监听 127.0.0.1。上面的随机令牌只保存在当前浏览器会话。");
   }
 
-  await Promise.all([startAdapter(qq, "QQ"), startAdapter(bridges, "OneBot", onebot)]);
+  await Promise.all([
+    startModule(qqModule, "QQ"),
+    startModule(onebotModule, "OneBot"),
+  ]);
   refreshBotRoute();
   await followUp.start();
   await scenarioScheduler.start();
@@ -2701,8 +2827,8 @@ async function main() {
       qzoneScenario.stop(),
       scenarioScheduler.stop(),
       followUp.stop(),
-      qq.stop(),
-      bridges.stop(),
+      qqModule.stop(),
+      onebotModule.stop(),
       qzone.stop(),
     ]);
     await Promise.allSettled([...inflightEvents.values()]);

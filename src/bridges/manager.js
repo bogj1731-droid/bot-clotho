@@ -158,6 +158,7 @@ export class BridgeManager {
     this._onOwnerChange = null;
     this._onFence = null;
     this._restartRequired = null;
+    this._standardEventSink = null;
 
     // managed 是配置驱动的多实例模式。只有调用方没有显式给单实例参数时才
     // 启用；显式构造（P2/P3 测试与调用方）继续走原来的单适配器路径。
@@ -273,7 +274,49 @@ export class BridgeManager {
   start(onEvent) {
     this.#assertRestartSettled();
     if (this.fleet) return this.fleet.start(onEvent);
+    if (typeof this._standardEventSink === "function") {
+      const sink = this._standardEventSink;
+      return this.adapter.start(async (event) => sink(event));
+    }
     return this.adapter.start(onEvent);
+  }
+
+  /**
+   * 绑定标准事件接收端：adapter 回调不再直接进入 index，而是先经
+   * Manager/Fleet 的 owner/target/epoch 校验，再进入 Ingress/Router。
+   */
+  setStandardEventSink(sink) {
+    if (
+      sink !== null &&
+      sink !== undefined &&
+      typeof sink !== "function"
+    ) {
+      throw new TypeError("standard event sink 必须是函数或 null");
+    }
+    const normalized = typeof sink === "function" ? sink : null;
+    this._standardEventSink = normalized;
+    if (this.fleet && typeof this.fleet.setStandardEventSink === "function") {
+      this.fleet.setStandardEventSink(normalized);
+    }
+    return this;
+  }
+
+  setFriendRequestHandler(handler) {
+    if (this.fleet) return this.fleet.setFriendRequestHandler(handler);
+    if (typeof this.adapter.setFriendRequestHandler === "function") {
+      return this.adapter.setFriendRequestHandler(handler);
+    }
+    return false;
+  }
+
+  decideFriendRequest(options = {}) {
+    if (this.fleet) return this.fleet.decideFriendRequest(options);
+    return this.adapter.decideFriendRequest?.(options);
+  }
+
+  get supportsFriendRequests() {
+    if (this.fleet) return this.fleet.supportsFriendRequests;
+    return this.adapter?.supportsFriendRequests !== false;
   }
 
   stop() {

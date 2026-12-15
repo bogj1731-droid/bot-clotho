@@ -405,11 +405,19 @@ function registrationConflict(message) {
 }
 
 /**
- * 宿主接收入站事实：补齐内部 accountId/eventId/receivedAt，并拒绝与已注册实例
- * 冲突的来源或已过期 instanceEpoch 的普通入站。
+ * 校验规范标准事件与注册信息、宿主补全信息是否一致（账本分配 eventId 之前的纯预检）。
+ *
+ * 纯函数：不分配/校验 eventId、不读时钟、不写存储。
+ * 失败抛 BridgeContractError，沿用 admitStandardEvent 的错误码。
+ *
+ * @returns {{ok: true, value: {accountId: string, receivedAt: number, occurredAt: number}}}
  */
-export function admitStandardEvent(reported, registration, admission = {}) {
-  const event = createStandardEvent(reported);
+export function verifyStandardEventRegistration(event, registration, admission = {}) {
+  const canonical = createStandardEvent(event);
+  return verifyCanonicalEventRegistration(canonical, registration, admission);
+}
+
+function verifyCanonicalEventRegistration(event, registration, admission) {
   requirePlainObject(registration, "registration");
   requirePlainObject(admission, "admission");
 
@@ -460,10 +468,21 @@ export function admitStandardEvent(reported, registration, admission = {}) {
       );
     }
   }
-  let resolvedAccountId =
+  const admissionAccountId =
     admission.accountId !== undefined && admission.accountId !== null
       ? assertInternalId(admission.accountId, "admission.accountId")
-      : mapping;
+      : null;
+  if (
+    admissionAccountId !== null &&
+    mapping !== null &&
+    admissionAccountId !== mapping
+  ) {
+    throw new BridgeContractError(
+      "BRIDGE_ACCOUNT_CONFLICT",
+      "admission.accountId 与注册账号映射不一致",
+    );
+  }
+  const resolvedAccountId = admissionAccountId ?? mapping;
   if (event.accountId !== null) {
     if (resolvedAccountId === null) {
       throw new BridgeContractError(
@@ -496,6 +515,36 @@ export function admitStandardEvent(reported, registration, admission = {}) {
     );
   }
 
+  const admissionReceivedAt = optionalNonNegativeInteger(
+    admission.receivedAt,
+    "admission.receivedAt",
+  );
+  const resolvedReceivedAt = admissionReceivedAt ?? event.receivedAt;
+  if (resolvedReceivedAt === null) {
+    throw new BridgeContractError(
+      "BRIDGE_RECEIVED_AT_MISSING",
+      "宿主必须提供 receivedAt",
+    );
+  }
+
+  return {
+    ok: true,
+    value: Object.freeze({
+      accountId: resolvedAccountId,
+      receivedAt: resolvedReceivedAt,
+      occurredAt: event.occurredAt ?? resolvedReceivedAt,
+    }),
+  };
+}
+
+/**
+ * 宿主接收入站事实：先复用注册预检，再补齐内部 eventId/accountId/receivedAt，
+ * 并拒绝与已注册实例冲突的来源或已过期 instanceEpoch 的普通入站。
+ */
+export function admitStandardEvent(reported, registration, admission = {}) {
+  const event = createStandardEvent(reported);
+  requirePlainObject(admission, "admission");
+
   const admissionEventId = optionalInternalId(
     admission.eventId,
     "admission.eventId",
@@ -518,24 +567,17 @@ export function admitStandardEvent(reported, registration, admission = {}) {
     );
   }
 
-  const admissionReceivedAt = optionalNonNegativeInteger(
-    admission.receivedAt,
-    "admission.receivedAt",
+  const verified = verifyCanonicalEventRegistration(
+    event,
+    registration,
+    admission,
   );
-  const resolvedReceivedAt = admissionReceivedAt ?? event.receivedAt;
-  if (resolvedReceivedAt === null) {
-    throw new BridgeContractError(
-      "BRIDGE_RECEIVED_AT_MISSING",
-      "宿主必须提供 receivedAt",
-    );
-  }
-
   return createStandardEvent({
     ...event,
     eventId: resolvedEventId,
-    accountId: resolvedAccountId,
-    receivedAt: resolvedReceivedAt,
-    occurredAt: event.occurredAt ?? resolvedReceivedAt,
+    accountId: verified.value.accountId,
+    receivedAt: verified.value.receivedAt,
+    occurredAt: verified.value.occurredAt,
   });
 }
 
