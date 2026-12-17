@@ -19,14 +19,14 @@ npm run setup
 
 `--no-web` 或 `CLOTHO_DISABLE_WEB=1` 只关闭管理HTTP，不关闭平台适配器和后台任务，不能当作安全演练开关。新变量一旦定义就独占（只有字符串 `1` 关闭）；仅当 `CLOTHO_DISABLE_WEB` 未定义时才读旧 `ALICE_DISABLE_WEB=1`，不与旧值做 OR。停止可用 `stop-bot-clotho.bat` / `stop-bot-clotho.ps1`（唯一实现；旧 `stop-alice.*` 已删除）。本次没有实际执行Windows停止脚本。
 
-升级前备份，停止和重启必须在获准维护窗口内完成。不要为了验证源码、修改文档或提交Git而启动正式账号。修改前端后刷新；控制台字体栈、回退和本地字体分发见 [字体维护](CONSOLE-UI-DESIGN.md#字体维护)。修改服务端、校验或装配后要在维护窗口重启。不得同时启动两个指向相同正式状态根的实例。
+升级前备份，停止和重启必须在获准维护窗口内完成。不要为了验证源码、修改文档或提交Git而启动正式账号。修改前端后刷新；当前七工作区本地应用式控制台的结构、样式与原生系统字体栈见 [控制台重设计说明](CONSOLE-REDESIGN.md)（早期思源宋体与覆盖层说明归档于 [控制台设计与验收（历史）](CONSOLE-UI-DESIGN.md#字体维护)）。修改服务端、校验或装配后要在维护窗口重启。不得同时启动两个指向相同正式状态根的实例。
 
 ## 当前指南：配置与调试
 
-四任务根控制台（运行 / 会话与对象 / 机器人 / 维护；旧九视图仅作迁移期隐藏容器）是管理面，**不是本机聊天客户端**。普通配置经 `GET /api/settings` 读取当前版本，再 `PATCH /api/settings` 提交 `{expectedVersion, patch}`；比较在持久保存队列内完成。409意味着版本过期：刷新并由人按字段合并，不静默覆盖。字段类型、默认值、范围、secret标记与生效时机以当前metadata和 `src/config.js` 为准，早期配置表不是完整schema。
+本地应用式七工作区控制台（日常工作：总览 `#/home` / 连接 `#/connections` / 活动 `#/activity` / 对象与记忆 `#/objects`；配置与内容：配置 `#/config/*` / 空间与表情 `#/tools/*`；低频维护：维护 `#/maintenance/*`；已移除旧九视图隐藏容器，支持 `Ctrl+K` / `⌘K` 命令面板与旧 hash 自动重定向，详见[控制台重设计说明](CONSOLE-REDESIGN.md)）是管理面，**不是本机聊天客户端**。普通配置在「配置」各分栏与「连接 → 连接配置」（`#/connections/config`）共用同一份内存草稿，经底部常驻草稿条或「配置 → 核对并保存」（`#/config/review`）统一审阅，通过 `GET /api/settings` 读取当前版本，再 `PATCH /api/settings` 提交 `{expectedVersion, patch}`；比较在持久保存队列内完成。409意味着版本过期：刷新并由人按字段合并，不静默覆盖。字段类型、默认值、范围、secret标记与生效时机以当前metadata和 `src/config.js` 为准，早期配置表不是完整schema。
 
 - 空密钥输入保留旧值，公共配置不返回秘密；不要把脱敏配置误当完整凭据备份。
-- 正常配置在debug active/closing期间只读。debug开始必须明确确认，更新携带真实session.version；冲突后刷新、不自动重试覆盖。
+- 正常配置在debug active/closing期间只读；但侧栏/顶栏全局暂停走 `POST /api/pause`（携带 `expectedVersion`），调试期间仍可一键紧急暂停。排查诊断位于「维护 → 排查与诊断」（`#/maintenance/diagnostics`），临时调试位于「维护 → 临时调试」（`#/maintenance/debug`）。debug开始必须勾选风险确认，更新携带真实session.version；冲突后刷新、不自动重试覆盖。
 - debug为内存overlay，重启后关闭，不写正常配置、不污染正常学习。停止不能撤销已经发生的计费或外发。
 - AI/策略等字段按metadata生效；连接参数可能需重连，直接离线改配置不会通知现有进程。
 - 旧 `POST /api/config`、`POST /api/chat`、`POST /api/import` 和 `GET /api/export` 已退役返回410，不能拿来绕过CAS或恢复数据。
@@ -35,8 +35,8 @@ npm run setup
 
 ## 当前指南：Bridge 与人格升级
 
-- **保留旧 OneBot 部署**：`bridges.mode=legacy` 继续读取 `onebot` 配置。要管理独立实例才选 `managed`；列表为空或实例全关时不会回落到旧连接。到「运行 → 连接」查看声明启用、实际运行、账号核验、就绪和当前持有者，或在机器人用途编辑中核对相关字段，不能互相代替。
-- **添加实例**：在「运行 → 连接」或机器人用途编辑中选 NapCat、LuckyLilliaBot 或 Lagrange.OneBot，填后端的正向 WebSocket 地址、相应令牌和预期账号。新草稿默认关闭；保存配置后，按需启用并使用实例操作，确认实际就绪。后两种仅实现 OneBot 11 基础路径，后端版本、首装和 QQ 实机兼容未核验，不照搬 NapCat 扩展说明。
+- **保留旧 OneBot 部署**：`bridges.mode=legacy` 继续读取 `onebot` 配置。要管理独立实例才选 `managed`；列表为空或实例全关时不会回落到旧连接。到「连接」（`#/connections`）查看声明启用、实际运行、账号核验、就绪和当前持有者，在「连接 → 连接配置」（`#/connections/config`）编辑连接字段，不能互相代替。
+- **添加实例**：在「连接 → 连接配置」（`#/connections/config`）选 NapCat、LuckyLilliaBot 或 Lagrange.OneBot，填后端的正向 WebSocket 地址、相应令牌和预期账号。新草稿默认关闭；经统一核对并保存配置后，回到「连接」（`#/connections`）选择实例并显式执行启动/停止/切换，确认实际就绪（`switch` 严格使用已保存配置中的期望账号，不读取未保存草稿）。后两种仅实现 OneBot 11 基础路径，后端版本、首装和 QQ 实机兼容未核验，不照搬 NapCat 扩展说明。
 - **切换与模式变更**：模式保存后若提示待重启，安排维护窗口手动重启；不将旧模式继续当可用目标。同账号不能由两个实例同时持有；手动切换只支持当前有唯一活动持有者的情形，不自动故障转移。旧目标的结果若为 `unknown`，保留记录，不借新实例补发。空间只在适用的 NapCat 实例上启用；多实例时明确选定空间目标。
 - **升级默认人格**：汐为默认，Alice 可显式选择 `fallback/alice.json`。只对严格命中的旧默认配置按新默认加载，不能确认的旧配置不靠猜测，显式包/覆盖保留。加载和持久化是两回事：升级后正常重启才加载，下次版本化保存才写入；聊天历史、记忆和关系仍按既有账号上下文沿用，两个人格并未隔离。详见[默认人格指南](XI-PERSONA.md)。
 
@@ -79,7 +79,7 @@ node scripts/restore.js <backupDirectory> <newTargetRoot> --revocations <latestT
 
 目标必须是新的目录，不覆盖正式根。恢复校验manifest/complete，重放最新完整治理日志，未完成时普通读与外发都关闭；治理完成后仍默认禁发。发送中恢复为unknown、pending取消、debug清除，不能重放未知操作。使用 `CLOTHO_STATE_ROOT` 前先核对目标目录和恢复标记（仅新变量未定义时兼容 `ALICE_STATE_ROOT`）；实际切根、补录秘密与启用外发另行人工确认，不在本次源码发布中执行。
 
-控制台上传文件集只生成受控随机ID，ID在管理器内存，重启/过期需重传。验证看内层 `result.ok/errors/summary`，HTTP外层ok不等于快照有效；验证不恢复、不切根、不启动账号。
+控制台备份创建与恢复前只读验证位于「维护 → 备份与验证」（`#/maintenance/backup`）。选择备份目录后需显式点击「上传载荷」提交文件集（≤64 MiB）以生成受控随机ID，ID在管理器内存，重启/过期需重传。验证看内层 `result.valid`（及 `result.ok/errors/summary`），HTTP外层ok不等于快照有效；验证不恢复、不切根、不启动账号。
 
 ## 当前指南：能力边界与必要验证
 
@@ -91,7 +91,7 @@ node scripts/restore.js <backupDirectory> <newTargetRoot> --revocations <latestT
 
 先选择本次获准的最小相关验证，不自动增加全量、真实模型或真实 QQ。各次检查点及未覆盖项见[开发历史](DEVELOPMENT-HISTORY.md#发布后的维护里程碑)。控制台已用隔离 Chromium 和合成数据抽样，不代表真实 Bridge 已登录或备份已恢复；Windows 启动包已核对字节，不代表实机双击通过。
 
-开发定位见[架构](ARCHITECTURE.md)，故障处理见[排障](TROUBLESHOOTING.md)，阶段记录见[开发历史](DEVELOPMENT-HISTORY.md)。源码发布目标与非强推步骤见[发布指南](PUBLISHING.md)；许可为AGPL-3.0-only保原MIT，只有 `personas/**/*.json` 独立MIT，新增贡献署名kerzeftu，见[许可说明](LICENSING.md)。运行数据、登录态、备份和内部编排缓存不得进入Git。
+开发定位见[架构](ARCHITECTURE.md)，控制台重构与入口映射见[控制台重设计说明](CONSOLE-REDESIGN.md)，故障处理见[排障](TROUBLESHOOTING.md)，阶段记录见[开发历史](DEVELOPMENT-HISTORY.md)。源码发布目标与非强推步骤见[发布指南](PUBLISHING.md)；许可为AGPL-3.0-only保原MIT，只有 `personas/**/*.json` 独立MIT，新增贡献署名kerzeftu，见[许可说明](LICENSING.md)。运行数据、登录态、备份和内部编排缓存不得进入Git。
 
 <details>
 <summary>早期维护笔记（仅历史定位；已废止操作不可照做）</summary>
@@ -553,8 +553,10 @@ releases/                    历史发布包
 
 ## 8. WebUI
 
-- 无构建步骤；`public/index.html`、`public/app.js`、`public/styles.css` 直接由服务端提供。
-- 顶层四个任务根：运行、会话与对象、机器人、维护。旧九视图保留为迁移期隐藏容器，不再是一级导航；定位新 UI 时优先用 `data-view`、URL hash 和可见标签，不要只依赖旧 DOM id。
+> 当前七工作区本地应用式控制台（已移除旧九视图隐藏容器）的路由、交互与样式以文首当前指南和 [控制台重设计说明](CONSOLE-REDESIGN.md) 为准；下方仅保留前期实现与媒体/CSP 技术笔记。
+
+- 无构建步骤；`public/index.html`、`public/app.js`、`public/styles.css`、`public/task-routes.js` 直接由服务端提供。
+- 历史四任务根阶段（运行、会话与对象、机器人、维护）及旧九视图隐藏容器已由当前七工作区架构取代；旧 hash 仍由 `public/task-routes.js` 自动兼容重定向。定位 UI 时优先用 `data-view`、规范 URL hash 和可见标签。
 - 运行页包含当前情况、连接实例列表/详情/配置与启动、跨对象活动查询和记录详情；保存配置不等于启动，启动响应也不等于 ready。
 - 会话与对象页按人物/群目录进入显式账号与会话，再查询该范围的活动/记忆；选择对象不会自动合并其他账号或群的授权。
 - 机器人页按人格、模型与工具、互动方式、空间与媒体分组；配置仍走统一草稿、统一核对和 `PATCH /api/settings` CAS，冲突 409 后按字段人工选择。

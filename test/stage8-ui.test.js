@@ -5,22 +5,44 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const testDir = path.dirname(new URL(import.meta.url).pathname);
+const testDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(testDir, "..");
 const indexPath = path.join(projectRoot, "public", "index.html");
 const appPath = path.join(projectRoot, "public", "app.js");
 const stylesPath = path.join(projectRoot, "public", "styles.css");
+const routesPath = path.join(projectRoot, "public", "task-routes.js");
+const bridgeHelpersPath = path.join(projectRoot, "public", "bridge-helpers.js");
+
+function appModuleUrl(query = "") {
+  const url = pathToFileURL(appPath);
+  if (query) url.search = query.startsWith("?") ? query : `?${query}`;
+  return url.href;
+}
 
 const html = await readFile(indexPath, "utf8");
 const app = await readFile(appPath, "utf8");
 const styles = await readFile(stylesPath, "utf8");
+const routesSource = await readFile(routesPath, "utf8");
+const bridgeHelpersSource = await readFile(bridgeHelpersPath, "utf8");
 
-const ROOT_VIEWS = ["run", "objects", "robot", "maintenance"];
+const ROOT_VIEWS = [
+  "home",
+  "connections",
+  "activity",
+  "objects",
+  "config",
+  "tools",
+  "maintenance",
+];
 const ROOT_LABELS = {
-  run: "运行",
-  objects: "会话与对象",
-  robot: "机器人",
+  home: "总览",
+  connections: "连接",
+  activity: "活动",
+  objects: "对象与记忆",
+  config: "配置",
+  tools: "空间与表情",
   maintenance: "维护",
 };
 const LEGACY_VIEWS = [
@@ -33,6 +55,8 @@ const LEGACY_VIEWS = [
   "memories",
   "persona",
   "extensions",
+  "run",
+  "robot",
 ];
 
 function htmlIds() {
@@ -51,7 +75,7 @@ function queriedIds(source) {
   return ids;
 }
 
-test("navigation renders exactly the four task roots with run active", () => {
+test("navigation renders exactly the seven local-app workspaces with home active and zero legacy shells", () => {
   const nav = [
     ...html.matchAll(
       /<(?:button|a)\b[^>]*\bdata-view="([^"]+)"[^>]*>([\s\S]*?)<\/(?:button|a)>/g,
@@ -60,7 +84,7 @@ test("navigation renders exactly the four task roots with run active", () => {
   assert.deepEqual(
     nav.map((item) => item.view),
     ROOT_VIEWS,
-    "top-level navigation must be the four task roots in order",
+    "top-level navigation must be the seven workspace roots in order",
   );
   assert.equal(new Set(nav.map((item) => item.view)).size, ROOT_VIEWS.length);
   for (const item of nav) {
@@ -71,31 +95,56 @@ test("navigation renders exactly the four task roots with run active", () => {
     );
     assert.ok(
       !LEGACY_VIEWS.includes(item.view),
-      "the retired nine views must not stay top-level navigation",
+      "retired legacy and four-root views must not stay top-level navigation",
     );
   }
 
-  // Each task root owns exactly one tab panel bearing the same frozen name.
+  // Each workspace owns exactly one tab panel bearing the same canonical name.
   const sectionTags = [...html.matchAll(/<section\b[^>]*>/g)].map((match) => match[0]);
   for (const view of ROOT_VIEWS) {
     const owned = sectionTags.filter(
       (tag) =>
-        tag.includes(`data-tabpanel="${view}"`) && tag.includes(`data-view="${view}"`),
+        tag.includes(`id="view-${view}"`) &&
+        tag.includes(`data-tabpanel="${view}"`) &&
+        tag.includes(`data-view="${view}"`),
     );
-    assert.equal(owned.length, 1, `${view} must own exactly one data-tabpanel`);
+    assert.equal(owned.length, 1, `${view} must own exactly one #view-${view} data-tabpanel`);
   }
 
   assert.ok(htmlIds().has("viewTitle"), "a single page title must exist");
-  const runPanel = html.match(/<section\b[^>]*\bdata-tabpanel="run"[^>]*>/)?.[0] ?? "";
-  assert.match(runPanel, /class="[^"]*\bis-active\b/, "run panel must be active on load");
-  const runNav = nav.find((item) => item.view === "run")?.tag ?? "";
-  assert.match(runNav, /aria-current="page"/, "run nav must be current on load");
+  const homePanel = html.match(/<section\b[^>]*\bdata-tabpanel="home"[^>]*>/)?.[0] ?? "";
+  assert.match(homePanel, /class="[^"]*\bis-active\b/, "home panel must be active on load");
+  const homeNav = nav.find((item) => item.view === "home")?.tag ?? "";
+  assert.match(homeNav, /aria-current="page"/, "home nav must be current on load");
   for (const legacy of LEGACY_VIEWS) {
     assert.ok(
       !new RegExp(`\\bdata-view="${legacy}"`).test(html),
       `retired ${legacy} must not remain a data-view root`,
     );
+    assert.ok(
+      !html.includes(`id="view-${legacy}"`),
+      `retired #view-${legacy} container must not remain in index.html`,
+    );
   }
+  assert.ok(
+    !app.includes("composeTaskPages"),
+    "runtime DOM reparenting composeTaskPages() must remain removed",
+  );
+});
+
+test("strict CSP hygiene: zero inline scripts, inline styles, style attributes, or innerHTML", () => {
+  const inlineScripts = [...html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>/gi)];
+  assert.equal(inlineScripts.length, 0, "index.html must not contain inline <script>");
+  const inlineStyles = [...html.matchAll(/<style\b/gi)];
+  assert.equal(inlineStyles.length, 0, "index.html must not contain inline <style>");
+  const styleAttrs = [...html.matchAll(/\sstyle\s*=/gi)];
+  assert.equal(styleAttrs.length, 0, "index.html must not contain inline style= attributes");
+  assert.ok(!app.includes("innerHTML"), "app.js must not use innerHTML");
+  assert.ok(!routesSource.includes("innerHTML"), "task-routes.js must not use innerHTML");
+  assert.ok(
+    !bridgeHelpersSource.includes("innerHTML"),
+    "bridge-helpers.js must not use innerHTML",
+  );
 });
 
 test("production local-chat surface is gone from both files", () => {
@@ -128,20 +177,28 @@ test("every queried element id exists in index.html", () => {
   assert.deepEqual(missing, [], `missing ids in index.html: ${missing.join(", ")}`);
 });
 
-test("every elements.<name> reference is declared in the elements map", () => {
-  const start = app.indexOf("const elements = {");
-  assert.ok(start >= 0, "elements map must exist");
-  const end = app.indexOf("\n};", start);
-  assert.ok(end > start, "elements map must be closed");
-  const body = app.slice(start, end);
-  const declared = new Set(
-    [...body.matchAll(/^\s{2}([A-Za-z0-9_]+):/gm)].map((match) => match[1]),
-  );
-  const referenced = new Set(
-    [...app.matchAll(/\belements\.([A-Za-z0-9_]+)/g)].map((match) => match[1]),
-  );
-  const missing = [...referenced].filter((key) => !declared.has(key));
-  assert.deepEqual(missing, [], `undeclared elements keys: ${missing.join(", ")}`);
+test("every elements.<name> and taskElements.<name> reference is declared in its map", () => {
+  for (const mapName of ["elements", "taskElements"]) {
+    const start = app.indexOf(`const ${mapName} = {`);
+    assert.ok(start >= 0, `${mapName} map must exist`);
+    const end = app.indexOf("\n};", start);
+    assert.ok(end > start, `${mapName} map must be closed`);
+    const body = app.slice(start, end);
+    const declared = new Set(
+      [...body.matchAll(/^\s{2}([A-Za-z0-9_]+):/gm)].map((match) => match[1]),
+    );
+    const referenced = new Set(
+      [...app.matchAll(new RegExp(`\\b${mapName}\\.([A-Za-z0-9_]+)`, "g"))].map(
+        (match) => match[1],
+      ),
+    );
+    const missing = [...referenced].filter((key) => !declared.has(key));
+    assert.deepEqual(
+      missing,
+      [],
+      `undeclared ${mapName} keys: ${missing.join(", ")}`,
+    );
+  }
 });
 
 test("console, ledger, settings, debug and backup wiring targets contract endpoints", () => {
@@ -157,6 +214,7 @@ test("console, ledger, settings, debug and backup wiring targets contract endpoi
     "/api/restore/validate",
     "/api/debug/status",
     "/api/debug/start",
+    "/api/pause",
   ];
   for (const endpoint of required) {
     assert.ok(app.includes(endpoint), `app.js must use ${endpoint}`);
@@ -447,7 +505,7 @@ test("app.js boots on a fake DOM, renders nested restore verdicts and versioned 
   globalThis.localStorage = storage;
   globalThis.fetch = fetcher;
 
-  await import(new URL(`file://${appPath}`).href);
+  await import(appModuleUrl());
   await new Promise((resolve) => setTimeout(resolve, 50));
 
   assert.ok(calls.includes("/api/status"), `boot calls: ${calls.join(", ")}`);
@@ -532,7 +590,7 @@ test("app.js boots on a fake DOM, renders nested restore verdicts and versioned 
       });
       return reply(String(url), init);
     };
-    await import(new URL(`file://${appPath}?token-case=${label}`).href);
+    await import(appModuleUrl(`token-case=${label}`));
     await new Promise((resolve) => setTimeout(resolve, 50));
     return seen;
   };
@@ -682,7 +740,7 @@ test("ledger paging keeps the server cursor across refresh, filters, failures an
     }
     return jsonResponse({});
   };
-  await import(new URL(`file://${appPath}?ledger-case=1`).href);
+  await import(appModuleUrl("ledger-case=1"));
   await new Promise((resolve) => setTimeout(resolve, 30));
 
   const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -873,7 +931,7 @@ test("ledger keeps applied conditions separate from edited fields and retries th
     }
     return jsonResponse({});
   };
-  await import(new URL(`file://${appPath}?ledger-applied-case=1`).href);
+  await import(appModuleUrl("ledger-applied-case=1"));
   await new Promise((resolve) => setTimeout(resolve, 30));
 
   const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -1058,7 +1116,7 @@ test("object detail, activity and memory keep an explicit return path with the a
     if (target === "/api/console") return jsonResponse({ sections: {} });
     return jsonResponse({});
   };
-  await import(new URL(`file://${appPath}?object-return-case=1`).href);
+  await import(appModuleUrl("object-return-case=1"));
   await new Promise((resolve) => setTimeout(resolve, 50));
 
   const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -1093,7 +1151,7 @@ test("object detail, activity and memory keep an explicit return path with the a
   assert.equal(nodes.get("#openContextMemoryButton").disabled, false);
   click(nodes.get("#viewContextActivityButton"));
   await fireRoute();
-  assert.equal(windowStub.location.hash, "#/run/activity");
+  assert.equal(windowStub.location.hash, "#/activity");
   assert.equal(nodes.get("#activityContextActions").hidden, false);
   assert.equal(nodes.get("#activityOpenMemoryButton").disabled, false);
   assert.match(nodes.get("#activityContextNote").textContent, /来自对象详情/);
@@ -1131,53 +1189,69 @@ test("object detail, activity and memory keep an explicit return path with the a
   assert.match(nodes.get("#selectedContextScope").textContent, /不能写记忆/);
 });
 
-test("all sixteen route pages expose a per-page A-direction heading and flow banner", () => {
+test("the seven workspaces declare all canonical task pages, field scoping and safety boundaries", () => {
   const pages = [
-    ...html.matchAll(
-      /<section class="task-page" data-task-page="([^"]+)"[^>]*>\s*<header class="page-head">\s*<p class="crumb">([^<]+)<\/p>\s*<h3[^>]*>/g,
-    ),
-  ].map((match) => ({ page: match[1], crumb: match[2].trim() }));
-  assert.equal(pages.length, 16, "each of the sixteen task routes needs one page head");
-  assert.equal(new Set(pages.map((item) => item.page)).size, 16);
-  const expectedCrumbs = {
-    run: "运行 / 当前情况",
-    "run-connections": "运行 / 连接",
-    "run-connection-config": "运行 / 连接 / 配置",
-    "run-connection-detail": "运行 / 连接 / 实例",
-    "run-activity": "运行 / 活动",
-    "run-activity-detail": "运行 / 活动 / 详情",
-    "objects-directory": "会话与对象 / 目录",
-    "objects-detail": "会话与对象 / 对象详情",
-    "objects-memory": "会话与对象 / 会话记忆",
-    "robot-directory": "机器人 / 用途目录",
-    "robot-editor": "机器人 / 用途编辑",
-    "robot-review": "机器人 / 核对并保存",
-    "maintenance-directory": "维护 / 任务目录",
-    "maintenance-diagnostics": "维护 / 排查问题",
-    "maintenance-debug": "维护 / 临时调试",
-    "maintenance-backup": "维护 / 数据保护",
-  };
-  for (const [page, crumb] of Object.entries(expectedCrumbs)) {
-    assert.equal(
-      pages.find((item) => item.page === page)?.crumb,
-      crumb,
-      `${page} must keep its task-root crumb`,
-    );
-  }
-
-  const flowCards = [
-    ...html.matchAll(/<a class="flow-card" href="([^"]+)" data-route="([^"]+)">/g),
+    ...html.matchAll(/<section\b[^>]*\bdata-task-page="([^"]+)"[^>]*>/g),
+  ].map((match) => match[1]);
+  const expectedPages = [
+    "home",
+    "connections-status",
+    "connections-config",
+    "activity-list",
+    "activity-detail",
+    "objects-detail",
+    "objects-memory",
+    "objects-profile",
+    "config-editor",
+    "config-review",
+    "tools-stickers",
+    "tools-qzone",
+    "maintenance-diagnostics",
+    "maintenance-debug",
+    "maintenance-backup",
   ];
-  assert.equal(flowCards.length, 4, "the run page keeps the four continuous-task entries");
   assert.deepEqual(
-    flowCards.map((item) => item[1]),
-    ["#/run/connections", "#/objects", "#/robot/review", "#/maintenance/backup"],
+    pages,
+    expectedPages,
+    "index.html must declare the 15 static task pages across the 7 workspaces",
+  );
+  assert.equal(new Set(pages).size, expectedPages.length);
+
+  const quickCards = [
+    ...html.matchAll(/<a class="quick-card" href="([^"]+)">/g),
+  ];
+  assert.deepEqual(
+    quickCards.map((item) => item[1]),
+    ["#/connections", "#/activity", "#/objects", "#/tools/stickers"],
+    "home workspace must expose the four frequent-task quick links",
+  );
+
+  // Structural placement invariants for redesigned workspaces.
+  const objectsIndex = html.indexOf('id="view-objects"');
+  const configIndex = html.indexOf('id="view-config"');
+  const profileIndex = html.indexOf('id="profilePanel"');
+  assert.ok(
+    objectsIndex >= 0 && profileIndex > objectsIndex && profileIndex < configIndex,
+    "#profilePanel must live inside #view-objects",
+  );
+  const runtimeFieldset =
+    html.match(/<fieldset\b[^>]*id="settingsGroupRuntime"[^>]*>[\s\S]*?<\/fieldset>/)?.[0] ?? "";
+  assert.match(
+    runtimeFieldset,
+    /data-purpose="model"/,
+    "#demoMode fieldset must be scoped to the model config tab",
+  );
+  assert.match(runtimeFieldset, /id="demoMode"/, "#demoMode must live inside settingsGroupRuntime");
+  const advancedTag = html.match(/<details\b[^>]*id="settingsAdvanced"[^>]*>/)?.[0] ?? "";
+  assert.match(
+    advancedTag,
+    /data-purpose="space"/,
+    "#settingsAdvanced must be scoped to space (and shown in full review)",
   );
 
   const flows = [...html.matchAll(/data-flow="([^"]+)"/g)].map((match) => match[1]);
-  assert.ok(flows.length >= 10, "the four continuous flows must explain their steps on route pages");
-  for (const flow of ["connection", "activity", "object", "memory", "config", "debug", "backup"]) {
-    assert.ok(flows.includes(flow), `missing ${flow} flow banner`);
+  for (const flow of ["connection", "debug", "backup"]) {
+    assert.ok(flows.includes(flow), `missing ${flow} flow boundary banner`);
   }
   assert.ok(
     /保存配置 ≠ 启用实例 ≠ 启动进程/.test(html) &&
@@ -1195,7 +1269,7 @@ test("all sixteen route pages expose a per-page A-direction heading and flow ban
   );
 });
 
-test("the A-direction shell keeps every low-frequency real operation reachable", () => {
+test("the local-app shell keeps every low-frequency real operation and global affordance reachable", () => {
   const requiredOperations = [
     "connectionsRefreshButton",
     "connectionDetailActions",
@@ -1206,14 +1280,19 @@ test("the A-direction shell keeps every low-frequency real operation reachable",
     "contextNextButton",
     "viewContextActivityButton",
     "openContextMemoryButton",
+    "openContextProfileButton",
+    "profileFillSubjectButton",
     "activityReturnToObjectButton",
     "activityOpenMemoryButton",
+    "activityClearScopeButton",
+    "ledgerDirtyBadge",
     "objectDetailBackButton",
     "memoryReturnToObjectButton",
     "memoryForm",
     "configForm",
     "discardConfigButton",
     "saveConfigButton",
+    "reviewSummaryText",
     "reviewConflictApplyButton",
     "reviewConflictRefreshButton",
     "startDebugButton",
@@ -1230,6 +1309,12 @@ test("the A-direction shell keeps every low-frequency real operation reachable",
     "refreshBackupsButton",
     "applyPresetButton",
     "pauseToggle",
+    "tokenLoginForm",
+    "onboardingCard",
+    "draftActionBar",
+    "globalDebugBanner",
+    "globalRestartBanner",
+    "commandPaletteDialog",
   ];
   const ids = htmlIds();
   for (const id of requiredOperations) {
@@ -1245,25 +1330,50 @@ test("the A-direction shell keeps every low-frequency real operation reachable",
   );
 });
 
-test("the A-direction stylesheet is warm neutral, serif and single-rail", () => {
-  assert.match(styles, /--paper:\s*#faf9f6/);
-  assert.match(styles, /--side:\s*#f0eeea/);
-  assert.match(styles, /"Source Han Serif SC"/);
-  assert.match(styles, /"SimSun"/);
+test("the single-layer local-app stylesheet keeps warm neutral tokens, native UI fonts, safe z-index layering and responsive rules", () => {
+  assert.match(styles, /--bg:\s*#f6f5f0/);
+  assert.match(styles, /--side:\s*#eeece6/);
+  assert.match(styles, /--surface:\s*#ffffff/);
+  assert.match(styles, /--accent:\s*#2b4c72/);
+  assert.match(styles, /@media \(prefers-color-scheme: dark\)/);
+  assert.match(styles, /--font-ui:/);
+  assert.match(styles, /--font-mono:/);
+  assert.ok(!styles.includes("SimSun"), "stylesheet must not fall back to SimSun");
+  assert.ok(
+    !/@import\s+url\(|url\(\s*['"]?https?:/i.test(styles),
+    "stylesheet must not load external CDN fonts or assets",
+  );
   assert.match(
     styles,
     /grid-template-columns:\s*var\(--sidebar-width\)\s+minmax\(0,\s*1fr\)/,
-    "the shell must not reserve an empty third rail column",
+    "the shell must keep a single sidebar plus fluid main column",
   );
+  assert.match(styles, /\.master-detail\s*\{/);
+  assert.match(styles, /\.subtab-bar\s*\{/);
+  assert.match(styles, /\.onboarding-card\s*\{/);
+  assert.match(styles, /\.draft-action-bar\s*\{/);
+  assert.match(styles, /\.command-dialog\s*\{/);
   assert.match(styles, /\.flow-banner\s*\{/);
-  assert.match(styles, /\.page-head\s*\{/);
+  assert.match(styles, /@media \(max-width: 1120px\)/);
   assert.match(styles, /@media \(max-width: 900px\)/);
-  const aLayer = styles.slice(
-    styles.indexOf("逐页 A 原型：暖中性、线轴与宋体节奏"),
+  assert.match(styles, /@media \(max-width: 520px\)/);
+  assert.match(styles, /@media \(prefers-reduced-motion: reduce\)/);
+
+  // Verify fixed z-index regression: mobile drawer .sidebar must sit above .drawer-scrim.
+  const zIndexOf = (pattern, label) => {
+    const match = styles.match(pattern);
+    assert.ok(match, `missing z-index rule for ${label}`);
+    return Number(match[1]);
+  };
+  const scrimZ = zIndexOf(/\.drawer-scrim\s*\{[^}]*z-index:\s*(\d+)/, ".drawer-scrim");
+  const mobileSidebarZ = zIndexOf(
+    /@media \(max-width: 900px\)\s*\{[\s\S]*?\.sidebar\s*\{[^}]*z-index:\s*(\d+)/,
+    "narrow-screen .sidebar",
   );
-  assert.ok(aLayer.length > 1000, "the A-direction layer must be present");
+  const toastZ = zIndexOf(/\.toast-region\s*\{[^}]*z-index:\s*(\d+)/, ".toast-region");
+  const skipZ = zIndexOf(/\.skip-link\s*\{[^}]*z-index:\s*(\d+)/, ".skip-link");
   assert.ok(
-    !/box-shadow:/.test(aLayer.replace(/box-shadow:\s*none\s*;/g, "")),
-    "the A-direction layer should use thin borders, not shadows",
+    scrimZ < mobileSidebarZ && mobileSidebarZ < toastZ && toastZ < skipZ,
+    `z-index order must satisfy scrim(${scrimZ}) < sidebar(${mobileSidebarZ}) < toast(${toastZ}) < skip(${skipZ})`,
   );
 });

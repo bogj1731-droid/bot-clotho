@@ -9,8 +9,10 @@ import {
   defaultBridgeInstanceDraft,
 } from "./bridge-helpers.js";
 import {
+  CONSOLE_COMMANDS,
   PAGE_TITLES,
   ROBOT_PURPOSES,
+  ROOT_KEYS,
   ROOT_TITLES,
   buildPath,
   legacyViewToPath,
@@ -68,6 +70,7 @@ const state = {
   memoryMeta: null,
   paused: false,
   transportSnapshot: "",
+  transportRestartRequired: false,
   settingsVersion: null,
   settingsMetadata: {},
   settingsPresets: {},
@@ -129,7 +132,37 @@ const elements = {
   railReminder: document.querySelector("#railReminder"),
   authNotice: document.querySelector("#authNotice"),
   authNoticeText: document.querySelector("#authNoticeText"),
+  tokenLoginForm: document.querySelector("#tokenLoginForm"),
+  tokenManualInput: document.querySelector("#tokenManualInput"),
+  tokenManualSubmit: document.querySelector("#tokenManualSubmit"),
+  globalDebugBanner: document.querySelector("#globalDebugBanner"),
+  globalDebugText: document.querySelector("#globalDebugText"),
+  globalDebugOpenButton: document.querySelector("#globalDebugOpenButton"),
+  globalDebugStopButton: document.querySelector("#globalDebugStopButton"),
+  globalRestartBanner: document.querySelector("#globalRestartBanner"),
+  globalRestartText: document.querySelector("#globalRestartText"),
+  globalReconnectButton: document.querySelector("#globalReconnectButton"),
+  navHomeBadge: document.querySelector("#navHomeBadge"),
+  navConnectionsBadge: document.querySelector("#navConnectionsBadge"),
+  navConfigBadge: document.querySelector("#navConfigBadge"),
+  navMaintenanceBadge: document.querySelector("#navMaintenanceBadge"),
   viewTitle: document.querySelector("#viewTitle"),
+  topbarSubtitle: document.querySelector("#topbarSubtitle"),
+  topbarDraftButton: document.querySelector("#topbarDraftButton"),
+  onboardingCard: document.querySelector("#onboardingCard"),
+  onboardingProgress: document.querySelector("#onboardingProgress"),
+  onboardingToggleButton: document.querySelector("#onboardingToggleButton"),
+  onboardingBody: document.querySelector("#onboardingBody"),
+  onboardingSteps: document.querySelector("#onboardingSteps"),
+  draftActionBar: document.querySelector("#draftActionBar"),
+  draftBarText: document.querySelector("#draftBarText"),
+  draftBarDiscardButton: document.querySelector("#draftBarDiscardButton"),
+  draftBarReviewButton: document.querySelector("#draftBarReviewButton"),
+  commandPaletteTrigger: document.querySelector("#commandPaletteTrigger"),
+  commandPaletteDialog: document.querySelector("#commandPaletteDialog"),
+  commandPaletteInput: document.querySelector("#commandPaletteInput"),
+  commandPaletteCloseButton: document.querySelector("#commandPaletteCloseButton"),
+  commandPaletteList: document.querySelector("#commandPaletteList"),
   refreshOverviewButton: document.querySelector("#refreshOverviewButton"),
   overviewError: document.querySelector("#overviewError"),
   overviewRhythm: document.querySelector("#overviewRhythm"),
@@ -272,6 +305,8 @@ const elements = {
   bridgeInstances: document.querySelector("#bridgeInstances"),
   bridgeAddInstance: document.querySelector("#bridgeAddInstance"),
   bridgeModeState: document.querySelector("#bridgeModeState"),
+  bridgePanel: document.querySelector("#bridgePanel"),
+  connectionsError: document.querySelector("#connectionsError"),
   bridgeStatusNote: document.querySelector("#bridgeStatusNote"),
   bridgeStatusList: document.querySelector("#bridgeStatusList"),
   bridgeModuleList: document.querySelector("#bridgeModuleList"),
@@ -316,7 +351,6 @@ const elements = {
   autonomyQuietStart: document.querySelector("#autonomyQuietStart"),
   autonomyQuietEnd: document.querySelector("#autonomyQuietEnd"),
   autonomyTimezone: document.querySelector("#autonomyTimezone"),
-  refreshStatusButton: document.querySelector("#refreshStatusButton"),
   reconnectButton: document.querySelector("#reconnectButton"),
   diagnosticError: document.querySelector("#diagnosticError"),
   diagnosticResult: document.querySelector("#diagnosticResult"),
@@ -349,7 +383,8 @@ const elements = {
   autonomyLastStatus: document.querySelector("#autonomyLastStatus"),
   autonomyLastError: document.querySelector("#autonomyLastError"),
   settingsVersion: document.querySelector("#settingsVersion"),
-  refreshSettingsButton: document.querySelector("#refreshSettingsButton"),
+  settingsAdvanced: document.querySelector("#settingsAdvanced"),
+  formReviewLink: document.querySelector("#formReviewLink"),
   debugLockNote: document.querySelector("#debugLockNote"),
   presetPreview: document.querySelector("#presetPreview"),
   applyPresetButton: document.querySelector("#applyPresetButton"),
@@ -403,6 +438,7 @@ const elements = {
   ledgerRefreshButton: document.querySelector("#ledgerRefreshButton"),
   exportLedgerButton: document.querySelector("#exportLedgerButton"),
   ledgerAppliedInfo: document.querySelector("#ledgerAppliedInfo"),
+  ledgerDirtyBadge: document.querySelector("#ledgerDirtyBadge"),
   ledgerRetryRow: document.querySelector("#ledgerRetryRow"),
   ledgerRetryButton: document.querySelector("#ledgerRetryButton"),
   ledgerRetryHint: document.querySelector("#ledgerRetryHint"),
@@ -420,24 +456,30 @@ const elements = {
   toastRegion: document.querySelector("#toastRegion"),
 };
 
-// 任务架构自己的控件与状态；旧的控件映射保持不动，避免重写已工作的动作。
+// 七工作区任务架构的控件与状态；沿用已有控件与安全契约。
 const taskElements = {
   roots: {
-    run: document.querySelector("#view-run"),
+    home: document.querySelector("#view-home"),
+    connections: document.querySelector("#view-connections"),
+    activity: document.querySelector("#view-activity"),
     objects: document.querySelector("#view-objects"),
-    robot: document.querySelector("#view-robot"),
+    config: document.querySelector("#view-config"),
+    tools: document.querySelector("#view-tools"),
     maintenance: document.querySelector("#view-maintenance"),
   },
   pages: [...document.querySelectorAll("[data-task-page]")],
-  runSummaryHost: document.querySelector('[data-compose="run-summary"]'),
-  runConnectionsHost: document.querySelector('[data-compose="run-connections"]'),
-  runConnectionConfigHost: document.querySelector('[data-compose="run-connection-config"]'),
+  connectionConfigContext: document.querySelector("#connectionConfigContext"),
   connectionConfigFormHost: document.querySelector("#connectionConfigFormHost"),
-  objectsLegacyHost: document.querySelector('[data-compose="objects-legacy"]'),
-  objectsMemoryHost: document.querySelector('[data-compose="objects-memory"]'),
-  robotHeaderHost: document.querySelector('[data-compose="robot-header"]'),
-  purposeConfigHost: document.querySelector('[data-compose="purpose-config"]'),
+  connectionDetailPanel: document.querySelector("#connectionDetailPanel"),
+  connectionDetailBackButton: document.querySelector("#connectionDetailBackButton"),
+  objectsMasterDetail: document.querySelector(".master-detail-objects"),
+  openContextProfileButton: document.querySelector("#openContextProfileButton"),
+  profileContextHintBar: document.querySelector("#profileContextHintBar"),
+  profileContextHint: document.querySelector("#profileContextHint"),
+  profileFillSubjectButton: document.querySelector("#profileFillSubjectButton"),
   purposeConfigFormHost: document.querySelector("#purposeConfigFormHost"),
+  purposePersonaHost: document.querySelector("#purposePersonaHost"),
+  purposeInteractionHost: document.querySelector("#purposeInteractionHost"),
   personaEffectiveHost: document.querySelector("#personaEffectiveHost"),
   profilePanel: document.querySelector("#profilePanel"),
   profileSubjectKey: document.querySelector("#profileSubjectKey"),
@@ -513,11 +555,8 @@ const taskElements = {
   candidateTasksReason: document.querySelector("#candidateTasksReason"),
   candidateTasksList: document.querySelector("#candidateTasksList"),
   purposeSpaceHost: document.querySelector("#purposeSpaceHost"),
-  reviewMetaHost: document.querySelector('[data-compose="review-meta"]'),
   reviewFormHost: document.querySelector("#reviewFormHost"),
-  maintenanceDiagnosticsHost: document.querySelector('[data-compose="maintenance-diagnostics"]'),
-  maintenanceDebugHost: document.querySelector('[data-compose="maintenance-debug"]'),
-  maintenanceBackupHost: document.querySelector('[data-compose="maintenance-backup"]'),
+  reviewReturnButton: document.querySelector("#reviewReturnButton"),
   connectionsRefreshButton: document.querySelector("#connectionsRefreshButton"),
   connectionsContext: document.querySelector("#connectionsContext"),
   connectionDetailTitle: document.querySelector("#connectionDetailTitle"),
@@ -528,6 +567,7 @@ const taskElements = {
   activityContextActions: document.querySelector("#activityContextActions"),
   activityReturnToObjectButton: document.querySelector("#activityReturnToObjectButton"),
   activityOpenMemoryButton: document.querySelector("#activityOpenMemoryButton"),
+  activityClearScopeButton: document.querySelector("#activityClearScopeButton"),
   activityDetailContext: document.querySelector("#activityDetailContext"),
   activityDetailError: document.querySelector("#activityDetailError"),
   activityDetailBody: document.querySelector("#activityDetailBody"),
@@ -598,55 +638,68 @@ const SECRET_PATH_PATTERN = /(apikey|api_key|secret|token|cookie|password)/i;
 const MASKED_VALUE = "（写保护字段：不以明文显示）";
 
 const PURPOSE_META = {
-  persona: {
-    title: "人格",
-    description: "当前人格快照、名称与来源；人格包内容不在网页编辑，避免猜测未返回的覆盖。",
-    context: "正在编辑：人格名称与当前人格快照",
-  },
   model: {
-    title: "模型与工具",
-    description: "AI 服务、模型、推理强度、联网搜索与工具调用上限；密钥留空表示不更改。",
-    context: "正在编辑：模型、搜索与工具字段",
+    title: "基础与模型",
+    description: "AI 服务、模型、推理强度、联网搜索、工具调用上限与本地演示模式；密钥留空保持原值。",
+    context: "正在编辑：运行模式、模型、联网搜索与工具上限",
+  },
+  persona: {
+    title: "人格与草稿",
+    description: "当前生效人格只读快照、人格名称与低频人格工作室草稿；批准不等于发布。",
+    context: "正在编辑：人格名称与人格草稿",
   },
   interaction: {
-    title: "互动方式",
-    description: "长期记忆、表情阈值、输入与打字延迟、主动离开、主动回访与行为策略。",
-    context: "正在编辑：互动与自动行为字段",
+    title: "互动与安全",
+    description: "行为预设、自动行动与允许名单、长期记忆、表情库策略、打字延迟、主动离开与回访。",
+    context: "正在编辑：互动策略、允许名单与自动行为",
   },
   space: {
-    title: "空间与媒体",
-    description: "QQ 空间登录与发布、评论轮询、定时空间，以及素材库与表情库操作。",
-    context: "正在编辑：空间与素材字段和操作",
+    title: "空间与扩展",
+    description: "四个已接入扩展开关、QQ 空间策略，以及折叠区内的空间评论轮询与定时空间参数。",
+    context: "正在编辑：空间策略与扩展开关",
   },
 };
 
-// 字段集的归属只按 legend 匹配一次；未知字段集不会被静默隐藏，而是回到“核对”页提示。
+// 字段集的归属只按 legend 匹配一次；未知字段集不会被静默隐藏，而是回到“核对并保存”页提示。
 const FIELDSET_PURPOSE_RULES = [
+  ["运行模式", "model"],
   ["人格", "persona"],
   ["AI 服务", "model"],
   ["联网搜索", "model"],
   ["工具调用", "model"],
   ["长期记忆", "interaction"],
+  ["表情库策略", "interaction"],
   ["表情库", "interaction"],
   ["输入前延迟", "interaction"],
   ["打字延迟", "interaction"],
   ["主动离开聊天", "interaction"],
   ["主动回访", "interaction"],
+  ["行为策略与允许名单", "interaction"],
   ["行为策略", "interaction"],
   ["QQ 官方", "connection"],
   ["OneBot", "connection"],
   ["Bridge 平台实例", "connection"],
   ["Bridge 实例", "connection"],
-  ["运行与显示", "connection"],
-  ["QQ 空间", "space"],
+  ["空间评论轮询", "space"],
   ["空间评论", "space"],
+  ["QQ 空间", "space"],
   ["定时空间", "space"],
 ];
 
 const taskState = {
   route: null,
   routeSerial: 0,
-  composed: false,
+  reviewReturnHash: "",
+  pendingFocus: null,
+  activityScopeSuppressed: false,
+  onboardingExpanded: null,
+  commandPalette: {
+    open: false,
+    query: "",
+    items: [],
+    selectedIndex: 0,
+    returnFocus: null,
+  },
   objects: {
     kind: "person",
     query: "",
@@ -862,6 +915,7 @@ function safeServerText(value, fallback = "请求失败，请稍后重试。") {
     elements.qqSecret,
     elements.onebotToken,
     elements.webSearchApiKey,
+    elements.tokenManualInput,
   ]) {
     const secret = input?.value?.trim();
     if (secret) text = text.split(secret).join("[已隐藏]");
@@ -892,8 +946,9 @@ function setInlineError(node, message) {
 }
 
 function showToast(message, kind = "info") {
+  if (!elements.toastRegion) return;
   const toast = document.createElement("div");
-  toast.className = `toast${kind === "error" ? " is-error" : ""}`;
+  toast.className = `toast${kind === "error" ? " toast-error" : ""}`;
   toast.textContent = safeServerText(message);
   elements.toastRegion.append(toast);
   window.setTimeout(() => toast.remove(), 3600);
@@ -1162,17 +1217,17 @@ function displayAiReady(value) {
 }
 
 function statusClass(value) {
-  if (value === true) return "is-connected";
-  if (value === false) return "is-unavailable";
+  if (value === true) return "is-ok";
+  if (value === false) return "is-danger";
   const normalized = String(value || "").toLowerCase();
-  if (
-    normalized.includes("未确认") ||
-    ["未连接", "未就绪", "未启用"].some((text) => normalized.includes(text))
-  ) {
-    return "is-unavailable";
+  if (normalized.includes("未确认") || normalized.includes("暂停") || normalized.includes("演示")) {
+    return "is-warn";
   }
-  if (["已连接", "已就绪", "已启用"].some((text) => normalized.includes(text))) {
-    return "is-connected";
+  if (["未连接", "未就绪", "未启用"].some((text) => normalized.includes(text))) {
+    return "is-danger";
+  }
+  if (["已连接", "已就绪", "已启用", "运行中", "运行时"].some((text) => normalized.includes(text))) {
+    return "is-ok";
   }
   return "";
 }
@@ -1232,8 +1287,11 @@ function renderStatus() {
   setNodeText(elements.serverBadge, state.serverReachable ? "控制台已连接" : "未连接");
   setNodeText(elements.demoBadge, demoText);
   setNodeText(elements.mobileDemoBadge, demoText);
-  elements.connectionBadge.className = `badge ${state.serverReachable ? "badge-connected" : "badge-neutral"}`;
-  elements.serverBadge.className = `badge ${state.serverReachable ? "badge-connected" : "badge-neutral"}`;
+  elements.connectionBadge.className = `badge ${state.serverReachable ? "is-ok" : "badge-neutral"}`;
+  elements.serverBadge.className = `badge ${state.serverReachable ? "is-ok" : "badge-neutral"}`;
+  const demoBadgeClass = `badge ${demo === true ? "badge-demo" : demo === false ? "is-ok" : "badge-neutral"}`;
+  if (elements.demoBadge) elements.demoBadge.className = demoBadgeClass;
+  if (elements.mobileDemoBadge) elements.mobileDemoBadge.className = demoBadgeClass;
 
   elements.pauseToggle.checked = Boolean(status?.paused);
   state.paused = Boolean(status?.paused);
@@ -1241,7 +1299,9 @@ function renderStatus() {
     elements.pauseLabel,
     status ? pauseText : "当前未知",
   );
-  elements.policyPaused.checked = Boolean(status?.paused);
+  if (!state.settingsDirty && elements.policyPaused) {
+    elements.policyPaused.checked = Boolean(status?.paused);
+  }
   elements.mobilePauseButton.setAttribute(
     "aria-pressed",
     state.paused ? "true" : "false",
@@ -1253,21 +1313,21 @@ function renderStatus() {
   elements.mobilePauseButton.title = state.paused ? "恢复机器人" : "暂停机器人";
 
   const statusMappings = [
-    [elements.sideServer?.parentElement, serverText],
-    [elements.sideAi?.parentElement, aiText],
-    [elements.sideQq?.parentElement, qqText],
-    [elements.sideOnebot?.parentElement, onebotText],
-    [elements.sideQzone?.parentElement, qzoneText],
+    [elements.sideServer, serverText],
+    [elements.sideAi, aiText],
+    [elements.sideQq, qqText],
+    [elements.sideOnebot, onebotText],
+    [elements.sideQzone, qzoneText],
   ];
-  for (const [row, value] of statusMappings) {
-    if (!row) continue;
-    row.classList.remove("is-connected", "is-unavailable");
+  for (const [node, value] of statusMappings) {
+    if (!node) continue;
+    node.classList.remove("is-ok", "is-warn", "is-danger");
     const className = statusClass(value);
-    if (className) row.classList.add(className);
+    if (className) node.classList.add(className);
   }
 
   if (!state.token || state.authInvalid) {
-    setNodeText(elements.railReminder, "等待有效控制台链接");
+    setNodeText(elements.railReminder, "等待有效控制台链接或手动粘贴口令");
   } else if (!state.serverReachable) {
     setNodeText(elements.railReminder, "控制台暂不可达");
   } else if (status?.paused) {
@@ -1275,9 +1335,12 @@ function renderStatus() {
   } else if (demo === true) {
     setNodeText(elements.railReminder, "本地演示模式");
   } else {
-    setNodeText(elements.railReminder, "等待适配器状态");
+    setNodeText(elements.railReminder, "本地服务运行中");
   }
   renderOverviewProblems();
+  renderOnboarding();
+  renderNavBadges();
+  renderGlobalBanners();
 }
 
 function extractStatus(payload) {
@@ -1291,10 +1354,12 @@ function extractStatus(payload) {
     isPlainObject(policy) ? policy.paused : undefined,
   );
   const aiReady = firstDefined(
+    data.aiReady,
     data.aiKeyReady,
     data.aiKeyConfigured,
     data.apiKeyReady,
     data.apiKeyConfigured,
+    readPath(data, "ai.ready"),
     readPath(data, "ai.keyReady"),
     readPath(data, "ai.configured"),
     readPath(data, "ai.apiKeyConfigured"),
@@ -1614,7 +1679,7 @@ function bridgeFieldLabel(labelText, control, className = "field") {
 
 function createBridgeInstanceRow(draft) {
   const row = document.createElement("div");
-  row.className = "console-item bridge-instance-row";
+  row.className = "bridge-instance-editor";
   row.dataset.bridgeInstance = "true";
   row.dataset.baseInstanceId = draft.baseInstanceId || draft.instanceId || "";
 
@@ -1732,14 +1797,6 @@ function addBridgeInstanceRow() {
   elements.bridgeInstances.append(createBridgeInstanceRow(draft));
   markSettingsDirty();
   showToast("已添加默认关闭的 Bridge 实例；保存前不会启动。");
-}
-
-function expectedAccountIdForInstance(instanceId) {
-  const draft = collectBridgeInstanceDrafts().find(
-    (item) =>
-      item.instanceId === instanceId || item.baseInstanceId === instanceId,
-  );
-  return draft?.expectedAccountId?.trim() ?? "";
 }
 
 function normalizeBridgeBaseline(config) {
@@ -1869,7 +1926,22 @@ function bridgeStateFact(row) {
 
 function createBridgeStatusRow(row) {
   const card = document.createElement("div");
-  card.className = "console-item bridge-instance";
+  const isSelected =
+    taskState.route?.page === "connections-detail" &&
+    String(taskState.route?.params?.connectionId ?? "") === row.instanceId;
+  card.className = `console-item bridge-instance${isSelected ? " is-selected" : ""}`;
+  card.dataset.connectionId = row.instanceId;
+  const detailPath = buildPath({
+    root: "connections",
+    page: "connections-detail",
+    params: { connectionId: row.instanceId },
+  });
+  card.addEventListener("click", (event) => {
+    if (typeof event?.target?.closest === "function" && event.target.closest("a, button")) {
+      return;
+    }
+    if (row.instanceId) routeTo(detailPath);
+  });
   const title = document.createElement("strong");
   title.textContent = `${row.label}（${row.instanceId}）`;
   card.append(title);
@@ -1879,22 +1951,22 @@ function createBridgeStatusRow(row) {
     bridgeFactLine(
       "连接",
       bridgeTransportFact(row),
-      row.transportConnected ? "" : row.declaredEnabled ? "warning" : "",
+      row.transportConnected ? "" : row.declaredEnabled ? "warn" : "",
     ),
     bridgeFactLine(
       "账号核验",
       bridgeAccountFact(row),
-      row.accountMismatch ? "danger" : row.accountVerified ? "success" : "",
+      row.accountMismatch ? "danger" : row.accountVerified ? "ok" : "",
     ),
     bridgeFactLine(
       "当前 owner",
       bridgeOwnerFact(row),
-      row.owner ? "success" : "",
+      row.owner ? "ok" : "",
     ),
     bridgeFactLine(
       "运行状态",
       bridgeStateFact(row),
-      row.declaredEnabled && !row.running ? "warning" : "",
+      row.declaredEnabled && !row.running ? "warn" : "",
     ),
   );
 
@@ -1918,11 +1990,7 @@ function createBridgeStatusRow(row) {
   }
   const detailLink = document.createElement("a");
   detailLink.className = "small-button";
-  detailLink.href = buildPath({
-    root: "run",
-    page: "run-connection-detail",
-    params: { connectionId: row.instanceId },
-  });
+  detailLink.href = detailPath;
   detailLink.textContent = "查看详情";
   card.append(detailLink);
   if (row.managementAvailable) {
@@ -1961,9 +2029,9 @@ function bridgeTargetDescription(instanceId) {
   let draft = null;
   try {
     draft =
-      bridgeInstanceDraftsFromConfig(state.config ?? {}).find(
-        (item) => item.instanceId === instanceId,
-      ) ?? null;
+      bridgeInstanceDraftsFromConfig(
+        state.settingsBaseline?.bridges ?? state.config?.bridges ?? {},
+      ).find((item) => item.instanceId === instanceId) ?? null;
   } catch {
     draft = null;
   }
@@ -2017,7 +2085,7 @@ function renderBridgeStatus() {
   }
   if (!view.rows.length) {
     const empty = document.createElement("p");
-    empty.className = "console-empty";
+    empty.className = "field-note";
     empty.textContent =
       mode === "managed"
         ? "没有实例。添加实例时默认关闭；保存后仍需显式启动。"
@@ -2032,7 +2100,7 @@ function renderBridgeStatus() {
   }
   if (!view.modules.length) {
     const empty = document.createElement("p");
-    empty.className = "console-empty";
+    empty.className = "field-note";
     empty.textContent =
       "模块清单不可用；不会用 NapCat 能力替代未知模块。";
     elements.bridgeModuleList.append(empty);
@@ -2068,7 +2136,7 @@ async function runBridgeAction(instanceId, action) {
   try {
     const body = {};
     if (action === "switch") {
-      const expected = expectedAccountIdForInstance(instanceId);
+      const expected = String(savedExpectedAccountId(instanceId) ?? "").trim();
       if (expected) body.expectedAccountId = expected;
     }
     const payload = await requestJson(
@@ -2096,16 +2164,16 @@ async function runBridgeAction(instanceId, action) {
   }
 }
 
-async function loadSettings({ notify = false } = {}) {
+async function loadSettings({ notify = false, preserveDraft = false } = {}) {
   if (!state.token) return false;
   try {
     const payload = await requestJson("/api/settings");
-    applySettingsPayload(payload);
+    applySettingsPayload(payload, { preserveDraft });
     loadQzoneCommentsStatus().catch(() => {});
     if (notify) showToast("设置已读取。");
     return true;
   } catch (error) {
-    state.configLoaded = false;
+    if (!preserveDraft) state.configLoaded = false;
     setInlineError(elements.configError, getErrorMessage(error));
     if (notify) showToast(getErrorMessage(error), "error");
     return false;
@@ -2524,7 +2592,10 @@ function renderSettingsMeta() {
     body.append(row);
   }
   table.append(head, body);
-  container.append(table);
+  const tableWrap = document.createElement("div");
+  tableWrap.className = "table-wrap";
+  tableWrap.append(table);
+  container.append(tableWrap);
 }
 
 const SETTINGS_GROUPS = {
@@ -2676,33 +2747,87 @@ function applySettingsGroup(group, { focus = false } = {}) {
   }
 }
 
+function purposeForConfigPath(path) {
+  const key = String(path ?? "");
+  if (key === "persona.name" || key.startsWith("persona.")) return "persona";
+  if (
+    key === "demo" ||
+    key.startsWith("ai.") ||
+    key.startsWith("webSearch.") ||
+    key === "maxToolCallsPerTurn"
+  ) {
+    return "model";
+  }
+  if (key.startsWith("qq.") || key.startsWith("onebot.") || key.startsWith("bridges.")) {
+    return "connection";
+  }
+  if (
+    key.startsWith("qzone.") ||
+    key.startsWith("qzoneComments.") ||
+    key.startsWith("autonomy.")
+  ) {
+    return "space";
+  }
+  if (
+    key.startsWith("policy.") ||
+    key.startsWith("memory.") ||
+    key.startsWith("stickers.") ||
+    key === "inputDelayMs" ||
+    key.startsWith("replyDelay.") ||
+    key.startsWith("chatExit.") ||
+    key.startsWith("followUp.")
+  ) {
+    return "interaction";
+  }
+  return "";
+}
+
+function purposeLabel(purpose) {
+  const labels = {
+    connection: "连接配置",
+    model: "基础与模型",
+    persona: "人格与草稿",
+    interaction: "互动与安全",
+    space: "空间与扩展",
+  };
+  return labels[purpose] ?? "配置";
+}
+
+function routeForConfigPurpose(purpose) {
+  if (purpose === "connection") return "#/connections/config";
+  if (ROBOT_PURPOSES.includes(purpose)) return `#/config/${purpose}`;
+  return "#/config/review";
+}
+
+function jumpToConfigField(path) {
+  const entry = SETTINGS_FIELD_INDEX.find((item) => item[0] === path);
+  if (entry) {
+    activateSettingsSearchResult({
+      id: entry[1],
+      path: entry[0],
+      label: entry[2],
+      group: entry[3],
+    });
+    return;
+  }
+  const purpose = purposeForConfigPath(path);
+  routeTo(routeForConfigPurpose(purpose));
+}
+
 function activateSettingsSearchResult(item) {
+  if (elements.settingsSearchResults) {
+    elements.settingsSearchResults.hidden = true;
+  }
   const node = document.getElementById(item.id);
   const fieldset =
     node && typeof node.closest === "function" ? node.closest("fieldset") : null;
-  const purpose = fieldset?.dataset.purpose ?? "";
-  const target =
-    purpose === "connection"
-      ? "#/run/connections/config"
-      : ROBOT_PURPOSES.includes(purpose)
-        ? `#/robot/${purpose}`
-        : purpose
-          ? "#/robot/review"
-          : "";
-  const current = buildPath(parseRoute(window.location.hash || "#/run"));
-  const jump = () => {
-    if (item.group === "advanced") {
-      const advanced = document.querySelector("#settingsAdvanced");
-      if (advanced) advanced.open = true;
-    }
-    goToSection(`#${item.id}`, true);
-  };
-  if (target && target !== current) {
-    routeTo(target);
-    setTimeout(jump, 0);
-    return;
-  }
-  jump();
+  const purpose = fieldset?.dataset?.purpose || purposeForConfigPath(item.path);
+  const target = routeForConfigPurpose(purpose);
+  const openAdvanced =
+    item.group === "advanced" ||
+    String(item.path ?? "").startsWith("qzoneComments.") ||
+    String(item.path ?? "").startsWith("autonomy.");
+  navigateAndFocus(target, `#${item.id}`, { openAdvanced, announce: true });
 }
 
 function renderSettingsSearch(query) {
@@ -2711,19 +2836,20 @@ function renderSettingsSearch(query) {
   container.replaceChildren();
   const text = String(query ?? "").trim().toLowerCase();
   if (!text) {
-    setNodeText(
-      container,
-      "输入关键词后显示匹配字段；技术键、默认值与范围仍以字段元数据为准。",
-    );
+    container.hidden = true;
     return;
   }
+  container.hidden = false;
   const matches = SETTINGS_FIELD_INDEX.filter(
     (item) =>
       item[0].toLowerCase().includes(text) ||
       item[2].toLowerCase().includes(text),
   ).slice(0, 12);
   if (!matches.length) {
-    setNodeText(container, `没有匹配“${query}”的字段；试试中文用途或技术键的一部分。`);
+    const empty = document.createElement("span");
+    empty.className = "field-note";
+    empty.textContent = `没有匹配“${query}”的字段；试试中文用途或技术键的一部分。`;
+    container.append(empty);
     return;
   }
   for (const item of matches) {
@@ -2735,17 +2861,16 @@ function renderSettingsSearch(query) {
     const path = document.createElement("code");
     path.textContent = item[0];
     const group = document.createElement("span");
-    group.textContent =
-      item[3] === "advanced"
-        ? "高级设置"
-        : SETTINGS_GROUPS[item[3]]?.label ?? item[3];
+    group.textContent = purposeLabel(purposeForConfigPath(item[0]));
     button.append(label, path, group);
-    button.addEventListener("click", () => activateSettingsSearchResult({
-      id: item[1],
-      path: item[0],
-      label: item[2],
-      group: item[3],
-    }));
+    button.addEventListener("click", () => {
+      activateSettingsSearchResult({
+        id: item[1],
+        path: item[0],
+        label: item[2],
+        group: item[3],
+      });
+    });
     container.append(button);
   }
 }
@@ -2763,6 +2888,8 @@ function renderSettingsDraftState() {
   }
   renderPurposeDraftBanner();
   renderReviewPanel();
+  renderDraftBar();
+  renderNavBadges();
 }
 
 function discardSettingsDraft() {
@@ -2809,49 +2936,72 @@ function renderOverviewProblems() {
   }
 
   const bridge = state.bridgeStatus;
-  if (!bridge || bridge.ok === false || !Array.isArray(bridge.instances)) {
-    setNodeText(
-      elements.overviewProblemBridge,
-      bridge?.reason ? `未读取到实例状态：${bridge.reason}` : "尚未读取 Bridge 运行状态",
-    );
+  if (!bridge) {
+    setNodeText(elements.overviewProblemBridge, "尚未读取 Bridge 运行状态");
   } else {
-    const instances = bridge.instances;
-    const declared = instances.filter((item) => item.enabled || item.declaredEnabled);
-    const notRunning = declared.filter((item) => !(item.running || item.ready));
-    setNodeText(
-      elements.overviewProblemBridge,
-      instances.length
-        ? `共 ${instances.length} 个实例；配置声明启用 ${declared.length} 个，其中 ${notRunning.length} 个未运行或未就绪。运行操作在设置页逐行确认。`
-        : "没有配置 Bridge 实例；需要时在设置页添加并保存，再显式启动。",
-    );
+    const view = bridgeStatusView(bridge);
+    if (!view.available || bridge.ok === false) {
+      setNodeText(
+        elements.overviewProblemBridge,
+        view.globalError || bridge.reason
+          ? `未读取到实例状态：${safeServerText(view.globalError || bridge.reason)}`
+          : "Bridge 运行状态不可用",
+      );
+    } else if (view.requiresRestart) {
+      setNodeText(
+        elements.overviewProblemBridge,
+        `配置已保存为 ${view.configuredMode} 模式，当前仍以 ${view.mode} 模式运行；请手动重启服务后生效。`,
+      );
+    } else if (!view.rows.length) {
+      setNodeText(
+        elements.overviewProblemBridge,
+        view.mode === "managed"
+          ? "managed 模式没有配置 Bridge 实例；需要时在“连接配置”添加并保存，再显式启动。"
+          : "当前为 legacy 模式，沿用 OneBot 旧配置。",
+      );
+    } else {
+      const declared = view.rows.filter((item) => item.declaredEnabled);
+      const notReady = declared.filter((item) => !item.ready);
+      const mismatches = view.rows.filter((item) => item.accountMismatch);
+      const parts = [`共 ${view.rows.length} 个实例`, `配置声明启用 ${declared.length} 个`];
+      if (notReady.length) parts.push(`其中 ${notReady.length} 个未就绪`);
+      if (mismatches.length) parts.push(`${mismatches.length} 个账号核验不一致`);
+      setNodeText(
+        elements.overviewProblemBridge,
+        `${parts.join("，")}；运行启停与切换请在“连接”页逐项确认。`,
+      );
+    }
   }
 
   if (!state.backups) {
     setNodeText(
       elements.overviewProblemBackup,
-      "备份创建与恢复前验证在诊断页逐项读取；概览不做推断",
+      "备份创建与恢复前验证在维护页逐项读取；总览不做推断",
     );
   } else {
-    const lines = Array.isArray(state.backups.lines) ? state.backups.lines : [];
-    const failed = lines.filter((line) => line?.lastSuccess === false);
+    const failed = failedBackupLineCount(state.backups);
     setNodeText(
       elements.overviewProblemBackup,
-      failed.length
-        ? `${failed.length} 条备份线路报告上次未成功；打开诊断页查看原因与下一步。`
-        : "已读取备份线路状态；创建与验证仍需在诊断页显式操作",
+      failed
+        ? `${failed} 条备份线路报告上次存在错误；打开维护页查看原因与下一步。`
+        : "已读取备份线路状态；创建与验证仍需在维护页显式操作",
     );
   }
 }
 
 function renderPresetPreview() {
   const target = elements.presetPreview;
-  if (!target) return;
   const draft = state.presetDraft;
+  const entries = draft ? flattenConfig(draft.patch) : new Map();
+  if (elements.applyPresetButton) {
+    elements.applyPresetButton.disabled =
+      state.settingsLocked || !draft || entries.size === 0;
+  }
+  if (!target) return;
   if (!draft) {
     target.textContent = "选择一个预设查看将要修改的字段；预览不会保存，也不会跳过 expectedVersion。";
     return;
   }
-  const entries = flattenConfig(draft.patch);
   if (!entries.size) {
     target.textContent = `预设「${PRESET_LABELS[draft.name] ?? draft.name}」没有可应用的字段。`;
     return;
@@ -2922,6 +3072,7 @@ function applySettingsPayload(payload, { preserveDraft = false } = {}) {
   renderPresetPreview();
   renderDebugStatus();
   renderSettingsDraftState();
+  renderOnboarding();
 }
 
 async function patchSettings(patch, { successMessage = "设置已保存" } = {}) {
@@ -2954,11 +3105,11 @@ async function saveSettings(options = {}) {
   }
   if (taskState.reviewConflict?.entries?.length) {
     const message =
-      "还有未解决的配置冲突：原草稿已保留，请在「机器人 → 核对并保存」逐字段选择后再保存。";
+      "还有未解决的配置冲突：原草稿已保留，请在「配置 → 核对并保存」逐字段选择后再保存。";
     setInlineError(elements.configError, message);
     setNodeText(elements.configSaveState, "存在未解决的冲突");
     showToast(message, "error");
-    routeTo("#/robot/review");
+    routeTo("#/config/review");
     return;
   }
 
@@ -2991,19 +3142,22 @@ async function saveSettings(options = {}) {
     applySettingsPayload(response);
     const needsRestart =
       transportChanged || response?.transportRestartRequired === true;
+    state.transportRestartRequired = needsRestart;
     setNodeText(
       elements.configSaveState,
       `已保存（版本 ${state.settingsVersion ?? "未知"}）${needsRestart ? " · 连接设置需重启生效" : ""}`,
     );
     elements.reconnectNotice.hidden = !needsRestart;
+    renderGlobalBanners();
+    renderNavBadges();
     showToast("设置已保存。");
     await Promise.allSettled([
       loadStatus(),
       loadQzoneCommentsStatus(),
       loadBridgeStatus(),
     ]);
-    if (taskState.route?.page === "run-connection-config") {
-      routeTo("#/run/connections");
+    if (taskState.route?.page === "connections-config") {
+      routeTo("#/connections");
     }
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
@@ -3051,7 +3205,7 @@ async function saveSettings(options = {}) {
             "配置已被其他页面修改（409）。原始基线与你的草稿都已保留，服务端最新值没有覆盖草稿；请逐字段选择「保留我的」或「采用新的」，未改字段会保留服务端最新值。",
           );
           showToast("保存冲突；请在核对页逐字段选择后再次保存。", "error");
-          routeTo("#/robot/review");
+          routeTo("#/config/review");
           return;
         }
         setNodeText(
@@ -3059,7 +3213,7 @@ async function saveSettings(options = {}) {
           "服务端已更新无关字段；草稿未变，请再次保存",
         );
         showToast("服务端已更新其他字段；草稿未覆盖，请再次保存。", "error");
-        routeTo("#/robot/review");
+        routeTo("#/config/review");
       } catch (refreshError) {
         setNodeText(elements.configSaveState, "冲突：无法读取最新配置");
         setInlineError(
@@ -3086,25 +3240,42 @@ async function changePause(checked) {
     return;
   }
   elements.pauseToggle.disabled = true;
+  if (elements.mobilePauseButton) elements.mobilePauseButton.disabled = true;
   setInlineError(elements.configError, "");
   try {
-    await patchSettings(
-      { policy: { paused: checked } },
-      { successMessage: checked ? "机器人已暂停。" : "机器人已恢复。" },
-    );
-    state.paused = checked;
-    if (elements.policyPaused) elements.policyPaused.checked = checked;
-    await loadStatus();
+    if (state.settingsVersion === null) {
+      await loadSettings({ preserveDraft: true });
+    }
+    const expectedVersion = Number(state.settingsVersion);
+    if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+      throw new ApiError(
+        "无法读取当前配置版本，已取消暂停切换。",
+        0,
+        "VERSION_UNAVAILABLE",
+      );
+    }
+    await requestJson("/api/pause", {
+      method: "POST",
+      body: { paused: Boolean(checked), expectedVersion },
+    });
+    state.paused = Boolean(checked);
+    if (elements.policyPaused) elements.policyPaused.checked = Boolean(checked);
+    showToast(checked ? "机器人已暂停。" : "机器人已恢复。");
+    await Promise.allSettled([
+      loadStatus(),
+      loadSettings({ preserveDraft: true }),
+    ]);
   } catch (error) {
     elements.pauseToggle.checked = state.paused;
     if (error instanceof ApiError && error.status === 409) {
-      await loadSettings();
-      showToast("暂停状态保存冲突，已刷新最新配置。", "error");
+      await loadSettings({ preserveDraft: true });
+      showToast("暂停状态保存冲突，已刷新最新配置版本，请重试。", "error");
     } else {
       showToast(getErrorMessage(error), "error");
     }
   } finally {
     elements.pauseToggle.disabled = false;
+    if (elements.mobilePauseButton) elements.mobilePauseButton.disabled = false;
   }
 }
 
@@ -3179,28 +3350,25 @@ function renderCapabilityList(capabilities) {
   container.replaceChildren();
   const entries = capabilityEntries(capabilities);
   if (!entries.length) {
-    const note = document.createElement("p");
+    const note = document.createElement("li");
     note.className = "field-note";
     note.textContent = "服务未返回能力与原因说明。";
     container.append(note);
     return;
   }
-  const list = document.createElement("ul");
-  list.className = "capability-list";
   for (const entry of entries) {
     const item = document.createElement("li");
-    item.className = entry.available === false ? "is-unavailable" : "is-available";
+    item.className = entry.available === false ? "is-danger" : "is-ok";
     const name = document.createElement("strong");
-    name.textContent = entry.name;
+    name.textContent = `${entry.name} `;
     const stateText = document.createElement("span");
     stateText.textContent =
       entry.available === false
         ? `不可用${entry.reason ? `：${safeServerText(entry.reason, "")}` : "（服务未说明原因）"}`
         : "可用";
-    item.append(name, document.createTextNode(" "), stateText);
-    list.append(item);
+    item.append(name, stateText);
+    container.append(item);
   }
-  container.append(list);
 }
 
 function renderRuntime(payload) {
@@ -3246,6 +3414,13 @@ function renderRuntime(payload) {
     }
   }
   renderCapabilityList(data.capabilities);
+  if (
+    isPlainObject(data.debug) &&
+    (data.debug.active === true || isPlainObject(data.debug.session)) &&
+    !state.debugLoadedAt
+  ) {
+    loadDebugStatus().catch(() => {});
+  }
   if (data.available === false) {
     setInlineError(
       elements.overviewError,
@@ -3794,6 +3969,27 @@ function syncLedgerControls() {
   if (elements.ledgerRefreshButton) elements.ledgerRefreshButton.disabled = pending;
 }
 
+function ledgerConditionsEqual(left, right) {
+  if (!left || !right) return false;
+  return (
+    String(left.routeId ?? "") === String(right.routeId ?? "") &&
+    String(left.userId ?? "") === String(right.userId ?? "") &&
+    String(left.from ?? "") === String(right.from ?? "") &&
+    String(left.to ?? "") === String(right.to ?? "") &&
+    Number(left.limit ?? LEDGER_PAGE_LIMIT) === Number(right.limit ?? LEDGER_PAGE_LIMIT)
+  );
+}
+
+function syncLedgerDirtyBadge() {
+  if (!elements.ledgerDirtyBadge) return;
+  if (!state.ledger.applied) {
+    elements.ledgerDirtyBadge.hidden = true;
+    return;
+  }
+  const current = collectLedgerConditions();
+  elements.ledgerDirtyBadge.hidden = ledgerConditionsEqual(current, state.ledger.applied);
+}
+
 function renderLedgerPage(payload) {
   const data = isPlainObject(payload) ? payload : {};
   const items = Array.isArray(data.items) ? data.items : [];
@@ -3815,12 +4011,14 @@ function renderLedgerPage(payload) {
   const conditions = ledgerConditionsLabel(state.ledger.applied);
   setNodeText(
     elements.ledgerAppliedInfo,
-    `当前显示：第 ${page} 页 · ${conditions}。修改上方条件后点“查询”才会从第一页应用新条件。`,
+    `当前显示：第 ${page} 页 · ${conditions}。修改上方条件后点“应用筛选”才会从第一页应用新条件。`,
   );
   setNodeText(
     elements.ledgerExportScope,
     `导出范围：第 ${page} 页（${conditions}，${state.ledger.cursor ? `游标 ${state.ledger.cursor}` : "第一页"}）。服务端记录可能继续变化，不承诺不可变快照；撤回正文与秘密不会包含在导出中。`,
   );
+  syncLedgerDirtyBadge();
+  updateActivityContextNote();
 }
 
 function ledgerIntent(kind) {
@@ -3995,6 +4193,13 @@ function backupLineEntries(status) {
   }));
 }
 
+function failedBackupLineCount(status) {
+  if (!isPlainObject(status)) return 0;
+  return backupLineEntries(status).filter(
+    (line) => Boolean(line.data?.lastError) || line.data?.lastSuccess === false,
+  ).length;
+}
+
 function backupLineSuccessSnapshot(status) {
   const snapshot = {};
   for (const line of backupLineEntries(status)) {
@@ -4096,6 +4301,8 @@ function renderBackups(payload) {
       : "最近恢复验证：服务未返回记录。",
   );
   reconcileBackupRequest(data);
+  renderOverviewProblems();
+  renderNavBadges();
 }
 
 async function loadBackups({ notify = false } = {}) {
@@ -4248,6 +4455,32 @@ async function readFileAsBase64(file) {
   return comma >= 0 ? String(dataUrl).slice(comma + 1) : "";
 }
 
+function previewBackupUploadSelection() {
+  setInlineError(elements.backupUploadError, "");
+  const files = Array.from(elements.backupUploadFiles?.files ?? []);
+  if (!files.length) {
+    setNodeText(elements.backupUploadNote, "尚未选择或上传目录。");
+    return;
+  }
+  const totalBytes = files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+  const totalMiB = (totalBytes / 1024 / 1024).toFixed(2);
+  if (totalBytes > BACKUP_UPLOAD_LIMIT_BYTES) {
+    setNodeText(
+      elements.backupUploadNote,
+      `已选择 ${files.length} 个文件，共 ${totalMiB} MiB（超过 64 MiB 受控上传上限，请改用维护 CLI）。`,
+    );
+    setInlineError(
+      elements.backupUploadError,
+      `选中文件共 ${totalMiB} MiB，超过 64 MiB 的受控上传上限（Base64 编码后体积还会增大约三分之一）。请改用维护 CLI 在服务器侧上传。`,
+    );
+    return;
+  }
+  setNodeText(
+    elements.backupUploadNote,
+    `已选择 ${files.length} 个文件，共 ${totalMiB} MiB；尚未上传，请点击“上传载荷”获取受控 resourceId。`,
+  );
+}
+
 async function uploadBackupResource() {
   if (!state.token) {
     showTokenProblem();
@@ -4395,6 +4628,7 @@ function extractDebugStatus(payload) {
     available: data.available !== false,
     reason: data.reason ?? "",
     session,
+    active: Boolean(session),
     closing: Boolean(data.closing ?? session?.closing),
     version: firstDefined(data.version, session?.version, null),
     raw: data,
@@ -4432,9 +4666,14 @@ function setSettingsLocked(locked) {
     }
   }
   if (elements.saveConfigButton) elements.saveConfigButton.disabled = locked;
+  if (elements.discardConfigButton) {
+    elements.discardConfigButton.disabled = !(state.settingsDirty && !locked);
+  }
   for (const button of document.querySelectorAll("[data-preset]")) {
     button.disabled = locked;
   }
+  renderPresetPreview();
+  renderDraftBar();
 }
 
 function renderDebugStatus() {
@@ -4511,13 +4750,18 @@ function renderDebugStatus() {
   setSettingsLocked(active);
   if (elements.stopDebugButton) elements.stopDebugButton.disabled = !status?.session;
   if (elements.startDebugButton) {
-    elements.startDebugButton.disabled = Boolean(status?.session) || status?.available === false;
+    elements.startDebugButton.disabled =
+      !elements.debugConfirmed?.checked ||
+      Boolean(status?.session) ||
+      status?.available === false;
   }
   if (elements.updateDebugButton) {
     // 只有存在活动会话且不在撤销中时才允许带版本更新；普通设置仍只读。
     elements.updateDebugButton.disabled =
       !status?.session || status?.closing === true || status?.available === false;
   }
+  renderGlobalBanners();
+  renderNavBadges();
 }
 
 function ensureDebugPolling() {
@@ -4606,6 +4850,7 @@ async function startDebug() {
     showToast(getErrorMessage(error), "error");
   } finally {
     setBusy(elements.startDebugButton, false);
+    renderDebugStatus();
   }
 }
 
@@ -4683,6 +4928,7 @@ async function updateDebugSession() {
     }
   } finally {
     setBusy(elements.updateDebugButton, false);
+    renderDebugStatus();
   }
 }
 
@@ -4712,6 +4958,7 @@ async function stopDebug() {
   }
   setInlineError(elements.debugError, "");
   setBusy(elements.stopDebugButton, true);
+  setBusy(elements.globalDebugStopButton, true);
   try {
     await requestJson(`/api/debug/${encodeURIComponent(String(id))}/stop`, {
       method: "POST",
@@ -4739,6 +4986,8 @@ async function stopDebug() {
     showToast(getErrorMessage(error), "error");
   } finally {
     setBusy(elements.stopDebugButton, false);
+    setBusy(elements.globalDebugStopButton, false);
+    renderDebugStatus();
   }
 }
 
@@ -4771,18 +5020,31 @@ function renderMemoryScopes() {
 }
 
 function renderMemorySummary() {
+  const hasScope = Boolean(state.memoryScopeKey);
   if (elements.memoryMeta) {
     const count = state.memoryMeta?.count ?? state.memories.length;
     const max = state.memoryMeta?.maxPerKey;
-    elements.memoryMeta.textContent =
-      max === undefined || max === null
+    elements.memoryMeta.textContent = !hasScope
+      ? "尚未选定会话记忆范围"
+      : max === undefined || max === null
         ? `当前范围 ${count} 条记忆`
         : `当前范围 ${count} / ${max} 条记忆`;
   }
   if (elements.clearMemoriesButton) {
-    elements.clearMemoriesButton.disabled = !state.memoryScopeKey || !state.memories.length;
+    elements.clearMemoriesButton.disabled = !hasScope || !state.memories.length;
+  }
+  if (elements.addMemoryButton) {
+    elements.addMemoryButton.disabled = !hasScope;
+  }
+  if (elements.refreshMemoriesButton) {
+    elements.refreshMemoriesButton.disabled = !hasScope;
   }
   if (elements.memoryScopeNote) {
+    if (!hasScope) {
+      elements.memoryScopeNote.textContent =
+        "请先在左侧选择对象并在「对象与会话」选定一个带可靠 scopeKey 的会话；页面不会默认回落到第一个范围。";
+      return;
+    }
     const scope = state.memoryScope;
     const kindText =
       scope?.kind === "group"
@@ -4802,15 +5064,18 @@ function renderMemories() {
   elements.memoryList.replaceChildren();
   renderMemoryScopes();
   renderMemorySummary();
-  if (!state.memoriesLoaded) {
+  if (!state.memoryScopeKey) {
     elements.memoryList.append(
-      createEmptyState("正在读取记忆", "稍候片刻，本地数据会显示在这里。"),
+      createEmptyState(
+        "请先选择对象与会话",
+        "请先在左侧对象目录选择人物或群，并在「对象与会话」选定一个带可靠 scopeKey 的会话后再读取或添加记忆。",
+      ),
     );
     return;
   }
-  if (!state.memoryScopeKey) {
+  if (!state.memoriesLoaded) {
     elements.memoryList.append(
-      createEmptyState("还没有记忆范围", "先在对话中产生记忆，或在本机会话中手动添加一条。"),
+      createEmptyState("正在读取记忆", "稍候片刻，本地数据会显示在这里。"),
     );
     return;
   }
@@ -4823,40 +5088,39 @@ function renderMemories() {
 
   for (const memory of state.memories) {
     const item = document.createElement("article");
-    item.className = "memory-item";
-    const content = document.createElement("div");
-    content.className = "memory-content";
-    const text = document.createElement("p");
-    text.className = "memory-text";
-    text.textContent = String(memory.text ?? "");
-
+    item.className = "memory-card";
+    const head = document.createElement("div");
+    head.className = "memory-card-head";
     const meta = document.createElement("div");
-    meta.className = "memory-meta";
+    meta.className = "badge-row";
     const type = document.createElement("span");
-    type.className = "memory-badge memory-type";
+    type.className = "status-pill";
     type.textContent = MEMORY_TYPE_LABELS[memory.type] ?? "事实";
     const importance = document.createElement("span");
-    importance.className = "memory-badge memory-importance";
+    importance.className = "status-pill";
     importance.textContent = `重要度 ${memory.importance ?? 5}`;
     const source = document.createElement("span");
-    source.className = "memory-badge memory-source";
+    source.className = "status-pill";
     source.textContent = MEMORY_SOURCE_LABELS[memory.source] ?? "手动";
     const createdAt = document.createElement("time");
     const timestamp = formatMemoryTime(memory.updatedAt ?? memory.createdAt);
     createdAt.textContent = timestamp;
     createdAt.dateTime = String(memory.updatedAt ?? memory.createdAt ?? "");
     meta.append(type, importance, source, createdAt);
-    content.append(text, meta);
 
     const remove = document.createElement("button");
     remove.type = "button";
-    remove.className = "secondary-button";
+    remove.className = "small-button danger-button";
     remove.textContent = "删除";
     remove.setAttribute("aria-label", "删除这条记忆");
     remove.title = "删除这条记忆";
     remove.disabled = !memory.id;
     remove.addEventListener("click", () => deleteMemory(memory));
-    item.append(content, remove);
+    head.append(meta, remove);
+
+    const text = document.createElement("p");
+    text.textContent = String(memory.text ?? "");
+    item.append(head, text);
     elements.memoryList.append(item);
   }
 }
@@ -4945,6 +5209,12 @@ async function switchMemoryScope() {
 }
 
 async function addMemory() {
+  if (!state.memoryScopeKey) {
+    const message = "尚未选定明确的会话 scopeKey，无法保存记忆；请先从对象详情选择会话。";
+    setInlineError(elements.memoryError, message);
+    showToast(message, "error");
+    return;
+  }
   const text = elements.memoryInput.value.trim();
   if (!text) {
     showToast("记忆内容不能为空。", "error");
@@ -4977,6 +5247,9 @@ async function addMemory() {
     showToast(getErrorMessage(error), "error");
   } finally {
     setBusy(elements.addMemoryButton, false);
+    if (elements.addMemoryButton) {
+      elements.addMemoryButton.disabled = !state.memoryScopeKey;
+    }
   }
 }
 
@@ -5185,10 +5458,8 @@ function renderStickerCard(item) {
   thumbButton.append(image);
   thumbButton.addEventListener("click", () => openStickerPreview(item.id));
 
-  const body = document.createElement("div");
-  body.className = "sticker-card-body";
   const summary = document.createElement("p");
-  summary.className = "sticker-card-summary";
+  summary.className = "sticker-summary";
   summary.textContent = item.summary;
 
   const tags = document.createElement("div");
@@ -5207,18 +5478,17 @@ function renderStickerCard(item) {
   }
 
   const footer = document.createElement("div");
-  footer.className = "sticker-card-footer";
+  footer.className = "section-label-row";
   const metadata = document.createElement("span");
-  metadata.className = "sticker-card-meta";
+  metadata.className = "field-note";
   metadata.textContent = `${stickerCategoryLabel(item.category)} · 使用 ${item.useCount} 次`;
   const deleteButton = document.createElement("button");
   deleteButton.type = "button";
-  deleteButton.className = "sticker-delete";
+  deleteButton.className = "small-button danger-button";
   deleteButton.textContent = "删除";
   deleteButton.addEventListener("click", () => deleteSticker(item.id));
   footer.append(metadata, deleteButton);
-  body.append(summary, tags, footer);
-  card.append(thumbButton, body);
+  card.append(thumbButton, summary, tags, footer);
   return card;
 }
 
@@ -5556,9 +5826,13 @@ function showQzoneResult(rawStatus, message = "") {
   };
 
   elements.qzoneResult.hidden = false;
-  elements.qzoneResultBadge.className = `status-badge${
-    details.tone ? ` is-${details.tone}` : ""
-  }`;
+  const pillTone =
+    details.tone === "sent"
+      ? "status-pill-ok"
+      : details.tone === "danger"
+        ? "status-pill-danger"
+        : "status-pill-warn";
+  elements.qzoneResultBadge.className = `status-pill ${pillTone}`;
   setNodeText(elements.qzoneResultBadge, `${status} · ${details.zh}`);
   setNodeText(elements.qzoneResultTitle, details.zh);
   const messageText = safeServerText(message, "");
@@ -5699,7 +5973,11 @@ async function reconnect() {
     return;
   }
   setInlineError(elements.diagnosticError, "");
-  const buttons = [elements.reconnectButton, elements.reconnectAfterSaveButton];
+  const buttons = [
+    elements.reconnectButton,
+    elements.reconnectAfterSaveButton,
+    elements.globalReconnectButton,
+  ];
   buttons.forEach((button) => setBusy(button, true));
   try {
     const payload = await requestJson("/api/reconnect", { method: "POST" });
@@ -5717,8 +5995,12 @@ async function reconnect() {
       title,
       safeServerText(message, "服务未返回明确连接结果，请查看状态。"),
     );
+    state.transportRestartRequired = false;
     elements.reconnectNotice.hidden = true;
-    await loadStatus();
+    renderGlobalBanners();
+    renderNavBadges();
+    showToast(title);
+    await Promise.allSettled([loadStatus(), loadBridgeStatus()]);
   } catch (error) {
     setInlineError(elements.diagnosticError, getErrorMessage(error));
     showToast(getErrorMessage(error), "error");
@@ -5728,20 +6010,13 @@ async function reconnect() {
 }
 
 async function loadDiagnosticsPage() {
-  await Promise.allSettled([loadBackups(), loadStatus()]);
+  await Promise.allSettled([
+    loadStatus(),
+    loadRuntime(),
+    loadBackups(),
+    loadCandidateTasks(),
+  ]);
 }
-
-const viewTitles = {
-  overview: "概览",
-  identities: "身份与关系",
-  groups: "群与空间",
-  memories: "记忆与辅助资料",
-  ledger: "记录",
-  persona: "人格",
-  extensions: "扩展",
-  settings: "设置",
-  diagnostics: "诊断与备份",
-};
 
 function focusTarget(node, announce = false) {
   if (!node || typeof node.focus !== "function") return false;
@@ -5750,14 +6025,45 @@ function focusTarget(node, announce = false) {
   return true;
 }
 
-function goToSection(selector, announce = false) {
+function navigateAndFocus(
+  path,
+  selector = "",
+  { openAdvanced = false, announce = false } = {},
+) {
+  const target = buildPath(parseRoute(path || "#/home"));
+  const current = taskState.route
+    ? buildPath(taskState.route)
+    : buildPath(parseRoute(window.location.hash || "#/home"));
+  if (target !== current) {
+    taskState.pendingFocus = selector
+      ? { selector, openAdvanced, announce }
+      : null;
+    routeTo(target);
+    return;
+  }
+  if (openAdvanced && elements.settingsAdvanced) {
+    elements.settingsAdvanced.open = true;
+  }
+  if (selector) {
+    goToSection(selector, announce, { allowRoute: false });
+  }
+}
+
+function goToSection(selector, announce = false, { allowRoute = true } = {}) {
   if (!selector) return false;
-  const routed =
-    typeof routeForSection === "function" ? routeForSection(selector) : "";
-  if (routed) {
-    routeTo(routed);
-    if (announce) showToast("已定位到对应区域。");
-    return true;
+  if (allowRoute) {
+    const routed =
+      typeof routeForSection === "function" ? routeForSection(selector) : "";
+    if (routed) {
+      const current = taskState.route
+        ? buildPath(taskState.route)
+        : buildPath(parseRoute(window.location.hash || "#/home"));
+      if (routed !== current) {
+        taskState.pendingFocus = { selector, openAdvanced: false, announce };
+        routeTo(routed);
+        return true;
+      }
+    }
   }
   const node = document.querySelector(selector);
   if (!node) return false;
@@ -5772,7 +6078,7 @@ function goToSection(selector, announce = false) {
   }
   if (!focusTarget(node, announce)) return false;
   if (typeof node.scrollIntoView === "function") {
-    node.scrollIntoView({ block: "start" });
+    node.scrollIntoView({ block: "center" });
   }
   return true;
 }
@@ -5780,8 +6086,7 @@ function goToSection(selector, announce = false) {
 function goToView(name, section = "") {
   if (!name) return;
   const path = typeof legacyViewToPath === "function" ? legacyViewToPath(name) : "";
-  routeTo(path || "#/run");
-  if (section) goToSection(section, true);
+  navigateAndFocus(path || "#/home", section, { announce: Boolean(section) });
 }
 
 const drawerMedia =
@@ -5849,9 +6154,7 @@ function activateView(name) {
   if (path) routeTo(path);
 }
 
-// ---------- 任务架构：四根、子路由与页面装载 ----------
-
-const ROOT_KEYS = ["run", "objects", "robot", "maintenance"];
+// ---------- 七工作区任务架构：路由、全局栏、首次引导与命令面板 ----------
 
 function taskPage(key) {
   return document.querySelector(`[data-task-page="${key}"]`);
@@ -5871,25 +6174,8 @@ function insertAfter(node, anchor) {
   if (parent) parent.append(node);
 }
 
-function takeActionRow(host, ...buttons) {
-  if (!host) return null;
-  const row = document.createElement("div");
-  row.className = "action-row";
-  const parent = host.parentElement;
-  if (typeof host.before === "function") {
-    host.before(row);
-  } else if (parent && typeof parent.insertBefore === "function") {
-    parent.insertBefore(row, host);
-  } else if (parent) {
-    parent.append(row);
-  }
-  for (const button of buttons) {
-    if (button) row.append(button);
-  }
-  return row;
-}
-
 function fieldsetPurpose(fieldset) {
+  if (fieldset.dataset?.purpose) return fieldset.dataset.purpose;
   const legend = fieldset.querySelector("legend");
   const text = `${legend?.textContent ?? ""} ${fieldset.id ?? ""}`;
   for (const [keyword, purpose] of FIELDSET_PURPOSE_RULES) {
@@ -5898,160 +6184,584 @@ function fieldsetPurpose(fieldset) {
   return "";
 }
 
-function composeTaskPages() {
-  if (taskState.composed) return;
-  taskState.composed = true;
-  const hostFor = (name) => document.querySelector(`[data-compose="${name}"]`);
-  const moveChildren = (from, to) => {
-    if (!from || !to) return;
-    for (const child of [...from.children]) to.append(child);
-  };
-  const headingOf = (view) => (view ? view.querySelector(".view-heading") : null);
-  const dropView = (id) => document.querySelector(`#${id}`)?.remove();
+const TOPBAR_SUBTITLES = {
+  home: "实时运行与首次配置",
+  "connections-status": "实例声明、连接状态与账号核验",
+  "connections-config": "编辑 QQ 官方、OneBot 与 Bridge 实例",
+  "connections-detail": "实例连接详情与显式操作",
+  "activity-list": "已授权活动时间线与当前页导出",
+  "activity-detail": "按服务端授权重新读取记录详情",
+  "objects-directory": "查找人物与群，显式选择会话范围",
+  "objects-detail": "选定平台账号与会话范围",
+  "objects-memory": "按明确 scopeKey 管理会话长期记忆",
+  "objects-profile": "读取与手动修订对象画像",
+  "config-editor": "跨分组共享内存草稿，统一核对后保存",
+  "config-review": "核对全部差异、处理 409 冲突并按版本保存",
+  "tools-stickers": "本地表情库浏览、标签编辑与手动上传",
+  "tools-qzone": "QQ 空间登录、发布与评论轮询检查",
+  "maintenance-diagnostics": "服务快照、定时状态与只读候选门禁",
+  "maintenance-debug": "内存临时覆盖会话与版本化更新",
+  "maintenance-backup": "三线备份状态、受控上传与恢复前只读验证",
+};
 
-  const overview = document.querySelector("#view-overview");
-  const summaryHost = hostFor("run-summary");
-  if (overview && summaryHost) {
-    const heading = headingOf(overview);
-    const refresh = heading?.querySelector("#refreshOverviewButton");
-    takeActionRow(summaryHost, refresh);
-    heading?.remove();
-    moveChildren(overview, summaryHost);
-    dropView("view-overview");
+const SUBTAB_BY_PAGE = {
+  "connections-status": "connections-status",
+  "connections-detail": "connections-status",
+  "connections-config": "connections-config",
+  "objects-directory": "objects-detail",
+  "objects-detail": "objects-detail",
+  "objects-memory": "objects-memory",
+  "objects-profile": "objects-profile",
+  "config-review": "config-review",
+  "tools-stickers": "tools-stickers",
+  "tools-qzone": "tools-qzone",
+  "maintenance-diagnostics": "maintenance-diagnostics",
+  "maintenance-debug": "maintenance-debug",
+  "maintenance-backup": "maintenance-backup",
+};
+
+function visibleTaskPageForRoute(route) {
+  if (!route) return "home";
+  if (route.page === "connections-detail") return "connections-status";
+  if (route.page === "objects-directory") return "objects-detail";
+  return route.page;
+}
+
+function setNavBadge(node, text, tone = "") {
+  if (!node) return;
+  if (!text) {
+    node.hidden = true;
+    node.textContent = "";
+    node.className = "nav-pill";
+    return;
+  }
+  node.hidden = false;
+  node.textContent = String(text);
+  node.className = tone ? `nav-pill nav-pill-${tone}` : "nav-pill";
+}
+
+function renderNavBadges() {
+  const status = state.status;
+  if (status?.paused === true) {
+    setNavBadge(elements.navHomeBadge, "暂停", "warn");
+  } else if (status?.demo === true) {
+    setNavBadge(elements.navHomeBadge, "演示", "warn");
+  } else if (status && displayAiReady(status.aiReady) === "未就绪") {
+    setNavBadge(elements.navHomeBadge, "!", "danger");
+  } else {
+    setNavBadge(elements.navHomeBadge, "");
   }
 
-  const ledger = document.querySelector("#view-ledger");
-  const activityHost = hostFor("run-activity");
-  if (ledger && activityHost) {
-    const heading = headingOf(ledger);
-    const refresh = heading?.querySelector("#ledgerRefreshButton");
-    takeActionRow(activityHost, refresh);
-    heading?.remove();
-    moveChildren(ledger, activityHost);
-    dropView("view-ledger");
-  }
-
-  const bridgePanel = document.querySelector("#bridgePanel");
-  if (bridgePanel && taskElements.runConnectionsHost) {
-    taskElements.runConnectionsHost.append(bridgePanel);
-  }
-
-  const identities = document.querySelector("#view-identities");
-  if (identities && taskElements.objectsLegacyHost) {
-    moveChildren(identities, taskElements.objectsLegacyHost);
-    dropView("view-identities");
-  }
-
-  const spaceOps = document.createElement("section");
-  spaceOps.className = "console-panel space-ops";
-  spaceOps.id = "spaceOpsPanel";
-  const spaceTitle = document.createElement("h3");
-  spaceTitle.textContent = "空间登录、发布与素材";
-  spaceOps.append(spaceTitle);
-
-  const groups = document.querySelector("#view-groups");
-  if (groups) {
-    const groupPanel = groups.querySelector(".console-panel");
-    if (groupPanel && taskElements.objectsLegacyHost) {
-      taskElements.objectsLegacyHost.append(groupPanel);
+  const bridgeView = state.bridgeStatus ? bridgeStatusView(state.bridgeStatus) : null;
+  if (bridgeView?.requiresRestart) {
+    setNavBadge(elements.navConnectionsBadge, "重启", "warn");
+  } else if (bridgeView && bridgeView.available) {
+    const mismatches = bridgeView.rows.filter((row) => row.accountMismatch).length;
+    const notReady = bridgeView.rows.filter((row) => row.declaredEnabled && !row.ready).length;
+    if (mismatches > 0) {
+      setNavBadge(elements.navConnectionsBadge, "异常", "danger");
+    } else if (notReady > 0) {
+      setNavBadge(elements.navConnectionsBadge, String(notReady), "warn");
+    } else {
+      setNavBadge(elements.navConnectionsBadge, "");
     }
-    const loginRow = document.createElement("div");
-    loginRow.className = "action-row";
-    const loginButton = groups.querySelector("#qzoneLoginButton");
-    if (loginButton) loginRow.append(loginButton);
-    if (loginRow.childElementCount) spaceOps.append(loginRow);
-    const spaceGrid = groups.querySelector(".space-grid");
-    if (spaceGrid) spaceOps.append(spaceGrid);
-    const loginState = groups.querySelector("#qzoneLoginState");
-    if (loginState) spaceOps.append(loginState);
-    const qzoneResult = groups.querySelector("#qzoneResult");
-    if (qzoneResult) spaceOps.append(qzoneResult);
-    dropView("view-groups");
+  } else {
+    setNavBadge(elements.navConnectionsBadge, "");
   }
 
-  const extensions = document.querySelector("#view-extensions");
-  if (extensions) {
-    const heading = headingOf(extensions);
-    const refresh = heading?.querySelector("#refreshStickersButton");
-    const refreshRow = document.createElement("div");
-    refreshRow.className = "action-row";
-    if (refresh) refreshRow.append(refresh);
-    if (refreshRow.childElementCount) spaceOps.append(refreshRow);
-    heading?.remove();
-    moveChildren(extensions, spaceOps);
-    dropView("view-extensions");
-  }
-  if (taskElements.purposeSpaceHost) taskElements.purposeSpaceHost.append(spaceOps);
-
-  const memories = document.querySelector("#view-memories");
-  if (memories && taskElements.objectsMemoryHost) {
-    const heading = headingOf(memories);
-    const refresh = heading?.querySelector("#refreshMemoriesButton");
-    takeActionRow(taskElements.objectsMemoryHost, refresh);
-    heading?.remove();
-    moveChildren(memories, taskElements.objectsMemoryHost);
-    dropView("view-memories");
+  const conflictCount = taskState.reviewConflict?.entries?.length ?? 0;
+  if (conflictCount > 0) {
+    setNavBadge(elements.navConfigBadge, "冲突", "danger");
+  } else if (state.settingsDirty) {
+    const count = state.configLoaded ? reviewEntries().length : 0;
+    setNavBadge(elements.navConfigBadge, count > 0 ? String(count) : "草稿", "warn");
+  } else {
+    setNavBadge(elements.navConfigBadge, "");
   }
 
-  const persona = document.querySelector("#view-persona");
-  if (persona && taskElements.personaEffectiveHost) {
-    const legacy = document.createElement("section");
-    legacy.className = "console-panel";
-    legacy.id = "personaLegacyHost";
-    const legacyTitle = document.createElement("h3");
-    legacyTitle.textContent = "人格来源（旧只读视图）";
-    legacy.append(legacyTitle);
-    moveChildren(persona, legacy);
-    insertAfter(legacy, taskElements.personaEffectiveHost);
-    dropView("view-persona");
+  const failedBackups = failedBackupLineCount(state.backups);
+  if (debugIsActive(state.debugStatus)) {
+    setNavBadge(elements.navMaintenanceBadge, "调试", "warn");
+  } else if (failedBackups > 0) {
+    setNavBadge(elements.navMaintenanceBadge, String(failedBackups), "danger");
+  } else {
+    setNavBadge(elements.navMaintenanceBadge, "");
   }
+}
 
-  const settings = document.querySelector("#view-settings");
-  if (settings) {
-    const form = settings.querySelector("#configForm");
-    const meta = settings.querySelector("#settingsMetaSection");
-    const presetButton = document.querySelector("#applyPresetButton");
-    const preset =
-      presetButton && typeof presetButton.closest === "function"
-        ? presetButton.closest("section.console-panel")
-        : null;
-    const debugPanel = settings.querySelector("#debugPanel");
-    const settingsHeading = headingOf(settings);
-    const settingsNav = settings.querySelector(".section-nav");
-    const notices = [
-      settings.querySelector("#configError"),
-      settings.querySelector("#debugLockNote"),
-      settings.querySelector("#reconnectNotice"),
-    ];
-    if (form) {
-      for (const notice of notices) if (notice) form.prepend(notice);
-      form.querySelectorAll("fieldset").forEach((fieldset) => {
-        fieldset.dataset.purpose = fieldsetPurpose(fieldset);
-      });
+function renderGlobalBanners() {
+  const debugActive = debugIsActive(state.debugStatus);
+  if (elements.globalDebugBanner) {
+    elements.globalDebugBanner.hidden = !debugActive;
+    if (debugActive) {
+      const session = state.debugStatus.session;
+      const scope = safeServerText(firstDefined(session?.scope, session?.id, "未知"), "未知");
+      const version = state.debugStatus.version ?? "未知";
+      const closing = state.debugStatus.closing ? "（正在撤销）" : "";
+      setNodeText(
+        elements.globalDebugText,
+        `临时调试会话进行中${closing}：范围 ${scope} · 版本 ${version}，普通持久配置暂时只读（全局暂停仍可用）。`,
+      );
+      if (elements.globalDebugStopButton) {
+        elements.globalDebugStopButton.disabled = Boolean(state.debugStatus.closing);
+      }
     }
-    const reviewMetaHost = hostFor("review-meta");
-    if (reviewMetaHost) {
-      if (settingsHeading) reviewMetaHost.prepend(settingsHeading);
-      if (meta) reviewMetaHost.append(meta);
-      if (preset) reviewMetaHost.append(preset);
-    }
-    if (debugPanel && taskElements.maintenanceDebugHost) {
-      taskElements.maintenanceDebugHost.append(debugPanel);
-    }
-    if (form && taskElements.reviewFormHost) taskElements.reviewFormHost.append(form);
-    settingsNav?.remove();
-    dropView("view-settings");
   }
 
-  const diagnostics = document.querySelector("#view-diagnostics");
-  if (diagnostics) {
-    const statusSection = diagnostics.querySelector("#diagnosticsStatusSection");
-    const backupSection = diagnostics.querySelector("#backupSection");
-    const backupVerify = diagnostics.querySelector("#backupVerifyGroup");
-    if (statusSection) taskElements.maintenanceDiagnosticsHost?.append(statusSection);
-    if (backupSection) taskElements.maintenanceBackupHost?.append(backupSection);
-    if (backupVerify) taskElements.maintenanceBackupHost?.append(backupVerify);
-    dropView("view-diagnostics");
+  const bridgeView = state.bridgeStatus ? bridgeStatusView(state.bridgeStatus) : null;
+  const bridgeRestart = Boolean(bridgeView?.requiresRestart);
+  const showRestart = Boolean(state.transportRestartRequired || bridgeRestart);
+  if (elements.globalRestartBanner) {
+    elements.globalRestartBanner.hidden = !showRestart;
+    if (showRestart) {
+      const text = bridgeRestart
+        ? `Bridge 模式已保存为 ${bridgeView.configuredMode}，当前进程仍以 ${bridgeView.mode} 运行；请手动重启服务后生效。`
+        : "连接或传输配置已更新，需立即重连或手动重启服务后生效。";
+      setNodeText(elements.globalRestartText, text);
+      if (elements.globalReconnectButton) {
+        elements.globalReconnectButton.hidden =
+          bridgeRestart && !state.transportRestartRequired;
+      }
+    }
+  }
+}
+
+function affectedSectionLabels(entries) {
+  const labels = [];
+  for (const entry of entries) {
+    const label = purposeLabel(purposeForConfigPath(entry.path));
+    if (label && !labels.includes(label)) labels.push(label);
+  }
+  return labels;
+}
+
+function openConfigReview() {
+  const current = taskState.route ? buildPath(taskState.route) : "";
+  if (current && current !== "#/config/review") {
+    taskState.reviewReturnHash = current;
+  }
+  routeTo("#/config/review");
+}
+
+function renderDraftBar() {
+  const conflictCount = taskState.reviewConflict?.entries?.length ?? 0;
+  const visible = Boolean(state.settingsDirty || conflictCount > 0);
+  if (elements.draftActionBar) elements.draftActionBar.hidden = !visible;
+  if (elements.topbarDraftButton) elements.topbarDraftButton.hidden = !visible;
+  document.body?.classList?.toggle("has-draft-bar", visible);
+  if (!visible) return;
+  const entries = state.configLoaded ? reviewEntries() : [];
+  const groups = affectedSectionLabels(entries);
+  const groupsText = groups.length ? `（${groups.slice(0, 3).join("、")}${groups.length > 3 ? " 等" : ""}）` : "";
+  if (conflictCount > 0) {
+    setNodeText(
+      elements.draftBarText,
+      `保存冲突（409）：${conflictCount} 个字段待逐项选择；原草稿已保留`,
+    );
+    setNodeText(elements.draftBarReviewButton, "处理冲突");
+    setNodeText(elements.topbarDraftButton, `处理冲突（${conflictCount}）`);
+  } else if (entries.length > 0) {
+    setNodeText(
+      elements.draftBarText,
+      `有 ${entries.length} 项未保存配置变更${groupsText}`,
+    );
+    setNodeText(elements.draftBarReviewButton, "核对并保存");
+    setNodeText(elements.topbarDraftButton, `未保存变更（${entries.length}）`);
+  } else {
+    setNodeText(elements.draftBarText, "有未保存的配置草稿编辑");
+    setNodeText(elements.draftBarReviewButton, "核对并保存");
+    setNodeText(elements.topbarDraftButton, "核对未保存变更");
+  }
+  if (elements.draftBarDiscardButton) {
+    elements.draftBarDiscardButton.disabled = state.settingsLocked || !state.settingsDirty;
+  }
+}
+
+function onboardingStepsModel() {
+  const status = state.status;
+  const authDone = Boolean(state.serverReachable && state.token && !state.authInvalid);
+  const aiText = displayAiReady(status?.aiReady);
+  const aiDone = aiText === "已就绪";
+
+  const bridgeView = state.bridgeStatus ? bridgeStatusView(state.bridgeStatus) : null;
+  const bridgeReady = Boolean(bridgeView?.rows?.some((row) => row.ready));
+  const onebotReady = displayChannel(status?.onebot) === "已连接";
+  const qqReady = displayChannel(status?.qq) === "已连接";
+  const channelDone = bridgeReady || onebotReady || qqReady;
+
+  const savedPolicy = state.settingsBaseline?.policy ?? state.config?.policy ?? null;
+  const allowedUsers = normalizeStringArray(savedPolicy?.allowedUsers);
+  const allowedGroups = normalizeStringArray(savedPolicy?.allowedGroups);
+  const policyDone =
+    state.configLoaded && (allowedUsers.length > 0 || allowedGroups.length > 0);
+
+  const demoDone = status?.demo === false;
+
+  return [
+    {
+      id: "auth",
+      title: "本地控制台连接与口令",
+      description: "确认本机 127.0.0.1 服务可达且当前会话持有有效控制台 token。",
+      done: authDone,
+      statusText: authDone
+        ? "已连接"
+        : !state.token || state.authInvalid
+          ? "缺少有效口令"
+          : "待连接",
+      actionLabel: authDone ? "查看快照" : "输入口令",
+      onAction: () => {
+        if (!authDone && elements.tokenManualInput) {
+          elements.authNotice.hidden = false;
+          elements.tokenManualInput.focus();
+          return;
+        }
+        routeTo("#/maintenance/diagnostics");
+      },
+    },
+    {
+      id: "model",
+      title: "模型接口就绪",
+      description: "在基础与模型页填写 AI Base URL、模型名与 API Key 并保存。",
+      done: aiDone,
+      statusText: status ? aiText : "尚未读取",
+      actionLabel: "配置模型与 Key",
+      onAction: () => {
+        navigateAndFocus("#/config/model", "#aiApiKey");
+      },
+    },
+    {
+      id: "channel",
+      title: "账号 / 通道连接就绪",
+      description: "配置 QQ 官方或 OneBot / Bridge 实例，保存后在连接页显式启动并确认就绪。",
+      done: channelDone,
+      statusText: channelDone
+        ? "已有通道就绪"
+        : !status && !state.bridgeStatus
+          ? "尚未读取"
+          : "尚未就绪",
+      actionLabel: "前往连接",
+      onAction: () => routeTo("#/connections"),
+    },
+    {
+      id: "policy",
+      title: "互动允许名单与基础策略",
+      description: "在互动与安全页设置允许的用户或允许的群，限定机器人回应范围。",
+      done: policyDone,
+      statusText: !state.configLoaded
+        ? "尚未读取"
+        : policyDone
+          ? `${allowedUsers.length} 用户 · ${allowedGroups.length} 群`
+          : "允许名单为空",
+      actionLabel: "配置允许名单",
+      onAction: () => {
+        navigateAndFocus("#/config/interaction", "#policyAllowedUsers");
+      },
+    },
+    {
+      id: "demo",
+      title: "退出演示模式",
+      description: "演示模式不调用真实模型也不外发；准备就绪后关闭本地演示模式并重启。",
+      done: demoDone,
+      statusText:
+        status?.demo === false
+          ? "正式运行时"
+          : status?.demo === true
+            ? "当前为本地演示"
+            : "尚未读取",
+      actionLabel: "切换运行模式",
+      onAction: () => {
+        navigateAndFocus("#/config/model", "#demoMode");
+      },
+    },
+  ];
+}
+
+function renderOnboarding() {
+  const card = elements.onboardingCard;
+  const list = elements.onboardingSteps;
+  if (!card || !list) return;
+  const steps = onboardingStepsModel();
+  const completed = steps.filter((step) => step.done).length;
+  const allDone = completed === steps.length;
+  const expanded =
+    taskState.onboardingExpanded === null ? !allDone : Boolean(taskState.onboardingExpanded);
+
+  card.classList.toggle("is-complete", allDone);
+  if (elements.onboardingProgress) {
+    elements.onboardingProgress.textContent =
+      !state.status && !state.configLoaded && !state.bridgeStatus
+        ? "检查中"
+        : `已完成 ${completed} / ${steps.length}`;
+    elements.onboardingProgress.className = `status-pill${allDone ? " status-pill-ok" : ""}`;
+  }
+  if (elements.onboardingBody) elements.onboardingBody.hidden = !expanded;
+  if (elements.onboardingToggleButton) {
+    elements.onboardingToggleButton.textContent = expanded ? "收起" : "展开";
+    elements.onboardingToggleButton.setAttribute(
+      "aria-expanded",
+      expanded ? "true" : "false",
+    );
+  }
+
+  list.replaceChildren();
+  const firstPendingIndex = steps.findIndex((step) => !step.done);
+  steps.forEach((step, index) => {
+    const li = document.createElement("li");
+    li.className = `onboarding-step${step.done ? " is-done" : index === firstPendingIndex ? " is-current" : ""}`;
+
+    const main = document.createElement("div");
+    main.className = "onboarding-step-main";
+    const idx = document.createElement("span");
+    idx.className = "onboarding-step-index";
+    idx.textContent = step.done ? "✓" : String(index + 1);
+    const copy = document.createElement("div");
+    copy.className = "onboarding-step-copy";
+    const strong = document.createElement("strong");
+    strong.textContent = step.title;
+    const desc = document.createElement("span");
+    desc.textContent = step.description;
+    copy.append(strong, desc);
+    main.append(idx, copy);
+
+    const meta = document.createElement("div");
+    meta.className = "onboarding-step-meta";
+    const pill = document.createElement("span");
+    pill.className = `status-pill${step.done ? " status-pill-ok" : ""}`;
+    pill.textContent = step.statusText;
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = step.done ? "small-button" : "small-button primary-button";
+    action.textContent = step.actionLabel;
+    action.addEventListener("click", step.onAction);
+    meta.append(pill, action);
+
+    li.append(main, meta);
+    list.append(li);
+  });
+}
+
+function buildCommandPaletteItems(query) {
+  const text = String(query ?? "").trim().toLowerCase();
+  const navMatches = CONSOLE_COMMANDS.filter((item) => {
+    if (!text) return true;
+    const haystack = `${item.label} ${item.section} ${item.keywords ?? ""} ${item.route}`.toLowerCase();
+    return haystack.includes(text);
+  }).map((item) => ({
+    id: item.id,
+    label: item.label,
+    sublabel: item.route,
+    section: item.section,
+    route: item.route,
+    focusSelector: item.focusSelector || "",
+  }));
+
+  if (!text) return navMatches;
+
+  const fieldMatches = SETTINGS_FIELD_INDEX.filter(
+    (entry) =>
+      entry[0].toLowerCase().includes(text) ||
+      entry[2].toLowerCase().includes(text),
+  )
+    .slice(0, 12)
+    .map((entry) => ({
+      id: `field-${entry[1]}`,
+      label: entry[2],
+      sublabel: entry[0],
+      section: purposeLabel(purposeForConfigPath(entry[0])),
+      fieldItem: {
+        id: entry[1],
+        path: entry[0],
+        label: entry[2],
+        group: entry[3],
+      },
+    }));
+
+  return [...navMatches, ...fieldMatches].slice(0, 24);
+}
+
+function renderCommandPalette(query = taskState.commandPalette.query) {
+  const list = elements.commandPaletteList;
+  if (!list) return;
+  const palette = taskState.commandPalette;
+  palette.query = String(query ?? "");
+  palette.items = buildCommandPaletteItems(palette.query);
+  if (palette.selectedIndex >= palette.items.length) {
+    palette.selectedIndex = Math.max(0, palette.items.length - 1);
+  }
+  if (palette.selectedIndex < 0) palette.selectedIndex = 0;
+
+  list.replaceChildren();
+  if (!palette.items.length) {
+    elements.commandPaletteInput?.removeAttribute?.("aria-activedescendant");
+    const empty = document.createElement("p");
+    empty.className = "field-note";
+    empty.textContent = "没有匹配的页面或设置字段；换个关键词试试。";
+    list.append(empty);
+    return;
+  }
+
+  palette.items.forEach((item, index) => {
+    const selected = index === palette.selectedIndex;
+    const optionId = `cmd-option-${index}`;
+    const button = document.createElement("button");
+    button.id = optionId;
+    button.type = "button";
+    button.className = `cmd-item${selected ? " is-selected" : ""}`;
+    button.setAttribute("role", "option");
+    button.setAttribute("aria-selected", selected ? "true" : "false");
+    button.dataset.cmdIndex = String(index);
+
+    const copy = document.createElement("span");
+    const strong = document.createElement("strong");
+    strong.textContent = item.label;
+    copy.append(strong);
+    if (item.sublabel) {
+      const small = document.createElement("small");
+      small.textContent = item.sublabel;
+      copy.append(small);
+    }
+    const section = document.createElement("span");
+    section.className = "cmd-section";
+    section.textContent = item.section;
+
+    button.append(copy, section);
+    button.addEventListener("click", () => executeCommandPaletteItem(item));
+    list.append(button);
+  });
+  if (elements.commandPaletteInput) {
+    elements.commandPaletteInput.setAttribute(
+      "aria-expanded",
+      palette.open ? "true" : "false",
+    );
+    elements.commandPaletteInput.setAttribute(
+      "aria-activedescendant",
+      `cmd-option-${palette.selectedIndex}`,
+    );
+  }
+}
+
+function openCommandPalette() {
+  const dialog = elements.commandPaletteDialog;
+  if (!dialog) return;
+  const palette = taskState.commandPalette;
+  palette.returnFocus = document.activeElement ?? null;
+  palette.open = true;
+  palette.selectedIndex = 0;
+  if (elements.commandPaletteInput) {
+    elements.commandPaletteInput.value = "";
+    elements.commandPaletteInput.setAttribute("aria-expanded", "true");
+  }
+  renderCommandPalette("");
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) {
+      try {
+        dialog.showModal();
+      } catch {
+        dialog.setAttribute("open", "");
+        dialog.hidden = false;
+      }
+    }
+  } else {
+    dialog.setAttribute("open", "");
+    dialog.hidden = false;
+  }
+  elements.commandPaletteInput?.focus?.();
+}
+
+function closeCommandPalette({ restoreFocus = true } = {}) {
+  const dialog = elements.commandPaletteDialog;
+  const palette = taskState.commandPalette;
+  palette.open = false;
+  if (elements.commandPaletteInput) {
+    elements.commandPaletteInput.setAttribute("aria-expanded", "false");
+    elements.commandPaletteInput.removeAttribute("aria-activedescendant");
+  }
+  if (dialog) {
+    if (typeof dialog.close === "function" && dialog.open) {
+      try {
+        dialog.close();
+      } catch {
+        dialog.removeAttribute("open");
+      }
+    } else {
+      dialog.removeAttribute("open");
+    }
+  }
+  if (restoreFocus && typeof palette.returnFocus?.focus === "function") {
+    palette.returnFocus.focus();
+  }
+  palette.returnFocus = null;
+}
+
+function executeCommandPaletteItem(item) {
+  if (!item) return;
+  closeCommandPalette({ restoreFocus: false });
+  if (item.fieldItem) {
+    activateSettingsSearchResult(item.fieldItem);
+    return;
+  }
+  if (item.route) {
+    navigateAndFocus(item.route, item.focusSelector || "");
+  }
+}
+
+function handleGlobalKeydown(event) {
+  const key = String(event?.key ?? "");
+  if ((event?.ctrlKey || event?.metaKey) && key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (taskState.commandPalette.open) closeCommandPalette();
+    else openCommandPalette();
+    return;
+  }
+  if (key === "Escape" && taskState.commandPalette.open) {
+    event.preventDefault();
+    closeCommandPalette();
+    return;
+  }
+  handleDrawerKeydown(event);
+}
+
+async function bootAuthenticatedData() {
+  if (!state.token) {
+    taskState.bootPending = false;
+    showTokenProblem();
+    renderOnboarding();
+    return false;
+  }
+  clearTokenProblem();
+  const statusLoaded = await loadStatus();
+  if (!statusLoaded && state.authInvalid) {
+    taskState.bootPending = false;
+    return false;
+  }
+  taskState.bootPending = false;
+  await Promise.allSettled([loadRuntime(), loadSettings(), loadBridgeStatus()]);
+  taskState.runLoaded = true;
+  renderOnboarding();
+  renderGlobalBanners();
+  renderNavBadges();
+  renderDraftBar();
+  loadPageData(taskState.route);
+  return true;
+}
+
+async function submitManualTokenLogin() {
+  const candidate = String(elements.tokenManualInput?.value ?? "").trim();
+  if (elements.tokenManualInput) elements.tokenManualInput.value = "";
+  if (!candidate) {
+    showToast("请先粘贴控制台启动终端打印的 token。", "error");
+    elements.tokenManualInput?.focus?.();
+    return;
+  }
+  storeConsoleToken(candidate);
+  state.token = candidate;
+  state.authInvalid = false;
+  setBusy(elements.tokenManualSubmit, true);
+  try {
+    const ok = await bootAuthenticatedData();
+    if (ok) showToast("已连接到本地控制台。");
+  } finally {
+    setBusy(elements.tokenManualSubmit, false);
   }
 }
 
@@ -6061,23 +6771,29 @@ function placeConfigForm(route) {
   let host = null;
   let purpose = "";
   let showAll = false;
-  if (route.page === "run-connection-config") {
+  if (route.page === "connections-config") {
     host = taskElements.connectionConfigFormHost;
     purpose = "connection";
-  } else if (route.page === "robot-editor") {
+  } else if (route.page === "config-editor") {
     host = taskElements.purposeConfigFormHost;
-    purpose = String(route.params?.purpose ?? "");
-  } else if (route.page === "robot-review") {
+    purpose = ROBOT_PURPOSES.includes(route.params?.purpose)
+      ? route.params.purpose
+      : "model";
+  } else if (route.page === "config-review") {
     host = taskElements.reviewFormHost;
     showAll = true;
   }
   if (!host) return;
   if (form.parentElement !== host) host.append(form);
   for (const fieldset of form.querySelectorAll("fieldset")) {
-    if (!fieldset.dataset.purpose) {
-      fieldset.dataset.purpose = fieldsetPurpose(fieldset);
+    const resolved = fieldsetPurpose(fieldset);
+    if (!fieldset.dataset.purpose && resolved) {
+      fieldset.dataset.purpose = resolved;
     }
-    fieldset.hidden = showAll ? false : fieldset.dataset.purpose !== purpose;
+    fieldset.hidden = showAll ? false : (fieldset.dataset.purpose || resolved) !== purpose;
+  }
+  if (elements.settingsAdvanced) {
+    elements.settingsAdvanced.hidden = !(showAll || purpose === "space");
   }
   if (taskElements.settingsGroupNav) {
     taskElements.settingsGroupNav.hidden = !showAll;
@@ -6088,11 +6804,14 @@ function placeConfigForm(route) {
   if (elements.settingsGroupHint) {
     elements.settingsGroupHint.hidden = !showAll;
   }
+  if (elements.formReviewLink) {
+    elements.formReviewLink.hidden = showAll;
+  }
   if (showAll) applySettingsGroup(state.settingsGroup);
 }
 
 function routeTo(path, { replace = false } = {}) {
-  const target = path || "#/run";
+  const target = path || "#/home";
   if (window.location.hash === target) {
     applyRoute();
     return;
@@ -6106,25 +6825,16 @@ function routeTo(path, { replace = false } = {}) {
 }
 
 function focusPageHeading(root, pageName = "") {
-  const activePage = pageName
-    ? root?.querySelector(`[data-task-page="${String(pageName)}"]`)
+  const visiblePage = visibleTaskPageForRoute({ page: pageName });
+  const activePage = visiblePage
+    ? root?.querySelector(`[data-task-page="${String(visiblePage)}"]`)
     : null;
   const heading =
-    activePage?.querySelector(".page-head h3") ??
-    root?.querySelector(".view-heading h2");
+    activePage?.querySelector(".workspace-head h2, .pane-head h3") ??
+    root?.querySelector(".workspace-head h2");
   if (!heading || typeof heading.focus !== "function") return;
   heading.setAttribute("tabindex", "-1");
   heading.focus({ preventScroll: true });
-}
-
-function syncPageContext(route) {
-  const root = taskElements.roots[route.root];
-  const node = root?.querySelector("[data-page-context]");
-  if (!node) return;
-  const crumb = root
-    ?.querySelector(`[data-task-page="${String(route.page)}"] .page-head .crumb`)
-    ?.textContent?.trim();
-  setNodeText(node, `当前位置：${crumb || ROOT_TITLES[route.root]}`);
 }
 
 function restorePagePosition(route) {
@@ -6155,48 +6865,127 @@ function restorePagePosition(route) {
   else run();
 }
 
-const SUBNAV_BY_PAGE = {
-  run: "/run",
-  "run-connections": "/run/connections",
-  "run-connection-config": "/run/connections",
-  "run-connection-detail": "/run/connections",
-  "run-activity": "/run/activity",
-  "run-activity-detail": "/run/activity",
-  "objects-directory": "/objects",
-  "objects-detail": "/objects",
-  "objects-memory": "/objects/memory",
-  "robot-directory": "/robot",
-  "robot-editor": "",
-  "robot-review": "/robot/review",
-  "maintenance-directory": "/maintenance",
-  "maintenance-diagnostics": "/maintenance",
-  "maintenance-debug": "/maintenance",
-  "maintenance-backup": "/maintenance/backup",
-};
+function syncObjectsDetailSubtabHref(route = taskState.route) {
+  const link = document.querySelector('.subtab-link[data-subtab="objects-detail"]');
+  if (!link) return;
+  const routeObjectId =
+    route?.page === "objects-detail" ? String(route.params?.objectId ?? "") : "";
+  const routeKind =
+    route?.page === "objects-detail"
+      ? (route.params?.kind === "group" ? "group" : "person")
+      : taskState.objectDetail.kind;
+  const objectId = routeObjectId || taskState.objectDetail.objectId;
+  link.href = objectId
+    ? buildPath({
+        root: "objects",
+        page: "objects-detail",
+        params: { kind: routeObjectId ? routeKind : taskState.objectDetail.kind, objectId },
+      })
+    : "#/objects";
+}
 
 function syncTaskSubnav(route) {
-  const activePath = SUBNAV_BY_PAGE[route.page] ?? "";
-  for (const link of document.querySelectorAll(".task-subnav-link[data-route]")) {
-    const active = Boolean(activePath) && link.dataset.route === activePath;
+  syncObjectsDetailSubtabHref(route);
+  const activeSubtab = SUBTAB_BY_PAGE[route.page] ?? "";
+  for (const link of document.querySelectorAll(".subtab-link[data-subtab]")) {
+    const active = Boolean(activeSubtab) && link.dataset.subtab === activeSubtab;
+    link.classList.toggle("is-active", active);
     if (active) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
+  }
+  if (taskElements.purposeNav) {
+    const activePurpose =
+      route.page === "config-editor"
+        ? (ROBOT_PURPOSES.includes(route.params?.purpose) ? route.params.purpose : "model")
+        : "";
+    for (const button of taskElements.purposeNav.querySelectorAll("[data-purpose]")) {
+      const active = Boolean(activePurpose) && button.dataset.purpose === activePurpose;
+      button.classList.toggle("is-active", active);
+      if (active) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
+  }
+}
+
+function syncMasterDetailState(route) {
+  if (elements.bridgePanel) {
+    const connectionOpen = route.page === "connections-detail";
+    elements.bridgePanel.classList.toggle("is-detail-open", connectionOpen);
+    if (taskElements.connectionDetailBackButton) {
+      taskElements.connectionDetailBackButton.hidden = !connectionOpen;
+    }
+    const selectedId = connectionOpen ? String(route.params?.connectionId ?? "") : "";
+    if (elements.bridgeStatusList && typeof elements.bridgeStatusList.querySelectorAll === "function") {
+      for (const item of elements.bridgeStatusList.querySelectorAll("[data-connection-id]")) {
+        item.classList.toggle("is-selected", Boolean(selectedId) && item.dataset.connectionId === selectedId);
+      }
+    }
+  }
+  if (taskElements.objectsMasterDetail) {
+    const objectsDetailOpen =
+      route.page === "objects-detail" ||
+      route.page === "objects-memory" ||
+      route.page === "objects-profile";
+    taskElements.objectsMasterDetail.classList.toggle("is-detail-open", objectsDetailOpen);
+  }
+  if (taskElements.objectDetailBackButton) {
+    const activeObjectId =
+      route.page === "objects-detail"
+        ? String(route.params?.objectId ?? "")
+        : taskState.objectDetail.objectId;
+    taskElements.objectDetailBackButton.hidden =
+      route.page === "objects-directory" || !activeObjectId;
+  }
+}
+
+function resetConnectionDetailPlaceholder() {
+  setInlineError(taskElements.connectionDetailError, "");
+  setNodeText(taskElements.connectionDetailTitle, "选择左侧实例查看详情");
+  if (taskElements.connectionDetailBody) {
+    const note = document.createElement("p");
+    note.className = "field-note";
+    note.textContent =
+      "从左侧选择一个实例以查看连接状态、账号核验、当前 owner、能力证据并执行启动、停止或切换。";
+    taskElements.connectionDetailBody.replaceChildren(note);
+  }
+  if (taskElements.connectionDetailActions) {
+    taskElements.connectionDetailActions.replaceChildren();
+    for (const old of taskElements.connectionDetailActions.parentElement?.querySelectorAll(".connection-detail-note") ?? []) {
+      old.remove();
+    }
   }
 }
 
 function applyRoute() {
-  const raw = window.location.hash || "#/run";
+  const raw = window.location.hash || "#/home";
+  if (raw === "#mainContent") {
+    document.getElementById("mainContent")?.focus?.();
+    if (taskState.route) {
+      window.history.replaceState(null, "", buildPath(taskState.route));
+    }
+    return;
+  }
   const route = parseRoute(raw);
   const canonical = buildPath(route);
   if (raw !== canonical) {
     window.history.replaceState(null, "", canonical);
   }
   if (drawerIsOpen()) closeDrawer({ restoreFocus: false });
+  const previousRoute = taskState.route;
+  if (
+    route.page === "config-review" &&
+    previousRoute &&
+    previousRoute.page !== "config-review"
+  ) {
+    taskState.reviewReturnHash = buildPath(previousRoute);
+  }
   taskState.route = route;
   taskState.routeSerial += 1;
   const root = taskElements.roots[route.root];
   if (!root) return;
+  const visiblePage = visibleTaskPageForRoute(route);
   for (const page of taskElements.pages) {
-    const active = page.dataset.taskPage === route.page;
+    const active = page.dataset.taskPage === visiblePage;
     page.hidden = !active;
     page.classList.toggle("is-active", active);
   }
@@ -6212,20 +7001,49 @@ function applyRoute() {
     if (active) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
-  const title = PAGE_TITLES[route.page] ?? ROOT_TITLES[route.root];
+  let title = PAGE_TITLES[route.page] ?? ROOT_TITLES[route.root];
+  let subtitle = TOPBAR_SUBTITLES[route.page] ?? "";
+  if (route.page === "config-editor") {
+    const purpose = ROBOT_PURPOSES.includes(route.params?.purpose)
+      ? route.params.purpose
+      : "model";
+    title = `配置 · ${PURPOSE_META[purpose].title}`;
+    subtitle = PURPOSE_META[purpose].description;
+  }
   setNodeText(elements.viewTitle, title);
+  setNodeText(elements.topbarSubtitle, subtitle);
   document.title = `${title} · bot-clotho 本地控制台`;
   if (document.body?.dataset) {
     document.body.dataset.taskRoot = route.root;
     document.body.dataset.taskPage = route.page;
   }
   syncTaskSubnav(route);
-  syncPageContext(route);
+  syncMasterDetailState(route);
   placeConfigForm(route);
   loadPageData(route);
+  renderDraftBar();
+  const pendingFocus = taskState.pendingFocus;
+  taskState.pendingFocus = null;
   const restoring = taskState.pendingRestore?.page === route.page;
+  if (!restoring && !pendingFocus && root) {
+    root.scrollTop = 0;
+  }
   restorePagePosition(route);
-  if (!restoring) {
+  if (pendingFocus) {
+    const runFocus = () => {
+      if (pendingFocus.openAdvanced && elements.settingsAdvanced) {
+        elements.settingsAdvanced.open = true;
+      }
+      goToSection(pendingFocus.selector, Boolean(pendingFocus.announce), {
+        allowRoute: false,
+      });
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(runFocus);
+    } else {
+      runFocus();
+    }
+  } else if (!restoring) {
     if (typeof requestAnimationFrame === "function") {
       requestAnimationFrame(() => focusPageHeading(root, route.page));
     } else {
@@ -6235,66 +7053,93 @@ function applyRoute() {
 }
 
 function loadPageData(route) {
+  if (!route) return;
   if (taskState.bootPending) return;
   if (!state.token || state.authInvalid) return;
   switch (route.page) {
-    case "run":
+    case "home":
       if (!state.statusUpdatedAt) loadStatus();
       if (!taskState.runLoaded) {
         taskState.runLoaded = true;
         loadRuntime();
       }
+      if (!state.bridgeStatus) loadBridgeStatus();
+      renderOnboarding();
       break;
-    case "run-connections":
+    case "connections-status":
       loadBridgeStatus();
+      resetConnectionDetailPlaceholder();
       break;
-    case "run-connection-config":
+    case "connections-config":
       if (!state.configLoaded) loadSettings();
       loadBridgeStatus();
+      renderPurposeDraftBanner();
       break;
-    case "run-connection-detail":
+    case "connections-detail":
       if (!state.bridgeStatus) loadBridgeStatus();
       renderConnectionDetail(String(route.params?.connectionId ?? ""));
       break;
-    case "run-activity":
+    case "activity-list":
       updateActivityContextNote();
+      syncLedgerDirtyBadge();
       if (!state.ledger.lastLoadedAt && !state.ledger.pending) loadLedger("new");
       break;
-    case "run-activity-detail":
+    case "activity-detail":
       loadActivityDetail(String(route.params?.recordId ?? ""));
       break;
     case "objects-directory":
-      if (!state.token || taskState.objects.loadedAt) break;
-      loadConsole();
-      loadObjects("new");
+      if (!taskState.objects.loadedAt && !taskState.objects.pending) {
+        loadConsole();
+        loadObjects("new");
+      }
+      if (!taskState.objectDetail.objectId) {
+        renderObjectDetailHeader();
+      }
       break;
     case "objects-detail":
       loadConsole();
+      if (!taskState.objects.loadedAt && !taskState.objects.pending) {
+        loadObjects("new");
+      }
       ensureObjectDetail(
         String(route.params?.kind ?? ""),
         String(route.params?.objectId ?? ""),
       );
       break;
     case "objects-memory":
+      if (!taskState.objects.loadedAt && !taskState.objects.pending) {
+        loadObjects("new");
+      }
       prepareMemoryTarget();
       break;
-    case "robot-directory":
+    case "objects-profile":
+      if (!taskState.objects.loadedAt && !taskState.objects.pending) {
+        loadObjects("new");
+      }
+      renderProfileContextHint();
+      renderProfile();
+      renderProfileWrite();
       break;
-    case "robot-editor":
-      renderPurposePage(String(route.params?.purpose ?? ""));
+    case "config-editor":
+      if (!state.configLoaded) loadSettings();
+      renderPurposePage(String(route.params?.purpose ?? "model"));
       break;
-    case "robot-review":
+    case "config-review":
       if (!state.configLoaded) loadSettings();
       renderReviewPanel();
       break;
-    case "maintenance-directory":
-      loadCandidateTasks();
+    case "tools-stickers":
+      loadStickers();
+      break;
+    case "tools-qzone":
+      if (!state.configLoaded) loadSettings();
+      loadQzoneCommentsStatus();
       break;
     case "maintenance-diagnostics":
       loadDiagnosticsPage();
       break;
     case "maintenance-debug":
-      if (!state.debugLoadedAt) loadDebugStatus();
+      loadDebugStatus();
       break;
     case "maintenance-backup":
       loadBackups();
@@ -6326,19 +7171,21 @@ function savedExpectedAccountId(instanceId) {
   const bridges = state.settingsBaseline?.bridges ?? state.config?.bridges ?? {};
   const instances = Array.isArray(bridges.instances) ? bridges.instances : [];
   const found = instances.find((instance) => instance.instanceId === instanceId);
-  return (
+  return String(
     found?.verification?.expectedAccountId ??
-    found?.accountBinding?.botAccountId ??
-    ""
-  );
+      found?.accountBinding?.botAccountId ??
+      "",
+  ).trim();
 }
 
 function factLine(term, value) {
   const line = document.createElement("p");
   line.className = "bridge-fact";
-  const strong = document.createElement("strong");
-  strong.textContent = `${term}：`;
+  const strong = document.createElement("span");
+  strong.className = "bridge-fact-label";
+  strong.textContent = term;
   const span = document.createElement("span");
+  span.className = "bridge-fact-value";
   span.textContent = value;
   line.append(strong, span);
   return line;
@@ -6371,6 +7218,9 @@ function renderConnectionDetail(instanceId) {
       factLine("运行状态", view.available ? "服务端未返回该实例" : "未知（状态不可用）"),
       factLine("说明", "配置中的声明不等于已启用；保存后需按启动动作单独确认。"),
     );
+    if (taskElements.connectionDetailActions) {
+      taskElements.connectionDetailActions.replaceChildren();
+    }
     return;
   }
   const connected =
@@ -6387,13 +7237,15 @@ function renderConnectionDetail(instanceId) {
       : row.accountVerification
         ? safeServerText(String(row.accountVerification))
         : "未知";
+  const ownerLabel =
+    row.owner === true ? "本实例持有" : row.owner === false ? "非当前持有者" : "未知";
   body.append(
     factLine("平台模块", `${row.moduleId || "未声明"}（${row.label || "未返回显示名"}）`),
     factLine("配置声明", row.declaredEnabled ? "声明启用" : "声明关闭（默认）"),
     factLine("连接", connected),
     factLine("账号核验", verified),
     factLine("运行状态", ready),
-    factLine("当前 owner", row.owner || "未知"),
+    factLine("当前 owner", ownerLabel),
     factLine("服务端状态", row.state || "未返回"),
     factLine("防重复 fencing", row.fenced ? "已 fencing" : "未返回"),
   );
@@ -6404,9 +7256,16 @@ function renderConnectionDetail(instanceId) {
     body.append(errorLine);
   }
   for (const line of row.capabilityLines ?? []) {
-    body.append(
-      factLine("能力", `${line} · 证据 ${safeServerText(line.evidenceText ?? "")}`),
-    );
+    const summary =
+      typeof line === "string"
+        ? line
+        : typeof line?.line === "string"
+          ? line.line
+          : String(line ?? "");
+    const evidence = line?.evidenceText
+      ? ` · 证据 ${safeServerText(line.evidenceText, "")}`
+      : "";
+    body.append(factLine("能力", `${safeServerText(summary, "未知")}${evidence}`));
   }
   const outcome = bridgeActionResults.get(instanceId);
   if (outcome?.message) {
@@ -6464,23 +7323,34 @@ async function actOnConnection(instanceId, action) {
   await request;
   renderConnectionDetail(instanceId);
   const route = taskState.route;
-  if (route?.page === "run-connection-detail" &&
-      String(route.params?.connectionId ?? "") === instanceId &&
-      (document.activeElement === trigger || document.activeElement === document.body)) {
+  if (
+    route?.page === "connections-detail" &&
+    String(route.params?.connectionId ?? "") === instanceId &&
+    (document.activeElement === trigger || document.activeElement === document.body)
+  ) {
     const replacement = taskElements.connectionDetailActions?.querySelector(
       `[data-connection-action="${action}"]`,
     );
     if (replacement && !replacement.disabled) replacement.focus();
-    else focusPageHeading(taskElements.roots.run, "run-connection-detail");
+    else focusPageHeading(taskElements.roots.connections, "connections-detail");
   }
 }
 
 function updateActivityContextNote() {
   const note = taskElements.activityContextNote;
-  const context = taskState.selectedContext;
+  const context = taskState.activityScopeSuppressed ? null : taskState.selectedContext;
   const canReturn = Boolean(taskState.objectDetail.objectId);
+  const applied = state.ledger.applied;
+  const hasFilterScope = Boolean(
+    applied?.routeId ||
+      applied?.userId ||
+      applied?.from ||
+      applied?.to ||
+      elements.ledgerRouteId?.value?.trim() ||
+      elements.ledgerUserId?.value?.trim(),
+  );
   if (taskElements.activityContextActions) {
-    taskElements.activityContextActions.hidden = !context && !canReturn;
+    taskElements.activityContextActions.hidden = !context && !canReturn && !hasFilterScope;
   }
   if (taskElements.activityReturnToObjectButton) {
     taskElements.activityReturnToObjectButton.hidden = !canReturn;
@@ -6489,13 +7359,15 @@ function updateActivityContextNote() {
     taskElements.activityOpenMemoryButton.hidden = !context;
     taskElements.activityOpenMemoryButton.disabled = !context?.scopeKey;
   }
+  if (taskElements.activityClearScopeButton) {
+    taskElements.activityClearScopeButton.hidden = !context && !hasFilterScope;
+  }
   if (!note) return;
   const prefix = context
     ? `来自对象详情：${safeServerText(String(context.displayLabel || context.contextId))}。`
     : "";
-  const applied = state.ledger.applied;
   if (!applied) {
-    setNodeText(note, `${prefix}尚未应用查询条件。`);
+    setNodeText(note, `${prefix}正在查看：全部已授权活动（尚未执行查询）。`);
     return;
   }
   setNodeText(
@@ -6504,24 +7376,40 @@ function updateActivityContextNote() {
   );
 }
 
+function clearActivityScope() {
+  taskState.activityScopeSuppressed = true;
+  if (elements.ledgerRouteId) elements.ledgerRouteId.value = "";
+  if (elements.ledgerUserId) elements.ledgerUserId.value = "";
+  if (elements.ledgerFrom) elements.ledgerFrom.value = "";
+  if (elements.ledgerTo) elements.ledgerTo.value = "";
+  syncLedgerDirtyBadge();
+  updateActivityContextNote();
+  loadLedger("new", { notify: true });
+}
+
 function openActivityDetail(recordId) {
   if (!recordId) return;
-  const root = taskElements.roots.run;
+  const root = taskElements.roots.activity;
   taskState.activityReturn = {
     scrollTop: root ? root.scrollTop : 0,
     recordId,
   };
   routeTo(
-    buildPath({ root: "run", page: "run-activity-detail", params: { recordId } }),
+    buildPath({ root: "activity", page: "activity-detail", params: { recordId } }),
   );
 }
 
 function returnToActivityList() {
   const back = taskState.activityReturn;
   taskState.pendingRestore = back
-    ? { page: "run-activity", root: "run", scrollTop: back.scrollTop, focusId: back.recordId }
+    ? {
+        page: "activity-list",
+        root: "activity",
+        scrollTop: back.scrollTop,
+        focusId: back.recordId,
+      }
     : null;
-  routeTo("#/run/activity");
+  routeTo("#/activity");
 }
 
 async function loadActivityDetail(recordId) {
@@ -6745,7 +7633,7 @@ function renderPersonaEffective() {
   const note = document.createElement("p");
   note.className = "field-note";
   note.textContent =
-    "此快照只读；人格名称等持久字段在左侧配置中编辑，保存不等于下一次对话立即生效。";
+    "此快照只读；人格名称等持久字段在下方配置中编辑，保存不等于下一次对话立即生效。";
   host.append(note);
 }
 
@@ -8040,10 +8928,8 @@ function prepareMemoryTarget() {
       state.memoriesLoaded = false;
       state.memoryScopes = [];
       state.memoryMeta = null;
-      renderMemoryScopes();
-      renderMemorySummary();
-      renderMemories();
     }
+    renderMemories();
     renderMemoryTargetNote();
     return;
   }
@@ -8208,7 +9094,8 @@ function renderObjects() {
   for (const item of list.items) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "console-item object-item";
+    const isSelected = taskState.objectDetail.objectId === item.objectId;
+    button.className = `console-item object-item${isSelected ? " is-selected" : ""}`;
     button.dataset.objectId = item.objectId;
     const title = document.createElement("strong");
     title.textContent = safeServerText(String(item.displayLabel ?? item.objectId));
@@ -8251,14 +9138,27 @@ function renderObjectDetailHeader() {
     taskElements.objectDetailTitle,
     detail.objectId
       ? `${listed?.displayLabel ?? detail.objectId}`
-      : "未选择对象",
+      : "请先从左侧选择人物或群",
   );
   setNodeText(
     taskElements.objectDetailMeta,
     detail.objectId
       ? `${objectKindLabel(detail.kind)} · ${detail.objectId}${listed ? ` · 目录状态 ${listed.status ?? "未返回"}` : " · 目录未列出该对象"}`
-      : "请从对象目录选择，或直接使用带对象 ID 的路由。",
+      : "选中对象后，在此显式选择一个平台账号与会话范围，再查看活动或管理记忆。",
   );
+  if (taskElements.objectList && typeof taskElements.objectList.querySelectorAll === "function") {
+    for (const item of taskElements.objectList.querySelectorAll("[data-object-id]")) {
+      item.classList.toggle(
+        "is-selected",
+        Boolean(detail.objectId) && item.dataset.objectId === detail.objectId,
+      );
+    }
+  }
+  if (taskElements.objectDetailBackButton) {
+    taskElements.objectDetailBackButton.hidden =
+      !detail.objectId || taskState.route?.page === "objects-directory";
+  }
+  syncObjectsDetailSubtabHref();
   setInlineError(taskElements.objectDetailError, "");
   if (taskElements.objectDetailKindRow) {
     const routeKind = taskState.route?.params?.kind;
@@ -8470,9 +9370,6 @@ function returnToObjectDirectory() {
     };
     if (taskElements.objectKind) taskElements.objectKind.value = applied.kind ?? "person";
     if (taskElements.objectQuery) taskElements.objectQuery.value = applied.q ?? "";
-  }
-  routeTo("#/objects");
-  if (saved) {
     taskState.pendingRestore = {
       page: "objects-directory",
       root: "objects",
@@ -8480,11 +9377,18 @@ function returnToObjectDirectory() {
       focusId: saved.focusId,
     };
   }
+  routeTo("#/objects");
 }
 
 function returnToObjectDetail() {
   const saved = taskState.objectDetailReturn;
   if (!saved) return;
+  taskState.pendingRestore = {
+    page: "objects-detail",
+    root: "objects",
+    scrollTop: saved.scrollTop,
+    focusId: saved.focusId,
+  };
   routeTo(
     buildPath({
       root: "objects",
@@ -8492,16 +9396,11 @@ function returnToObjectDetail() {
       params: { kind: saved.kind, objectId: saved.objectId },
     }),
   );
-  taskState.pendingRestore = {
-    page: "objects-detail",
-    root: "objects",
-    scrollTop: saved.scrollTop,
-    focusId: saved.focusId,
-  };
 }
 
 function selectContext(context) {
   taskState.selectedContext = context;
+  taskState.activityScopeSuppressed = false;
   taskState.contextObject = {
     kind: taskState.objectDetail.kind,
     objectId: taskState.objectDetail.objectId,
@@ -8518,6 +9417,69 @@ function selectContext(context) {
   renderMemoryTargetNote();
   renderObjectContexts();
   renderSelectedContext();
+  renderProfileContextHint();
+}
+
+function suggestedProfileSubjectKey() {
+  const context = taskState.selectedContext;
+  const detail = taskState.objectDetail;
+  if (context) {
+    if (typeof context.subjectKey === "string" && context.subjectKey.trim()) {
+      return context.subjectKey.trim();
+    }
+    if (context.kind === "group") {
+      const groupId = String(
+        firstDefined(context.groupId, detail.kind === "group" ? detail.objectId : "", ""),
+      ).trim();
+      if (groupId) {
+        return groupId.startsWith("group:") ? groupId : `group:${groupId}`;
+      }
+    }
+    if (context.userId) {
+      const userId = String(context.userId).trim();
+      if (userId) {
+        return userId.startsWith("user:") ? userId : `user:${userId}`;
+      }
+    }
+  }
+  if (detail.objectId) {
+    const id = String(detail.objectId).trim();
+    if (!id) return "";
+    if (id.startsWith("user:") || id.startsWith("group:")) return id;
+    return detail.kind === "group" ? `group:${id}` : `user:${id}`;
+  }
+  return "";
+}
+
+function renderProfileContextHint() {
+  const bar = taskElements.profileContextHintBar;
+  if (!bar) return;
+  const hintKey = suggestedProfileSubjectKey();
+  bar.hidden = !hintKey;
+  if (!hintKey) return;
+  const contextLabel = taskState.selectedContext?.displayLabel
+    ? `（${safeServerText(String(taskState.selectedContext.displayLabel))}）`
+    : "";
+  setNodeText(
+    taskElements.profileContextHint,
+    `当前已选对象${contextLabel}的参考主体键：${hintKey}（仅填入主体键，不自动读取，也不自动填写 expectedRev）`,
+  );
+}
+
+function fillProfileSubjectFromContext() {
+  const hintKey = suggestedProfileSubjectKey();
+  if (!hintKey || !taskElements.profileSubjectKey) return;
+  taskElements.profileSubjectKey.value = hintKey;
+  taskElements.profileSubjectKey.focus?.();
+  showToast(`已填入参考主体键 ${hintKey}；expectedRev 仍需按列表手动填写。`);
+}
+
+function openSelectedContextProfile() {
+  if (taskState.route?.page === "objects-detail") {
+    rememberObjectDetailReturn(taskState.selectedContext);
+  }
+  routeTo("#/objects/profile");
+  renderProfileContextHint();
 }
 
 function renderSelectedContext() {
@@ -8526,8 +9488,15 @@ function renderSelectedContext() {
   if (!panel) return;
   panel.hidden = !context;
   if (!context) {
-    taskElements.viewContextActivityButton?.setAttribute("disabled", "");
-    taskElements.openContextMemoryButton?.setAttribute("disabled", "");
+    if (taskElements.viewContextActivityButton) {
+      taskElements.viewContextActivityButton.disabled = true;
+    }
+    if (taskElements.openContextMemoryButton) {
+      taskElements.openContextMemoryButton.disabled = true;
+    }
+    if (taskElements.openContextProfileButton) {
+      taskElements.openContextProfileButton.disabled = !suggestedProfileSubjectKey();
+    }
     return;
   }
   setNodeText(
@@ -8546,17 +9515,21 @@ function renderSelectedContext() {
   if (taskElements.openContextMemoryButton) {
     taskElements.openContextMemoryButton.disabled = !context.scopeKey;
   }
+  if (taskElements.openContextProfileButton) {
+    taskElements.openContextProfileButton.disabled = false;
+  }
 }
 
 function viewSelectedContextActivity() {
   const context = taskState.selectedContext;
   if (!context?.routeId) return;
+  taskState.activityScopeSuppressed = false;
   rememberObjectDetailReturn(context);
   if (elements.ledgerRouteId) elements.ledgerRouteId.value = context.routeId;
   if (elements.ledgerUserId) elements.ledgerUserId.value = context.userId ?? "";
   if (elements.ledgerFrom) elements.ledgerFrom.value = "";
   if (elements.ledgerTo) elements.ledgerTo.value = "";
-  routeTo("#/run/activity");
+  routeTo("#/activity");
   loadLedger("new");
 }
 
@@ -8584,6 +9557,7 @@ function clearSelectedContext() {
   renderSelectedContext();
   renderObjectContexts();
   renderMemoryTargetNote();
+  renderProfileContextHint();
 }
 
 function resetObjectDirectory() {
@@ -8599,13 +9573,14 @@ function resetObjectContexts() {
   taskState.objectDetailReturn = null;
   renderSelectedContext();
   renderMemoryTargetNote();
+  renderProfileContextHint();
   loadObjectContexts("new");
 }
 
-// ---------- 机器人：用途页、生效人格与统一核对 ----------
+// ---------- 配置：分组编辑、生效人格与统一核对 ----------
 
 function renderPurposePage(purpose) {
-  const safePurpose = ROBOT_PURPOSES.includes(purpose) ? purpose : "persona";
+  const safePurpose = ROBOT_PURPOSES.includes(purpose) ? purpose : "model";
   const meta = PURPOSE_META[safePurpose];
   setNodeText(taskElements.purposeTitle, meta.title);
   setNodeText(taskElements.purposeDescription, meta.description);
@@ -8618,19 +9593,22 @@ function renderPurposePage(purpose) {
       else button.removeAttribute("aria-current");
     }
   }
+  if (taskElements.purposePersonaHost) {
+    taskElements.purposePersonaHost.hidden = safePurpose !== "persona";
+  }
+  if (taskElements.purposeInteractionHost) {
+    taskElements.purposeInteractionHost.hidden = safePurpose !== "interaction";
+    if (safePurpose === "interaction") renderPresetPreview();
+  }
   if (taskElements.purposeSpaceHost) {
     taskElements.purposeSpaceHost.hidden = safePurpose !== "space";
     if (safePurpose === "space" && state.token) loadExtensions();
   }
   if (taskElements.personaEffectiveHost) {
     taskElements.personaEffectiveHost.hidden = safePurpose !== "persona";
-    if (safePurpose === "persona" && state.token) loadPersonaEffective();
-  }
-  if (taskElements.profilePanel) {
-    taskElements.profilePanel.hidden = safePurpose !== "persona";
-    if (safePurpose === "persona") {
-      renderProfile();
-      renderProfileWrite();
+    if (safePurpose === "persona" && state.token) {
+      loadPersonaEffective();
+      if (!state.consoleSections?.persona) loadConsole();
     }
   }
   if (taskElements.personaDraftPanel) {
@@ -8660,18 +9638,18 @@ function renderPurposeDraftBanner() {
       ? "草稿与已保存值一致"
       : "配置尚未读取";
   const locked = state.settingsLocked ? "；调试会话中持久设置只读" : "";
-  if (route.page === "robot-editor") {
+  if (route.page === "config-editor") {
     const purpose = ROBOT_PURPOSES.includes(route.params?.purpose)
       ? route.params.purpose
-      : "persona";
+      : "model";
     setNodeText(
       taskElements.purposeContext,
       `${PURPOSE_META[purpose].context} · ${dirty}${locked}`,
     );
-  } else if (route.page === "run-connection-config") {
+  } else if (route.page === "connections-config") {
     setNodeText(
       taskElements.connectionConfigContext,
-      `连接字段与实例列表共用一份草稿；保存只写配置，不会自动启动或重连。${dirty}${locked}`,
+      `正在配置：QQ 官方、OneBot 与 Bridge 实例（与其他配置共用同一份内存草稿）。${dirty}${locked}`,
     );
   }
 }
@@ -8745,13 +9723,26 @@ function renderReviewPanel() {
         : "已保存，草稿与当前版本一致"
       : "尚未读取配置",
   );
+  if (taskElements.reviewReturnButton) {
+    const returnHash = taskState.reviewReturnHash;
+    taskElements.reviewReturnButton.hidden =
+      !returnHash || returnHash === "#/config/review";
+  }
   setInlineError(taskElements.reviewError, "");
   setNodeText(
     taskElements.reviewSecretNote,
     "秘密字段（密钥/令牌/密码）不回显也不放进 URL 或本地存储；只有你输入新值时才会按新值提交，留空表示不更改。",
   );
   host.replaceChildren();
+  const conflictCount = taskState.reviewConflict?.entries?.length ?? 0;
+  const lockSuffix = state.settingsLocked ? " 当前处于临时调试锁定，持久配置只读。" : "";
   if (!state.configLoaded) {
+    setNodeText(
+      taskElements.reviewSummaryText,
+      state.token
+        ? "尚未读取配置；无法计算待保存差异。"
+        : "需要控制台令牌才能读取配置并计算差异。",
+    );
     host.append(
       createEmptyState(
         "尚未读取配置",
@@ -8762,25 +9753,64 @@ function renderReviewPanel() {
     return;
   }
   const entries = reviewEntries();
+  const groups = affectedSectionLabels(entries);
+  const groupsText = groups.length ? groups.join("、") : "配置字段";
+  if (conflictCount > 0) {
+    setNodeText(
+      taskElements.reviewSummaryText,
+      `存在 ${conflictCount} 个 409 冲突字段待逐项选择；当前草稿共 ${entries.length} 项变更（涉及：${groupsText}）。${lockSuffix}`,
+    );
+  } else if (!entries.length) {
+    setNodeText(
+      taskElements.reviewSummaryText,
+      `当前草稿与服务端版本 ${state.settingsVersion ?? "未知"} 完全一致，没有待保存变更。${lockSuffix}`,
+    );
+  } else {
+    setNodeText(
+      taskElements.reviewSummaryText,
+      `共 ${entries.length} 项待保存变更，涉及：${groupsText}。点击字段可跳回原编辑位置，核对后点击下方“保存设置”。${lockSuffix}`,
+    );
+  }
   if (!entries.length) {
     host.append(
       createEmptyState(
         "没有待保存的差异",
-        "在用途页修改字段后，这里会显示完整差异；保存是唯一写入入口，且不会自动启用或启动。",
+        "在配置分组或连接配置修改字段后，这里会显示完整差异；保存是唯一写入入口，且不会自动启用或启动。",
       ),
     );
     renderConflictPanel();
     return;
   }
-  const table = createTable(["字段", "已保存（当前版本）", "当前草稿"]);
+  const table = createTable(["字段", "已保存（当前版本）", "当前草稿", "定位"]);
   for (const entry of entries) {
-    appendTableRow(table.body, [
-      entry.label,
-      formatConfigValue(entry.serverValue, { secret: entry.secret }),
+    const row = document.createElement("tr");
+    const labelCell = document.createElement("td");
+    const labelButton = document.createElement("button");
+    labelButton.type = "button";
+    labelButton.className = "link-button";
+    labelButton.textContent = entry.label;
+    labelButton.addEventListener("click", () => jumpToConfigField(entry.path));
+    labelCell.append(labelButton);
+
+    const serverCell = document.createElement("td");
+    serverCell.textContent = formatConfigValue(entry.serverValue, { secret: entry.secret });
+
+    const draftCell = document.createElement("td");
+    draftCell.textContent =
       entry.secret && entry.draftValue
         ? "将写入新的秘密值（不回显）"
-        : formatConfigValue(entry.draftValue, { secret: entry.secret }),
-    ]);
+        : formatConfigValue(entry.draftValue, { secret: entry.secret });
+
+    const sectionCell = document.createElement("td");
+    const jumpButton = document.createElement("button");
+    jumpButton.type = "button";
+    jumpButton.className = "small-button";
+    jumpButton.textContent = purposeLabel(purposeForConfigPath(entry.path));
+    jumpButton.addEventListener("click", () => jumpToConfigField(entry.path));
+    sectionCell.append(jumpButton);
+
+    row.append(labelCell, serverCell, draftCell, sectionCell);
+    table.body.append(row);
   }
   const wrap = document.createElement("div");
   wrap.className = "table-wrap";
@@ -8845,13 +9875,15 @@ function renderConflictPanel() {
       ? "（实例列表整体已变化）"
       : formatConfigValue(entry.serverValue, { secret: entry.secret });
     const choice = document.createElement("td");
+    const choiceGroup = document.createElement("div");
+    choiceGroup.className = "conflict-choice";
     {
       for (const [value, text] of [
         ["mine", entry.secret ? "确认写入新秘密" : "保留我的"],
         ["theirs", entry.secret ? "不修改秘密" : "采用新的"],
       ]) {
         const labelNode = document.createElement("label");
-        labelNode.className = "radio-inline";
+        labelNode.className = "checkbox-row";
         const radio = document.createElement("input");
         radio.type = "radio";
         radio.name = `conflict-${index}`;
@@ -8867,9 +9899,10 @@ function renderConflictPanel() {
         const span = document.createElement("span");
         span.textContent = text;
         labelNode.append(radio, span);
-        choice.append(labelNode);
+        choiceGroup.append(labelNode);
       }
     }
+    choice.append(choiceGroup);
     row.append(label, mine, theirs, choice);
     table.body.append(row);
   });
@@ -9009,9 +10042,11 @@ async function refreshConflictSource() {
 // ---------- 连接页补充：桥接状态渲染后的同步 ----------
 
 function syncTaskViewsFromBridgeStatus() {
-  if (!taskState.composed) return;
   renderConnectionsContext();
-  if (taskState.route?.page === "run-connection-detail") {
+  renderGlobalBanners();
+  renderNavBadges();
+  renderOnboarding();
+  if (taskState.route?.page === "connections-detail") {
     renderConnectionDetail(String(taskState.route.params?.connectionId ?? ""));
   }
 }
@@ -9020,15 +10055,22 @@ function bindEvents() {
   elements.mobileMenuButton.addEventListener("click", toggleDrawer);
   elements.drawerCloseButton.addEventListener("click", () => closeDrawer());
   elements.drawerScrim.addEventListener("click", () => closeDrawer());
-  window.addEventListener("keydown", handleDrawerKeydown);
+  window.addEventListener("keydown", handleGlobalKeydown);
   if (drawerMedia && typeof drawerMedia.addEventListener === "function") {
     drawerMedia.addEventListener("change", (event) => {
       if (!event.matches) closeDrawer({ restoreFocus: false });
     });
   }
+  const skipLink = document.querySelector(".skip-link");
+  if (skipLink) {
+    skipLink.addEventListener("click", (event) => {
+      event.preventDefault();
+      document.getElementById("mainContent")?.focus?.();
+    });
+  }
   for (const button of document.querySelectorAll(".primary-nav [data-view]")) {
     button.addEventListener("click", () => {
-      routeTo(`#/${button.dataset.view || "run"}`);
+      routeTo(buildPath(parseRoute(`#/${button.dataset.view || "home"}`)));
     });
   }
   for (const button of document.querySelectorAll("[data-goto-view]")) {
@@ -9042,15 +10084,125 @@ function bindEvents() {
       goToSection(button.dataset.gotoSection || "", true);
     });
   }
-  window.addEventListener("hashchange", applyRoute);
+  window.addEventListener("hashchange", () => {
+    if (window.location.hash === "#mainContent") {
+      document.getElementById("mainContent")?.focus?.();
+      if (taskState.route) {
+        window.history.replaceState(null, "", buildPath(taskState.route));
+      }
+      return;
+    }
+    applyRoute();
+  });
+
+  if (elements.tokenLoginForm) {
+    elements.tokenLoginForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitManualTokenLogin();
+    });
+  }
+  if (elements.onboardingToggleButton) {
+    elements.onboardingToggleButton.addEventListener("click", () => {
+      const steps = onboardingStepsModel();
+      const allDone = steps.every((step) => step.done);
+      const current =
+        taskState.onboardingExpanded === null ? !allDone : Boolean(taskState.onboardingExpanded);
+      taskState.onboardingExpanded = !current;
+      renderOnboarding();
+    });
+  }
+  if (elements.globalDebugOpenButton) {
+    elements.globalDebugOpenButton.addEventListener("click", () => {
+      routeTo("#/maintenance/debug");
+    });
+  }
+  if (elements.globalDebugStopButton) {
+    elements.globalDebugStopButton.addEventListener("click", stopDebug);
+  }
+  if (elements.globalReconnectButton) {
+    elements.globalReconnectButton.addEventListener("click", reconnect);
+  }
+  if (elements.draftBarDiscardButton) {
+    elements.draftBarDiscardButton.addEventListener("click", discardSettingsDraft);
+  }
+  if (elements.draftBarReviewButton) {
+    elements.draftBarReviewButton.addEventListener("click", openConfigReview);
+  }
+  if (elements.topbarDraftButton) {
+    elements.topbarDraftButton.addEventListener("click", openConfigReview);
+  }
+  if (elements.formReviewLink) {
+    elements.formReviewLink.addEventListener("click", (event) => {
+      event.preventDefault();
+      openConfigReview();
+    });
+  }
+  if (taskElements.reviewReturnButton) {
+    taskElements.reviewReturnButton.addEventListener("click", () => {
+      routeTo(taskState.reviewReturnHash || "#/config/model");
+    });
+  }
+  if (elements.commandPaletteTrigger) {
+    elements.commandPaletteTrigger.addEventListener("click", openCommandPalette);
+  }
+  if (elements.commandPaletteCloseButton) {
+    elements.commandPaletteCloseButton.addEventListener("click", () => closeCommandPalette());
+  }
+  if (elements.commandPaletteInput) {
+    elements.commandPaletteInput.addEventListener("input", () => {
+      taskState.commandPalette.selectedIndex = 0;
+      renderCommandPalette(elements.commandPaletteInput.value);
+    });
+    elements.commandPaletteInput.addEventListener("keydown", (event) => {
+      const palette = taskState.commandPalette;
+      const count = palette.items.length;
+      if (event.key === "ArrowDown" && count > 0) {
+        event.preventDefault();
+        palette.selectedIndex = (palette.selectedIndex + 1) % count;
+        renderCommandPalette(palette.query);
+        const active = elements.commandPaletteList?.querySelector(".cmd-item.is-selected");
+        active?.scrollIntoView?.({ block: "nearest" });
+      } else if (event.key === "ArrowUp" && count > 0) {
+        event.preventDefault();
+        palette.selectedIndex = (palette.selectedIndex - 1 + count) % count;
+        renderCommandPalette(palette.query);
+        const active = elements.commandPaletteList?.querySelector(".cmd-item.is-selected");
+        active?.scrollIntoView?.({ block: "nearest" });
+      } else if (event.key === "Enter" && count > 0) {
+        event.preventDefault();
+        executeCommandPaletteItem(palette.items[palette.selectedIndex]);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeCommandPalette();
+      }
+    });
+  }
+  if (elements.commandPaletteDialog) {
+    elements.commandPaletteDialog.addEventListener("close", () => {
+      taskState.commandPalette.open = false;
+    });
+    elements.commandPaletteDialog.addEventListener("click", (event) => {
+      if (event.target === elements.commandPaletteDialog) {
+        closeCommandPalette();
+      }
+    });
+  }
 
   if (taskElements.connectionsRefreshButton) {
     taskElements.connectionsRefreshButton.addEventListener("click", () => {
       loadBridgeStatus({ notify: true });
     });
   }
+  if (taskElements.connectionDetailBackButton) {
+    taskElements.connectionDetailBackButton.addEventListener("click", () => {
+      routeTo("#/connections");
+    });
+  }
   if (taskElements.activityDetailBackButton) {
     taskElements.activityDetailBackButton.addEventListener("click", returnToActivityList);
+  }
+  if (taskElements.activityClearScopeButton) {
+    taskElements.activityClearScopeButton.addEventListener("click", clearActivityScope);
   }
   if (taskElements.objectDetailBackButton) {
     taskElements.objectDetailBackButton.addEventListener("click", returnToObjectDirectory);
@@ -9071,6 +10223,18 @@ function bindEvents() {
     taskElements.memoryReturnToObjectButton.addEventListener(
       "click",
       returnToObjectDetail,
+    );
+  }
+  if (taskElements.openContextProfileButton) {
+    taskElements.openContextProfileButton.addEventListener(
+      "click",
+      openSelectedContextProfile,
+    );
+  }
+  if (taskElements.profileFillSubjectButton) {
+    taskElements.profileFillSubjectButton.addEventListener(
+      "click",
+      fillProfileSubjectFromContext,
     );
   }
   if (taskElements.objectSearchButton) {
@@ -9152,7 +10316,7 @@ function bindEvents() {
   if (taskElements.purposeNav) {
     for (const button of taskElements.purposeNav.querySelectorAll("[data-purpose]")) {
       button.addEventListener("click", () => {
-        routeTo(`#/robot/${button.dataset.purpose}`);
+        routeTo(`#/config/${button.dataset.purpose}`);
       });
     }
   }
@@ -9179,7 +10343,11 @@ function bindEvents() {
   });
 
   elements.refreshOverviewButton.addEventListener("click", () => {
-    loadRuntime({ notify: true });
+    Promise.allSettled([
+      loadStatus(),
+      loadRuntime({ notify: true }),
+      loadBridgeStatus(),
+    ]);
   });
   elements.refreshIdentityButton.addEventListener("click", () => {
     loadConsole({ notify: true });
@@ -9281,6 +10449,15 @@ function bindEvents() {
     addMemory();
   });
   elements.refreshMemoriesButton.addEventListener("click", () => {
+    if (
+      state.memoryScopeKey === null ||
+      (taskState.route?.page === "objects-memory" && !state.memoryScopeKey)
+    ) {
+      const message = "请先在对象详情选择带 scopeKey 的会话，再刷新记忆。";
+      setInlineError(elements.memoryError, message);
+      showToast(message, "error");
+      return;
+    }
     loadMemories({ notify: true, key: state.memoryScopeKey });
   });
   elements.memoryScope.addEventListener("change", () => {
@@ -9397,6 +10574,8 @@ function bindEvents() {
     event.preventDefault();
     loadLedger("new", { notify: true });
   });
+  elements.ledgerForm.addEventListener("input", syncLedgerDirtyBadge);
+  elements.ledgerForm.addEventListener("change", syncLedgerDirtyBadge);
   elements.ledgerFirstButton.addEventListener("click", ledgerGoToFirstPage);
   elements.ledgerNextButton.addEventListener("click", ledgerNextPage);
   elements.ledgerPrevButton.addEventListener("click", ledgerPreviousPage);
@@ -9413,47 +10592,33 @@ function bindEvents() {
   });
   elements.requestBackupButton.addEventListener("click", requestBackup);
   elements.uploadBackupButton.addEventListener("click", uploadBackupResource);
-  elements.backupUploadFiles.addEventListener("change", () => {
-    uploadBackupResource();
-  });
+  elements.backupUploadFiles.addEventListener("change", previewBackupUploadSelection);
   elements.validateRestoreButton.addEventListener("click", validateRestoreResource);
 
-  elements.refreshStatusButton.addEventListener("click", () => {
-    loadStatus({ notify: true });
-  });
   elements.reconnectButton.addEventListener("click", reconnect);
 }
 
 async function initialize() {
   state.token = resolveConsoleToken();
   state.authInvalid = !state.token;
-  composeTaskPages();
   bindEvents();
   applySettingsGroup(state.settingsGroup);
   renderSettingsDraftState();
   renderOverviewProblems();
+  renderOnboarding();
+  renderGlobalBanners();
+  renderNavBadges();
+  renderDraftBar();
   renderMemories();
   renderStickers();
+  renderProfile();
+  renderProfileWrite();
+  renderProfileContextHint();
   renderStatus();
   taskState.bootPending = true;
   applyRoute();
 
-  if (!state.token) {
-    taskState.bootPending = false;
-    showTokenProblem();
-    return;
-  }
-
-  clearTokenProblem();
-  const statusLoaded = await loadStatus();
-  if (!statusLoaded && state.authInvalid) {
-    taskState.bootPending = false;
-    return;
-  }
-  taskState.bootPending = false;
-  await Promise.allSettled([loadRuntime(), loadSettings(), loadBridgeStatus()]);
-  taskState.runLoaded = true;
-  loadPageData(taskState.route);
+  await bootAuthenticatedData();
 }
 
 initialize();

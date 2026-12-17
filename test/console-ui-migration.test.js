@@ -5,11 +5,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const testDir = path.dirname(new URL(import.meta.url).pathname);
+const testDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(testDir, "..");
 const indexPath = path.join(projectRoot, "public", "index.html");
 const appPath = path.join(projectRoot, "public", "app.js");
+
+function appModuleUrl(query = "") {
+  const url = pathToFileURL(appPath);
+  if (query) url.search = query.startsWith("?") ? query : `?${query}`;
+  return url.href;
+}
 
 const html = await readFile(indexPath, "utf8");
 const app = await readFile(appPath, "utf8");
@@ -90,7 +97,7 @@ test("console UI uses unified memory, persona, extension, profile and task endpo
   assert.ok(!toggleSource.includes("innerHTML"), "extension toggle must not use innerHTML");
 });
 
-test("profile read/write panel and read-only candidate panel live in existing robot and maintenance pages", () => {
+test("profile read/write panel and read-only candidate panel live in existing objects and maintenance workspaces", () => {
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
   for (const id of [
     "profilePanel",
@@ -174,15 +181,17 @@ test("profile read/write panel and read-only candidate panel live in existing ro
     !/<button[^>]*(执行|发送|取消)/.test(candidatePanel),
     "candidate panel must not expose execute, send or cancel buttons",
   );
-  // Both panels are inside existing task pages, not new routes or top-level views.
-  const robotIndex = html.indexOf('id="view-robot"');
+  // Both panels live inside their semantic workspaces (#view-objects and #view-maintenance).
+  const objectsIndex = html.indexOf('id="view-objects"');
+  const configIndex = html.indexOf('id="view-config"');
   const maintenanceIndex = html.indexOf('id="view-maintenance"');
-  assert.ok(html.indexOf('id="profilePanel"') > robotIndex);
+  assert.ok(objectsIndex >= 0 && configIndex > objectsIndex && maintenanceIndex > configIndex);
+  assert.ok(html.indexOf('id="profilePanel"') > objectsIndex);
+  assert.ok(html.indexOf('id="profilePanel"') < configIndex);
   assert.ok(html.indexOf('id="candidateTasksPanel"') > maintenanceIndex);
-  assert.ok(html.indexOf('id="profilePanel"') < maintenanceIndex);
 });
 
-test("persona draft panel is collapsed by default in the robot persona page and uses only existing draft APIs", () => {
+test("persona draft panel is collapsed by default in the config persona page and uses only existing draft APIs", () => {
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
   for (const id of [
     "personaDraftPanel",
@@ -230,14 +239,24 @@ test("persona draft panel is collapsed by default in the robot persona page and 
   const panelTag = html.match(/<details[^>]*id="personaDraftPanel"[^>]*>/);
   assert.ok(panelTag, "persona draft panel must be a details element");
   assert.ok(!/\sopen(?:\s|=|>)/.test(panelTag[0]), "persona draft panel must be collapsed by default");
-  const robotIndex = html.indexOf('id="view-robot"');
-  const maintenanceIndex = html.indexOf('id="view-maintenance"');
+  const objectsIndex = html.indexOf('id="view-objects"');
+  const configIndex = html.indexOf('id="view-config"');
+  const toolsIndex = html.indexOf('id="view-tools"');
   const draftPanelIndex = html.indexOf('id="personaDraftPanel"');
-  assert.ok(draftPanelIndex > robotIndex, "persona draft panel must stay in the existing robot view");
-  assert.ok(draftPanelIndex < maintenanceIndex, "persona draft panel must not create a new view");
   assert.ok(
-    html.indexOf('id="profilePanel"') < draftPanelIndex,
-    "persona draft panel must live alongside the existing persona/profile page",
+    draftPanelIndex > configIndex && draftPanelIndex < toolsIndex,
+    "persona draft panel must stay in the config workspace",
+  );
+  assert.ok(
+    html.indexOf('id="profilePanel"') > objectsIndex &&
+      html.indexOf('id="profilePanel"') < configIndex,
+    "profile panel must live in the objects workspace while persona stays in config",
+  );
+  const personaHost = sliceBetween(html, 'id="purposePersonaHost"', 'id="purposeInteractionHost"');
+  assert.match(
+    personaHost,
+    /href="#\/objects\/profile"/,
+    "config persona page must link directly to #/objects/profile",
   );
   const draftPanel = sliceBetween(html, 'id="personaDraftPanel"', "</details>");
   const draftButtons = [...draftPanel.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
@@ -1007,7 +1026,7 @@ test("fake DOM reads profile/candidates/extensions and performs memory CRUD via 
     return jsonResponse({ ok: true });
   };
 
-  await import(new URL(`file://${appPath}?console-ui-migration=1`).href);
+  await import(appModuleUrl("console-ui-migration=1"));
   const tick = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
   await tick(80);
 

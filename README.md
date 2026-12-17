@@ -14,7 +14,7 @@ bot-clotho 把对话、来源授权、持久记忆、动作预算、媒体与控
 - **有边界的主动场景**：可信初见、有限群参与、回访和晚安；新主动能力默认关闭。回访有固定过期时间，过期空间任务不会因重启补发。
 - **表情与媒体**：旧表情库保持独立权威，新资源服务按来源授权桥接。选中工作后可按需处理短 WAV 语音和少量图片；PNG 生成与 WAV TTS 使用独立、默认关闭的供应商配置。
 - **空间能力**：统一 Qzone Edge 处理发布与评论，SQL 候选和调用前阶段防止把未知发送当未执行重放。原生 feed、帖子 like 和视频仍不可用。
-- **管理控制台**：四个任务根（运行 / 会话与对象 / 机器人 / 维护），覆盖连接、对象会话与活动、用途配置和维护；保留版本化设置、临时 debug、安全记录分页、完整备份及上传验证。生产本机聊天已退役，不把浏览器当 QQ 对话通道。旧九视图不再是顶层导航，旧能力在迁移期仍可从任务页或隐藏面板到达，以实际界面为准。
+- **管理控制台**：本地应用式七工作区控制台，按使用频率分为三组（日常工作：总览 / 连接 / 活动 / 对象与记忆；配置与内容：配置 / 空间与表情；低频维护：维护），内置首次配置引导清单、`Ctrl+K` / `⌘K` 命令面板、全局未保存草稿底栏与全局调试/重启状态横幅；保留版本化设置、临时 debug、安全记录分页、完整备份及上传验证。生产本机聊天已退役，不把浏览器当 QQ 对话通道。旧九视图隐藏容器已移除，旧四根与旧九域 hash 路由仍自动兼容重定向；详见[控制台重设计说明](docs/CONSOLE-REDESIGN.md)。
 - **Clotho v1.0 分层模块**：00–12 的身份与人格归属、记忆存储、学习、回忆、画像、人格工作室、演化、标准 Bridge 契约与管理、可选向量、空间、媒体和统一切换已有独立模块、文档与定向测试；部分模块尚未接入默认主流程，默认关闭或未启用。完整边界见[实施手册](docs/CLOTHO-DEVELOPMENT-V1-IMPLEMENTATION-PLAN.md)。
 
 项目使用 Node.js ESM、内置 `node:sqlite` 和 `ws`，无前端构建步骤。控制台仅监听 `127.0.0.1`，所有 API 保留 Bearer 与 Host/Origin 校验。NapCat 是独立进程，不包含在源码中。
@@ -99,22 +99,29 @@ npm test
 
 ## 控制台页面
 
-控制台是管理入口，不是生产聊天入口。顶层按任务分为四个入口：
+控制台是本地管理工作台，不是生产聊天入口。顶层按使用频率分为三组、七个工作区，移除旧九视图隐藏容器并兼容旧 hash 路由（详见[控制台重设计说明](docs/CONSOLE-REDESIGN.md)）：
 
-| 入口 | 用途 |
-| --- | --- |
-| 运行 | 当前状态与阻塞原因、连接实例列表→详情→配置/启动、跨对象活动查询与记录详情 |
-| 会话与对象 | 人物/群目录→显式选择账号与会话→该范围的活动/记忆；选择对象不会自动合并其他账号的授权 |
-| 机器人 | 人格、模型与工具、互动方式、空间与媒体；用途分组映射到既有配置字段 |
-| 维护 | 排查问题、临时 debug、备份创建与上传验证；验证不等于恢复 |
+| 频率分组 | 工作区 | 规范路径 | 用途 |
+| --- | --- | --- | --- |
+| 日常工作 | 总览 | `#/home` | 实时服务/通道状态、运行时摘要、当前需关注事项、能力缺口与首次配置引导清单（`#onboardingCard`） |
+| 日常工作 | 连接 | `#/connections`、`#/connections/:id`、`#/connections/config` | Master-Detail 实例状态列表与详情（核验/owner/ready/能力证据与显式启停切换）、QQ 官方 / OneBot / Bridge 连接配置 |
+| 日常工作 | 活动 | `#/activity`、`#/activity/:id` | ReadGate 授权过滤的时间线筛选、游标分页、当前页导出与每次重鉴权的记录详情 |
+| 日常工作 | 对象与记忆 | `#/objects`、`#/objects/:kind/:id`、`#/objects/memory`、`#/objects/profile` | Master-Detail 人物/群目录→显式选择平台账号与会话范围→该范围活动、会话记忆与对象画像（读取及手动 `expectedRev` 修订） |
+| 配置与内容 | 配置 | `#/config/{model,persona,interaction,space,review}` | 基础与模型（含演示模式）、人格与人格工作室草稿、互动与安全（含行为预设）、空间与扩展、统一差异核对与 `409` 冲突合并、字段搜索与元数据 |
+| 配置与内容 | 空间与表情 | `#/tools/stickers`、`#/tools/qzone` | 日常内容工具：表情库浏览/搜索/上传/改标签与即时开关；QQ 空间登录探测、发布说说与评论检查 |
+| 低频维护 | 维护 | `#/maintenance/{diagnostics,debug,backup}` | 排查与诊断（含重连适配器与候选任务只读门禁）、临时调试覆盖、三线备份创建与恢复前只读验证 |
 
-运行页的四条连续任务是：连接从新增默认关闭→保存配置→统一核对→启动，保存不等于启动，启动响应也不等于 ready；对象从目录进入显式会话后查询活动，首次分页失败保留原页并用同一条件重试，记录详情返回不丢原查询；配置冲突 `409` 后读取最新版本，按字段选择保留我的或采用新版，不自动覆盖未编辑字段；秘密值不可比较，必须明确选择“确认写入新秘密”或“不修改秘密”，不会回显原秘密；调试冲突与备份验证失败。
+工作台提供跨页常驻能力：
+- **首次引导与登录**：总览顶部按真实服务端状态呈现首次配置引导清单，完成后自动收起；令牌缺失或失效时可通过顶栏下方 `#tokenLoginForm` 手动粘贴启动终端打印的令牌（存入 `sessionStorage`，不入 URL 或 `localStorage`）。
+- **快捷键命令面板（`Ctrl+K` / `⌘K`）**：支持中英文关键词检索全部 17 项核心工作区与设置入口，键盘 `↑`/`↓`/`Enter`/`Esc` 快速跳转并聚焦。
+- **全局草稿底栏与状态横幅**：跨页存在未保存配置修改时底部常驻草稿操作条（放弃 / 核对并保存）；临时调试进行中或配置待重连/重启时顶部显示全局状态横幅；侧栏全局暂停走 `POST /api/pause`（带 `expectedVersion`），临时调试锁定普通设置期间仍可紧急暂停。
+- **旧路由兼容**：历史 `#/run*`、`#/robot*`、`#/objects*`、`#/maintenance*` 以及旧九域名称（`overview`、`settings`、`diagnostics`、`ledger`、`identities`、`groups`、`memories`、`persona`、`extensions`）会自动重定向至对应新工作区。
 
-桌面侧栏按四个任务根排列；窄屏用带标签的“导航”抽屉。页面共用暖中性、无全局强调色的视觉体系，主字体为思源宋体（本机优先）。旧九视图在迁移期保留为隐藏容器，不再作为一级导航；以 `data-view` 任务根和实际可见任务页为准。
+桌面端采用 248px 单侧栏 + 主工作区，「连接」与「对象与记忆」使用主从（Master-Detail）双栏；`≤900px` 窄屏切换为带标签的“导航”抽屉及单列下钻+返回按钮。样式采用单层原生系统 UI 无衬线 + 等宽字体体系，暖中性浅/深色跟随系统，搭配克制的板岩靛蓝强调色与明确文字+色标语义状态，零内联样式、无外部 CDN。
 
-设置仍是一份内存草稿；保存不启动 Bridge，秘密不回显，新实例默认关闭。记录翻页、刷新和当前页导出沿用已应用条件，不使用尚未提交的筛选草稿；只有 `nextCursor`，不显示假总数、总页数或随机跳页。debug 活跃或关闭中，普通配置保存被锁定；调试更新使用当前 `session.version`，冲突后刷新而不是自动重放。停止 debug 不撤销已经发生的发送或费用，重启也不恢复 debug。
+核心安全与交互契约保持不变：所有配置分组与连接配置共用同一份内存草稿与单个 `expectedVersion`，保存不自动启动 Bridge，秘密不回显，新实例默认关闭；Bridge `switch` 严格使用已保存配置中的 `expectedAccountId`；配置冲突 `409` 读取新版后按字段人工合并；活动列表仅提供真实 `nextCursor`，翻页/刷新/导出严格沿用已应用条件且失败保留原页；对象画像与人格草稿写操作强制手动填写 `expectedRev` / `expectedVersion`；调试更新携带 `session.version`，停止不撤销已发生费用或发送，重启不恢复；备份验证须先显式点击「上传载荷」再验证，以内层 `result.valid` 为准且不等于恢复。
 
-新增只读查询为 `GET /api/console/objects`、`GET /api/console/objects/:objectId/contexts`、`GET /api/console/activity/:recordId`、`GET /api/console/persona/effective`；所有 `/api` 仍要求 Bearer 与 Host/Origin，恢复治理关闭时拒绝读取，授权在分页和正文之前执行。字段、错误码和未验证边界见[接口契约](docs/CONSOLE-TASK-API-CONTRACT.md)。
+既有只读查询 `GET /api/console/objects`、`GET /api/console/objects/:objectId/contexts`、`GET /api/console/activity/:recordId`、`GET /api/console/persona/effective` 与全部 `/api` 均未改动，仍要求 Bearer 与 Host/Origin，恢复治理关闭时拒绝读取，授权在分页和正文之前执行。字段、错误码和未验证边界见[接口契约](docs/CONSOLE-TASK-API-CONTRACT.md)。
 
 旧 `/api/chat`、配置旧写入口及旧导入/导出入口已退役；不能用旧六页截图或旧 API 示例判断当前能力。备份上传只得到受控 ID，验证通过也不等于已经恢复或切换正式数据根。
 
@@ -181,7 +188,7 @@ OneBot 私聊可使用“正在输入”，群聊与官方 QQ 不具备同等接
 
 ## NapCat 与 OneBot
 
-保留原部署时用 `legacy` 和已有 `onebot` 配置。要添加或切换独立后端，在控制台「运行 → 连接」查看实际状态，在连接配置或机器人用途编辑中选择 `managed` 和实例。新增默认关闭，保存不等于就绪；模式变更需手动重启，空列表不回退 legacy。操作步骤、账号持有者、未知发送和兼容限制见 [Bridge 与人格升级](docs/MAINTENANCE.md#当前指南bridge-与人格升级)。
+保留原部署时用 `legacy` 和已有 `onebot` 配置。要添加或切换独立后端，在控制台「连接」（`#/connections`）查看实际状态，在「连接 → 连接配置」（`#/connections/config`）中选择 `managed` 和实例。新增默认关闭，保存不等于就绪；模式变更需手动重启，空列表不回退 legacy。操作步骤、账号持有者、未知发送和兼容限制见 [Bridge 与人格升级](docs/MAINTENANCE.md#当前指南bridge-与人格升级)。
 
 下方是 **NapCat 专用**说明；不要把它的扩展能力或辅助脚本套到其他 OneBot 后端。
 
@@ -307,7 +314,8 @@ Qzone 网页协议、编解码器范围、官方通道限制及模型输出质�
 主许可 [AGPL-3.0-only](LICENSE)，保留 [原MIT声明](LICENSE-MIT)；仅 `personas/**/*.json` 适用 [人格数据MIT](personas/LICENSE)。这不是整个项目可任选 MIT 或 AGPL；第三方依赖和素材保留自身权利。新增贡献署名为 kerzeftu，范围见 [LICENSE-EXCEPTIONS](LICENSE-EXCEPTIONS) 与 [许可说明](docs/LICENSING.md)。
 
 - [维护指南](docs/MAINTENANCE.md)：启动、升级、版本化配置、备份和恢复
-- [控制台设计与验收](docs/CONSOLE-UI-DESIGN.md)：暖中性、思源宋体、导航、操作反馈、字体维护与验收边界
+- [控制台重设计说明](docs/CONSOLE-REDESIGN.md)：七工作区本地应用式控制台功能盘点、设计取舍、缺陷修复与验证记录
+- [控制台设计与验收（历史）](docs/CONSOLE-UI-DESIGN.md)：早期 2026-11 四任务根 + A 方向覆盖层设计、字体与历史验收记录
 - [架构](docs/ARCHITECTURE.md)：权威归属、数据与调用边界
 - [排障](docs/TROUBLESHOOTING.md)：连接、权限、费用、调试和恢复
 - [开发历史](docs/DEVELOPMENT-HISTORY.md)：阶段、发布后维护与 Clotho v1.0 验证语境
